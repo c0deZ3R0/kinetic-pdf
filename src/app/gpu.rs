@@ -9,6 +9,9 @@
 //! the page's annotations, pdfium draws the page without them and they're
 //! painted over it. Anything else is left to pdfium, as is every page on a
 //! machine drawing OpenGL in software, or with `KINETIC_PDF_GPU=0`.
+//!
+//! PATH: src/app/gpu.rs
+//! CONSUMED BY: the viewer, page thumbnails, and document overlays
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -602,11 +605,7 @@ impl Reader {
                 let kept = cache.as_ref().zip(file).and_then(|(cache, file)| {
                     at_densities.filter(|&at| cache.has_shapes(file, page, at)).find_map(|at| {
                         let kept = cache.load_shapes(file, page, at)?;
-                        let read = restored(&kept, at)?;
-                        // Upgrades legacy entries in the bounded background writer.
-                        // Current entries return immediately; move the bytes, don't clone them.
-                        cache.store_shapes(file, page, at, kept);
-                        Some((at, read))
+                        Some((at, restored(&kept, at)?))
                     })
                 });
                 let (density, read) = match kept {

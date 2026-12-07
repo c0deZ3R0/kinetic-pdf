@@ -9,6 +9,9 @@
 //! (packed into the atlas once however often they're drawn), forms inside
 //! forms, and marked content on layers, which is left out while its layer is
 //! off. Everything else is counted in `Shapes::not_drawn`.
+//!
+//! PATH: crates/gpu-lines/src/interpret.rs
+//! CONSUMED BY: GPU page and annotation shape readers
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -603,14 +606,14 @@ impl<'d> Interpreter<'d> {
             }
             let Some(bytes) = item.bytes() else { continue };
             for code in font.codes(&bytes) {
-                if !hidden && code.glyph != 0 && text.mode != 3 {
+                if let Some(glyph) = code.glyph.filter(|_| !hidden && text.mode != 3) {
                     let placed = text.glyph_matrix(frame.text.matrix, frame.state.ctm);
                     if text.fills() {
-                        let triangles = font.triangles(code.glyph, *tolerance / placed.length_scale().max(f32::EPSILON), tessellator);
+                        let triangles = font.triangles(glyph, *tolerance / placed.length_scale().max(f32::EPSILON), tessellator);
                         fill_triangles(shapes, &frame.state, triangles.iter().map(|t| t.map(|p| placed.apply(p))));
                     }
                     if text.strokes() || text.clips() {
-                        let outline: Vec<Piece> = font.outline(code.glyph).into_iter().map(|p| p.transformed(placed)).collect();
+                        let outline: Vec<Piece> = font.outline(glyph).into_iter().map(|p| p.transformed(placed)).collect();
                         if text.strokes() {
                             stroke_outline(shapes, &frame.state, &outline, *tolerance);
                         }
@@ -965,7 +968,7 @@ fn stroke_outline(shapes: &mut Shapes, state: &State, outline: &[Piece], toleran
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_font::type0_font;
+    use crate::test_font::{type0_font, type0_font_with_mapped_glyph_zero};
     use pdf_content::lopdf::{dictionary, Object};
 
     fn draw(content: &str, resources: Option<&Dictionary>) -> Shapes {
@@ -1128,6 +1131,14 @@ mod tests {
         assert_eq!(lefts, [5.0, 10.0, 15.0, 25.0], "half an em each, and half an em more where TJ says");
         let top = shapes.primitives.iter().flat_map(|p| p.points).map(|[_, y]| y).fold(f32::MIN, f32::max);
         assert!((top - 6.0).abs() < 1e-4, "a tenth of an em tall at 10 points: {top}");
+    }
+
+    #[test]
+    fn cid_truetype_text_draws_an_outline_mapped_to_glyph_zero() {
+        let resources = dictionary! { "Font" => dictionary! { "F1" => type0_font_with_mapped_glyph_zero() } };
+        let shapes = draw("BT /F1 10 Tf 5 5 Td <0001> Tj ET", Some(&resources));
+        assert_eq!(shapes.triangles, 2, "CID 1 maps to the nonempty GID 0");
+        assert_eq!(lowest_lefts(&shapes)[0], [5.0, 5.0]);
     }
 
     #[test]

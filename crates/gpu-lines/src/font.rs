@@ -1,6 +1,9 @@
 //! Fonts for drawing text: which glyph each character code shows, how wide it
 //! is, and its outline. TrueType and OpenType fonts are read with skrifa, and
 //! the bare CFF and Type 1 fonts PDFs embed with hayro-font.
+//!
+//! PATH: crates/gpu-lines/src/font.rs
+//! CONSUMED BY: GPU text interpretation and content erasing
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -94,8 +97,8 @@ enum Codes {
 /// One code in a string shown in a font.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Code {
-    /// 0 for none.
-    pub glyph: u32,
+    /// `None` when unmapped. An embedded CID TrueType font can draw glyph 0.
+    pub glyph: Option<u32>,
     /// In thousandths of an em.
     pub width: f32,
     /// A single-byte space, which word spacing applies after.
@@ -169,14 +172,21 @@ impl Font {
     pub fn codes(&self, bytes: &[u8]) -> Vec<Code> {
         match &self.codes {
             Codes::Simple { glyphs, widths } => {
-                bytes.iter().map(|&b| Code { glyph: glyphs[b as usize], width: widths[b as usize], is_space: b == b' ' }).collect()
+                bytes.iter().map(|&b| {
+                    let glyph = glyphs[b as usize];
+                    Code { glyph: (glyph != 0).then_some(glyph), width: widths[b as usize], is_space: b == b' ' }
+                }).collect()
             }
             Codes::Cid { glyphs, widths, default_width } => bytes
                 .chunks_exact(2)
                 .map(|pair| {
                     let cid = u16::from_be_bytes([pair[0], pair[1]]);
-                    let glyph = glyphs.as_ref().map_or(cid, |map| map.get(cid as usize).copied().unwrap_or(0));
-                    Code { glyph: glyph.into(), width: widths.get(&cid).copied().unwrap_or(*default_width), is_space: false }
+                    // In TrueType subsets, even GID 0 can carry a real outline.
+                    // In a CFF charset map, zero still marks the unmapped slots.
+                    let glyph = glyphs.as_ref().map_or(Some(cid), |map| map.get(cid as usize).copied())
+                        .filter(|&glyph| glyph != 0 || matches!(self.program, Program::OpenType(_)))
+                        .map(u32::from);
+                    Code { glyph, width: widths.get(&cid).copied().unwrap_or(*default_width), is_space: false }
                 })
                 .collect(),
         }
@@ -558,7 +568,7 @@ mod tests {
     #[test]
     fn a_cid_font_shows_two_byte_codes_through_its_glyph_map() {
         let identity = load(&type0_font()).expect("the font loads");
-        assert_eq!(identity.codes(&[0, 1, 0, 0]), [Code { glyph: 1, width: 500.0, is_space: false }, Code { glyph: 0, width: 500.0, is_space: false }]);
+        assert_eq!(identity.codes(&[0, 1, 0, 0]), [Code { glyph: Some(1), width: 500.0, is_space: false }, Code { glyph: Some(0), width: 500.0, is_space: false }]);
 
         let mut mapped = type0_font();
         let Ok(Object::Array(descendants)) = mapped.get_mut(b"DescendantFonts") else { panic!() };
@@ -566,7 +576,7 @@ mod tests {
         descendant.set("CIDToGIDMap", Stream::new(dictionary! {}, vec![0, 1, 0, 0]));
         descendant.set("W", vec![Object::Integer(1), Object::Array(vec![Object::Integer(250)])]);
         let mapped = load(&mapped).unwrap();
-        assert_eq!(mapped.codes(&[0, 0, 0, 1]).iter().map(|c| (c.glyph, c.width)).collect::<Vec<_>>(), [(1, 500.0), (0, 250.0)]);
+        assert_eq!(mapped.codes(&[0, 0, 0, 1, 0, 2]).iter().map(|c| (c.glyph, c.width)).collect::<Vec<_>>(), [(Some(1), 500.0), (Some(0), 250.0), (None, 500.0)]);
     }
 
     #[test]
@@ -603,17 +613,17 @@ mod tests {
         font.set("FirstChar", 1);
         font.set("Widths", vec![Object::Integer(700)]);
         let font = load(&font).unwrap();
-        assert_eq!(font.codes(b"\x01 "), [Code { glyph: 1, width: 700.0, is_space: false }, Code { glyph: 32, width: 0.0, is_space: true }]);
+        assert_eq!(font.codes(b"\x01 "), [Code { glyph: Some(1), width: 700.0, is_space: false }, Code { glyph: Some(32), width: 0.0, is_space: true }]);
     }
 
     #[test]
     fn a_font_that_isnt_embedded_is_drawn_in_one_from_the_system() {
         let mut font = load(&dictionary! { "Subtype" => "Type1", "BaseFont" => "Helvetica" }).expect("Arial stands in for Helvetica");
         let codes = font.codes(b"Ag");
-        assert!(codes.iter().all(|code| code.glyph != 0), "both letters have glyphs: {codes:?}");
+        assert!(codes.iter().all(|code| code.glyph.is_some()), "both letters have glyphs: {codes:?}");
         assert!(codes[0].width > 0.0 && codes[1].width > 0.0, "and widths from the font: {codes:?}");
         let mut tessellator = FillTessellator::new();
-        assert!(!font.triangles(codes[0].glyph, 0.001, &mut tessellator).is_empty(), "and an outline to draw");
+        assert!(!font.triangles(codes[0].glyph.unwrap(), 0.001, &mut tessellator).is_empty(), "and an outline to draw");
     }
 
     #[test]

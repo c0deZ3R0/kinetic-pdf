@@ -1,4 +1,7 @@
-//! A tiny TrueType font for tests, and a PDF font embedding it.
+//! Tiny synthetic TrueType fonts and PDF dictionaries embedding them.
+//!
+//! PATH: crates/gpu-lines/src/test_font.rs
+//! CONSUMED BY: GPU font, text interpretation, and content erasing tests
 
 use pdf_content::lopdf::{dictionary, Dictionary, Object, Stream};
 
@@ -10,6 +13,10 @@ fn u16s(values: &[u16]) -> Vec<u8> {
 /// A TrueType font with a 1000-unit em and two glyphs, each advancing 500
 /// units: glyph 0 is empty, glyph 1 a square 100 units a side at the origin.
 pub(crate) fn square_font() -> Vec<u8> {
+    square_font_with_outline_in(false)
+}
+
+fn square_font_with_outline_in(glyph_zero: bool) -> Vec<u8> {
     let mut head = vec![0; 54];
     head[0..4].copy_from_slice(&[0, 1, 0, 0]);
     head[12..16].copy_from_slice(&0x5F0F_3CF5_u32.to_be_bytes());
@@ -23,7 +30,8 @@ pub(crate) fn square_font() -> Vec<u8> {
     // One contour, its box, its last point's index, no instructions; four
     // points on the curve, each coordinate a 16-bit step from the last.
     let square = [u16s(&[1, 0, 0, 100, 100, 3, 0]), vec![1; 4], u16s(&[0, 100, 0, -100_i16 as u16, 0, 0, 100, 0])].concat();
-    let loca = u16s(&[0, 0, (square.len() / 2) as u16]);
+    let end = (square.len() / 2) as u16;
+    let loca = u16s(&[0, if glyph_zero { end } else { 0 }, end]);
     let tables: [(&[u8; 4], Vec<u8>); 6] = [(b"glyf", square), (b"head", head), (b"hhea", hhea), (b"hmtx", hmtx), (b"loca", loca), (b"maxp", maxp)];
 
     let header = 12 + 16 * tables.len();
@@ -44,12 +52,21 @@ pub(crate) fn square_font() -> Vec<u8> {
 /// A Type 0 font embedding `square_font`, showing two-byte codes as the glyphs
 /// they number, each half an em wide.
 pub(crate) fn type0_font() -> Dictionary {
-    let descriptor = dictionary! { "Type" => "FontDescriptor", "FontName" => "Square", "FontFile2" => Stream::new(dictionary! {}, square_font()) };
+    type0_font_with_program(square_font(), Object::Name(b"Identity".to_vec()))
+}
+
+pub(crate) fn type0_font_with_mapped_glyph_zero() -> Dictionary {
+    let map = Stream::new(dictionary! {}, vec![0, 1, 0, 0]);
+    type0_font_with_program(square_font_with_outline_in(true), Object::Stream(map))
+}
+
+fn type0_font_with_program(program: Vec<u8>, map: Object) -> Dictionary {
+    let descriptor = dictionary! { "Type" => "FontDescriptor", "FontName" => "Square", "FontFile2" => Stream::new(dictionary! {}, program) };
     let descendant = dictionary! {
         "Type" => "Font",
         "Subtype" => "CIDFontType2",
         "BaseFont" => "Square",
-        "CIDToGIDMap" => "Identity",
+        "CIDToGIDMap" => map,
         "DW" => Object::Integer(500),
         "FontDescriptor" => descriptor,
     };
