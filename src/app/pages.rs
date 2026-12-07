@@ -8,6 +8,19 @@
 use super::gpu::{self, annotations_drawn};
 use super::*;
 
+/// Scroll physics uses last frame's bounds. An anchored zoom can move the view
+/// beyond the old bottom even though it is inside the newly enlarged document.
+fn with_zoom_scroll<R>(ui: &mut Ui, anchored: bool, show: impl FnOnce(&mut Ui) -> R) -> R {
+    if !anchored { return show(ui); }
+    let previous = ui.spacing().scroll.kinetic;
+    let kinetic = &mut ui.spacing_mut().scroll.kinetic;
+    kinetic.rubber_band = false;
+    kinetic.decay_time = 0.0; // Drop any remaining pan velocity when zoom takes over.
+    let output = show(ui);
+    ui.spacing_mut().scroll.kinetic = previous;
+    output
+}
+
 /// Memory allowed for page images kept beyond the ones in view (and the page
 /// either side, which are always kept so they don't flicker).
 pub(super) const TEXTURE_BUDGET: usize = 512 * 1024 * 1024;
@@ -348,6 +361,7 @@ impl App {
         }
 
         // Put the spot held during a zoom change back where it was on screen.
+        let mut anchored = false;
         if let Some(anchor) = self.zoom_anchor.take() {
             // `anchor.page` is a sheet -- it came from `page_rects`, which is
             // where the sheets are on screen -- so its size is the sheet's,
@@ -358,6 +372,7 @@ impl App {
                 let size = sheet_size * scale;
                 let point = vec2(layout.x(content.x, anchor.page) + anchor.fx * size.x, top + anchor.fy * size.y);
                 let offset = ui.available_rect_before_wrap().min.to_vec2() + point - anchor.screen.to_vec2();
+                anchored = true;
                 self.scroll_x = Some(offset.x);
                 self.scroll_y = Some(offset.y);
             }
@@ -392,7 +407,7 @@ impl App {
         if let Some(y) = self.scroll_y.take() {
             area = area.vertical_scroll_offset(y.max(0.0));
         }
-        let output = area.show_viewport(ui, |ui, viewport| {
+        let output = with_zoom_scroll(ui, anchored, |ui| area.show_viewport(ui, |ui, viewport| {
             ui.set_min_width(content.x);
             ui.set_height(content.y);
             if self.sheet_mode() {
@@ -400,7 +415,7 @@ impl App {
             } else {
                 self.draw_pages(ui, viewport, &layout);
             }
-        });
+        }));
         self.viewer_rect = output.inner_rect;
         self.scroll_offset = output.state.offset();
         // Set last, so the hand wins over the text cursor the pages ask for.
@@ -1655,6 +1670,40 @@ impl App {
         // Let go without a click or a drag coming of it, the press is spent.
         if !ctx.input(|i| i.pointer.primary_down()) {
             self.text_closed = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod zoom_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn zoom_at_document_end_does_not_spring_back_after_the_zoom_frame() {
+        let ctx = egui::Context::default();
+        // A 10-page stack, at the bottom, then zoomed to 200% around a point
+        // 200 px below the viewport top. Check the idle frame too: the spring
+        // updates persisted state *after* laying out the zoom frame's content.
+        let bottom = 10_000.0 - 600.0;
+        let anchored_offset = (bottom + 200.0) * 2.0 - 200.0;
+        for (height, offset, anchored, expected) in [
+            (10_000.0, None, false, 0.0),
+            (10_000.0, Some(bottom), false, bottom),
+            (20_000.0, Some(anchored_offset), true, anchored_offset),
+            (20_000.0, None, false, anchored_offset),
+        ] {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+            let mut frame = ctx.run_ui(input, |ui| {
+                let mut area = egui::ScrollArea::vertical().content_margin(0.0);
+                if let Some(y) = offset { area = area.vertical_scroll_offset(y); }
+                let output = with_zoom_scroll(ui, anchored, |ui| area.show_viewport(ui, |ui, viewport| {
+                    ui.set_height(height);
+                    assert!((viewport.min.y - expected).abs() < 1.0);
+                }));
+                assert!((output.state.clamped_offset().y - expected).abs() < 1.0);
+            });
+            frame.textures_delta.clear();
         }
     }
 }

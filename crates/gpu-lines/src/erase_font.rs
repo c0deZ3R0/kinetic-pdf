@@ -1,6 +1,9 @@
 //! Text erasing needs character advances and ink bounds, not a drawable font.
 //! In particular, Type 3 glyph procedures and custom CID encodings can be
 //! edited even when the GPU renderer delegates their drawing to PDFium.
+//!
+//! PATH: crates/gpu-lines/src/erase_font.rs
+//! CONSUMED BY: PDF content erasing
 
 use pdf_content::lexer::{each_operation, Operand};
 use pdf_content::lopdf::{Dictionary, Document, Object};
@@ -87,7 +90,9 @@ impl EraseFont {
         if bytes.len() % length != 0 { return None; }
         Some(font.codes(bytes).into_iter().map(|c| Glyph {
             bytes: length, width: c.width, space: c.is_space,
-            outline: Arc::clone(outlines.entry(c.glyph).or_insert_with(|| font.outline(c.glyph).into())),
+            outline: c.glyph.map_or_else(|| Arc::from([]), |glyph| {
+                Arc::clone(outlines.entry(glyph).or_insert_with(|| font.outline(glyph).into()))
+            }),
         }).collect())
     }
 }

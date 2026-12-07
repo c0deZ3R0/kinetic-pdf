@@ -24,6 +24,9 @@
 //!
 //! A page that turns out to be quick to draw isn't worth the disk space. A
 //! small marker records that instead, so it isn't drawn again just to find out.
+//!
+//! PATH: src/cache.rs
+//! CONSUMED BY: render workers and the viewer's GPU page and thumbnail readers
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -79,15 +82,16 @@ const FAST_EXTENSION: &str = "fast2";
 /// The shapes a page was read into for the GPU (see crates/gpu-lines), Zstd
 /// compressed. They count against the whole pages' share of the limit, which
 /// suits them: a page the GPU draws needs no image of itself.
-const SHAPE_EXTENSION: &str = "shape2";
-const LEGACY_SHAPE_EXTENSION: &str = "shape1";
+// Discard shapes and thumbnails prepared before CID glyph zero was rendered.
+const SHAPE_EXTENSION: &str = "shape3";
+const THUMB_EXTENSION: &str = "thumb3";
 // GPU uploads are capped at 1 GiB; allow room for serialized metadata too.
 const MAX_SHAPE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// A copy of a file made for drawing, with annotations on layers that are off
 /// taken out and its stamps' lines merged (see merge.rs); empty when there was
 /// nothing to change.
 const COPY_EXTENSION: &str = "copy2";
-const OLD_EXTENSIONS: [&str; 4] = ["page", "tile", "fast", "copy"];
+const OLD_EXTENSIONS: [&str; 6] = ["page", "tile", "fast", "copy", "shape1", "shape2"];
 
 fn copy_name(file: u64) -> String {
     format!("{file:016x}-drawn.{COPY_EXTENSION}")
@@ -98,10 +102,6 @@ fn copy_name(file: u64) -> String {
 /// (`rekey`) and drops those of pages it changed (`forget_drawn`).
 fn shapes_name(file: u64, page: usize, density: f32) -> String {
     format!("{file:016x}-{page}-{:08x}-shapes.{SHAPE_EXTENSION}", density.to_bits())
-}
-
-fn legacy_shapes_name(file: u64, page: usize, density: f32) -> String {
-    format!("{file:016x}-{page}-{:08x}-shapes.{LEGACY_SHAPE_EXTENSION}", density.to_bits())
 }
 
 fn encode_shapes(shapes: &[u8]) -> io::Result<Vec<u8>> {
@@ -133,13 +133,8 @@ fn encode_shapes(shapes: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
-fn decode_shapes(data: &[u8], legacy: bool) -> io::Result<Vec<u8>> {
+fn decode_shapes(data: &[u8]) -> io::Result<Vec<u8>> {
     let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid geometry cache entry");
-    if legacy {
-        let mut shapes = Vec::new();
-        ZlibDecoder::new(data).take(MAX_SHAPE_BYTES as u64 + 1).read_to_end(&mut shapes)?;
-        return if shapes.len() <= MAX_SHAPE_BYTES { Ok(shapes) } else { Err(invalid()) };
-    }
     let size = zstd::zstd_safe::get_frame_content_size(data).map_err(|_| invalid())?
         .and_then(|n| usize::try_from(n).ok()).filter(|&n| n <= MAX_SHAPE_BYTES).ok_or_else(invalid)?;
     let shapes = zstd::bulk::decompress(data, size)?;
@@ -246,7 +241,7 @@ impl Key {
     fn image_name(&self) -> String {
         let bare = self.bare();
         match self.tile {
-            None if self.thumbnail => format!("{:016x}-{}-thumb.{PAGE_EXTENSION}", self.file, self.page),
+            None if self.thumbnail => format!("{:016x}-{}-thumb.{THUMB_EXTENSION}", self.file, self.page),
             None => format!("{:016x}-{}-{:08x}{bare}.{PAGE_EXTENSION}", self.file, self.page, self.scale_bits),
             Some([w, h, column, row]) => format!("{:016x}-{}-{w}x{h}-{column}_{row}{bare}.{TILE_EXTENSION}", self.file, self.page),
         }
@@ -342,9 +337,9 @@ impl Cache {
             if name.ends_with(".tmp") {
                 // Left by a write that never finished.
                 let _ = fs::remove_file(entry.path());
-            } else if name.rsplit('.').next().is_some_and(|ext| OLD_EXTENSIONS.contains(&ext)) {
+            } else if name.ends_with("-thumb.page2") || name.rsplit('.').next().is_some_and(|ext| OLD_EXTENSIONS.contains(&ext)) {
                 let _ = fs::remove_file(entry.path());
-            } else if [PAGE_EXTENSION, TILE_EXTENSION, FAST_EXTENSION, COPY_EXTENSION, SHAPE_EXTENSION, LEGACY_SHAPE_EXTENSION].iter().any(|ext| name.ends_with(ext)) {
+            } else if [PAGE_EXTENSION, TILE_EXTENSION, FAST_EXTENSION, COPY_EXTENSION, SHAPE_EXTENSION, THUMB_EXTENSION].iter().any(|ext| name.ends_with(ext)) {
                 index.insert(name, meta.len(), meta.modified().unwrap_or(SystemTime::UNIX_EPOCH));
             }
         }
@@ -427,18 +422,19 @@ impl Cache {
     /// The shapes kept for a page, as `gpu_lines::Shapes::from_bytes` reads
     /// them; `None` if there are none, or they don't read back.
     pub fn load_shapes(&self, file: u64, page: usize, density: f32) -> Option<Vec<u8>> {
-        for (name, legacy) in [(shapes_name(file, page, density), false), (legacy_shapes_name(file, page, density), true)] {
-            if !self.shared.index().entries.contains_key(&name) { continue; }
-            let path = self.shared.dir.join(&name);
-            match fs::read(&path).and_then(|data| decode_shapes(&data, legacy)) {
-                Ok(shapes) => {
-                    self.shared.touch(&name, &path);
-                    return Some(shapes);
-                }
-                Err(_) => self.shared.forget(&name),
+        let name = shapes_name(file, page, density);
+        if !self.shared.index().entries.contains_key(&name) { return None; }
+        let path = self.shared.dir.join(&name);
+        match fs::read(&path).and_then(|data| decode_shapes(&data)) {
+            Ok(shapes) => {
+                self.shared.touch(&name, &path);
+                Some(shapes)
+            }
+            Err(_) => {
+                self.shared.forget(&name);
+                None
             }
         }
-        None
     }
 
     /// Keeps a page's shapes, squeezed and written in the background like an
@@ -463,8 +459,7 @@ impl Cache {
 
     /// Whether a page's shapes are kept, without reading them.
     pub fn has_shapes(&self, file: u64, page: usize, density: f32) -> bool {
-        let index = self.shared.index();
-        index.entries.contains_key(&shapes_name(file, page, density)) || index.entries.contains_key(&legacy_shapes_name(file, page, density))
+        self.shared.index().entries.contains_key(&shapes_name(file, page, density))
     }
 
     /// Notes that the page draws quickly.
@@ -607,10 +602,7 @@ impl Shared {
             Job::StoreShapes { name, shapes } => {
                 if !self.index().entries.contains_key(&name) {
                     if let Ok(bytes) = encode_shapes(&shapes).and_then(|data| write_atomically(&self.dir.join(&name), &data)) {
-                        let legacy = name.strip_suffix(SHAPE_EXTENSION).map(|base| format!("{base}{LEGACY_SHAPE_EXTENSION}"));
                         self.index().insert(name, bytes, SystemTime::now());
-                        // Only discard the old entry once its replacement is safely written.
-                        if let Some(legacy) = legacy { self.forget(&legacy); }
                         self.keep_to_limit(false);
                     }
                 }
@@ -870,7 +862,7 @@ mod tests {
         let repetitive = vec![42; 1024 * 1024];
         let encoded = encode_shapes(&repetitive).unwrap();
         assert_eq!(encoded.capacity(), repetitive.len() / 4);
-        assert_eq!(decode_shapes(&encoded, false).unwrap(), repetitive);
+        assert_eq!(decode_shapes(&encoded).unwrap(), repetitive);
 
         let mut state = 0x1234_5678u32;
         let noisy: Vec<u8> = (0..256 * 1024).map(|_| {
@@ -885,43 +877,37 @@ mod tests {
         let mut previous = zstd::bulk::Compressor::new(3).unwrap();
         previous.set_parameter(zstd::zstd_safe::CParameter::ChecksumFlag(true)).unwrap();
         assert_eq!(encoded, previous.compress(&noisy).unwrap(), "same compressed representation");
-        assert_eq!(decode_shapes(&encoded, false).unwrap(), noisy);
+        assert_eq!(decode_shapes(&encoded).unwrap(), noisy);
     }
 
     #[test]
-    fn geometry_formats_roundtrip_and_corrupt_zstd_is_rejected() {
+    fn geometry_roundtrips_and_corrupt_zstd_is_rejected() {
         let bytes = noise([128, 128], 42);
         let encoded = encode_shapes(&bytes).unwrap();
-        assert_eq!(decode_shapes(&encoded, false).unwrap(), bytes);
-        assert!(decode_shapes(&[], false).is_err());
-        assert!(decode_shapes(&encoded[..encoded.len() - 1], false).is_err());
+        assert_eq!(decode_shapes(&encoded).unwrap(), bytes);
+        assert!(decode_shapes(&[]).is_err());
+        assert!(decode_shapes(&encoded[..encoded.len() - 1]).is_err());
         let mut corrupt = encoded.clone();
         *corrupt.last_mut().unwrap() ^= 1;
-        assert!(decode_shapes(&corrupt, false).is_err(), "checksum detects changed payload");
-        let mut legacy = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        legacy.write_all(&bytes).unwrap();
-        assert_eq!(decode_shapes(&legacy.finish().unwrap(), true).unwrap(), bytes);
-        assert_eq!(decode_shapes(&encode_shapes(&[]).unwrap(), false).unwrap(), Vec::<u8>::new());
+        assert!(decode_shapes(&corrupt).is_err(), "checksum detects changed payload");
+        assert_eq!(decode_shapes(&encode_shapes(&[]).unwrap()).unwrap(), Vec::<u8>::new());
     }
 
     #[test]
-    fn legacy_geometry_upgrades_and_reopens_with_correct_accounting_and_keys() {
-        let dir = scratch("shape-upgrade");
+    fn stale_gpu_renders_are_discarded_and_new_shapes_reopen_and_rekey() {
+        let dir = scratch("shape-refresh");
         fs::create_dir_all(&dir).unwrap();
         let bytes = noise([64, 64], 17);
-        let old_name = legacy_shapes_name(7, 3, 1.0);
         let new_name = shapes_name(7, 3, 1.0);
-        let mut old = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        old.write_all(&bytes).unwrap();
-        fs::write(dir.join(&old_name), old.finish().unwrap()).unwrap();
+        let stale = ["0000000000000007-3-3f800000-shapes.shape1", "0000000000000007-3-3f800000-shapes.shape2", "0000000000000007-3-thumb.page2"];
+        for name in stale { fs::write(dir.join(name), b"stale rendering").unwrap(); }
         {
             let cache = Cache::open(&dir, DEFAULT_LIMIT).unwrap();
-            assert!(cache.has_shapes(7, 3, 1.0));
-            let restored = cache.load_shapes(7, 3, 1.0).unwrap();
-            assert_eq!(restored, bytes);
-            cache.store_shapes(7, 3, 1.0, restored);
+            assert!(stale.iter().all(|name| !dir.join(name).exists()));
+            assert!(!cache.has_shapes(7, 3, 1.0));
+            assert!(!cache.has_image(Key::thumbnail(7, 3)));
+            cache.store_shapes(7, 3, 1.0, bytes.clone());
             cache.flush();
-            assert!(!dir.join(&old_name).exists());
             assert_eq!(cache.bytes(), fs::metadata(dir.join(&new_name)).unwrap().len());
             assert_eq!(cache.load_shapes(7, 3, 1.0), Some(bytes.clone()));
             cache.store_shapes(7, 3, 1.0, bytes.clone());
@@ -939,39 +925,16 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_geometry_upgrade_keeps_the_legacy_entry() {
-        let dir = scratch("shape-upgrade-failure");
+    fn corrupt_geometry_is_discarded() {
+        let dir = scratch("shape-corrupt");
         fs::create_dir_all(&dir).unwrap();
-        let bytes = b"keep this geometry";
-        let legacy = dir.join(legacy_shapes_name(1, 0, 1.0));
-        let mut old = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        old.write_all(bytes).unwrap();
-        fs::write(&legacy, old.finish().unwrap()).unwrap();
+        let path = dir.join(shapes_name(1, 0, 1.0));
+        fs::write(&path, b"damaged frame").unwrap();
         let cache = Cache::open(&dir, DEFAULT_LIMIT).unwrap();
-        // A destination directory prevents the atomic rename from succeeding.
-        fs::create_dir(dir.join(shapes_name(1, 0, 1.0))).unwrap();
-        cache.store_shapes(1, 0, 1.0, bytes.to_vec());
-        cache.flush();
-        assert!(legacy.exists());
-        assert_eq!(cache.load_shapes(1, 0, 1.0), Some(bytes.to_vec()));
-        assert_eq!(cache.shared.queued.load(Ordering::Relaxed), 0);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn corrupt_new_geometry_falls_back_to_legacy_without_losing_it() {
-        let dir = scratch("shape-fallback");
-        fs::create_dir_all(&dir).unwrap();
-        let bytes = b"legacy geometry";
-        let mut old = ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
-        old.write_all(bytes).unwrap();
-        fs::write(dir.join(legacy_shapes_name(1, 0, 1.0)), old.finish().unwrap()).unwrap();
-        let new = dir.join(shapes_name(1, 0, 1.0));
-        fs::write(&new, b"damaged frame").unwrap();
-        let cache = Cache::open(&dir, DEFAULT_LIMIT).unwrap();
-        assert_eq!(cache.load_shapes(1, 0, 1.0), Some(bytes.to_vec()));
-        assert!(!new.exists());
         assert!(cache.has_shapes(1, 0, 1.0));
+        assert_eq!(cache.load_shapes(1, 0, 1.0), None);
+        assert!(!path.exists());
+        assert!(!cache.has_shapes(1, 0, 1.0));
         let _ = fs::remove_dir_all(dir);
     }
 
