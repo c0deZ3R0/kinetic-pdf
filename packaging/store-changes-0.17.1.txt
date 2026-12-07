@@ -1,0 +1,3 @@
+Fixes and improvements:
+- Zooming now keeps your place on the page instead of jumping the scroll position.
+- Fixed missing characters in some PDFs that use embedded TrueType fonts.
