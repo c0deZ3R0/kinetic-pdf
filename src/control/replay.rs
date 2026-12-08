@@ -64,9 +64,6 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
             | Command::AddHighlights { .. }
             | Command::AddHighlight { .. }
             | Command::EditNote { .. }
-            | Command::Experiment {
-                request: crate::experiment::Request::Commit { .. }
-            }
     ) {
         return Err(invalid("Replay wrapper supports explicit writes only; nested wrappers and presentation actions are unsupported"));
     }

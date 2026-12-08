@@ -1,0 +1,74 @@
+//! Markup deletion and selection by id.
+//!
+//! Delete removes measurements, shapes, highlights and imported drawings as one
+//! undo step, refusing anything on a hidden or locked layer. Select picks items
+//! out for the user exactly as the page and the Quantities table do, and can
+//! scroll to the first; it is not a document edit.
+//!
+//! PATH: src/app/control/markups/manage.rs
+//! CONSUMED BY: src/app/control/markups.rs (delete, select)
+use super::*;
+use crate::control::markups::MAX_IDS;
+
+impl App {
+    /// Rows for ids, each named once, in the order given.
+    fn rows_of(&self, ids: &[String]) -> Result<Vec<RowId>, Error> {
+        if ids.is_empty() || ids.len() > MAX_IDS {
+            return Err(invalid(format!("Give between 1 and {MAX_IDS} ids")));
+        }
+        let mut rows = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row = self.row_of(id)?;
+            if rows.contains(&row) {
+                return Err(invalid(format!("{id} is listed twice; name each item once")));
+            }
+            rows.push(row);
+        }
+        Ok(rows)
+    }
+
+    pub(super) fn delete_markups(&mut self, ids: Vec<String>) -> Result<Reply, Error> {
+        self.control_editable()?;
+        let rows = self.rows_of(&ids)?;
+        let mut commands = Vec::with_capacity(rows.len());
+        for (row, id) in rows.iter().zip(&ids) {
+            let command = match *row {
+                RowId::Measure(measure) => {
+                    self.editable_measure(id)?;
+                    Command::RemoveMeasure(measure)
+                }
+                RowId::Note(uid) | RowId::Drawing(uid) => Command::Remove(uid),
+            };
+            commands.push(command);
+        }
+        let doc = self.doc.as_mut().unwrap();
+        doc.session.apply(Command::Batch(commands));
+        Ok(Reply::Deleted { ids: rows.into_iter().map(row_name).collect() })
+    }
+
+    pub(super) fn select_markups(&mut self, ids: Vec<String>, reveal: bool) -> Result<Reply, Error> {
+        self.control_idle()?;
+        let rows = self.rows_of(&ids)?;
+        self.pick(&rows);
+        let picked = self.picked_rows();
+        if reveal {
+            if let Some(&first) = picked.first() {
+                self.reveal_row(first);
+            }
+        }
+        Ok(Reply::Selected { ids: picked.into_iter().map(row_name).collect() })
+    }
+
+    /// Scrolls the viewer so a row's item is in view.
+    fn reveal_row(&mut self, row: RowId) {
+        let Some(doc) = self.doc.as_ref() else { return };
+        let place = match row {
+            RowId::Measure(id) => doc.session.measures().get(id).and_then(|m| Some((m.page as usize, super::list::extent_box(m)?))),
+            RowId::Note(uid) => doc.session.highlight(uid).and_then(|e| Some((e.hl.page, *e.hl.quads.first()?))),
+            RowId::Drawing(uid) => doc.session.markup(uid).map(|e| (e.markup.page, e.markup.bounds)),
+        };
+        if let Some((page, bounds)) = place {
+            self.scroll_to_box(page, &bounds);
+        }
+    }
+}

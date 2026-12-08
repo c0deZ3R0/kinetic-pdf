@@ -65,9 +65,6 @@ pub enum Command {
     },
     CancelDemo,
     DemoStatus,
-    Experiment {
-        request: crate::experiment::Request,
-    },
     /// Page positions are one-based displayed sheets, not PDF file indices.
     GoToPage {
         page: u32,
@@ -431,7 +428,7 @@ pub enum Data {
     Vectors(vectors::Reply),
     /// One entry per completed step, in order; `error` is the step that stopped the run.
     Sequence { completed: usize, results: Vec<Option<Data>>, error: Option<Error> },
-    SavedPreset { preset: crate::experiment::SavedTool, kind: String, placeable: bool },
+    SavedPreset { preset: markups::PresetRef, kind: String, placeable: bool },
     PdfFindings { pins: Vec<crate::pins::Pin>, next_offset: Option<usize> },
     Pages(Vec<Page>),
     Layers(Vec<Layer>),
@@ -459,7 +456,6 @@ pub enum Data {
     },
     Identifiers(Vec<String>),
     Demo(Option<crate::demo::Progress>),
-    Preview(crate::experiment::Preview),
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]

@@ -111,7 +111,7 @@ impl RowId {
 /// the page. Only a measurement has quantities; the other two have empty
 /// number cells and are left out of the sums.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RowKind {
+pub(super) enum RowKind {
     Measure(MarkupKind),
     Note,
     /// Drawn with one of the drawing tools. Nothing about it is measured --
@@ -123,7 +123,7 @@ enum RowKind {
 }
 
 impl RowKind {
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             RowKind::Measure(kind) => kind.label(),
             RowKind::Note => "Note",
@@ -202,26 +202,26 @@ enum Line<'a> {
 }
 
 /// A line of the table, taken from the session as it draws.
-struct Row {
-    id: RowId,
-    page: usize,
-    kind: RowKind,
+pub(super) struct Row {
+    pub(super) id: RowId,
+    pub(super) page: usize,
+    pub(super) kind: RowKind,
     /// An area's depth, if it has one, which makes it a volume.
     depth_m: Option<f64>,
     /// What the measurement is called, ahead of the description. A note has
     /// no name of its own: what it says is its description.
-    name: String,
+    pub(super) name: String,
     /// What it's called: the name the quantity is priced under. A note's own
     /// words go here.
-    label: String,
+    pub(super) label: String,
     /// Whose it is.
-    author: String,
+    pub(super) author: String,
     /// When it was taken, so a page's measurements read in the order they
     /// were made.
     created_ms: i64,
-    result: Result<Quantities, QuantityError>,
+    pub(super) result: Result<Quantities, QuantityError>,
     /// What its own kind measures, as shown on the page.
-    text: String,
+    pub(super) text: String,
 }
 
 impl Row {
@@ -365,10 +365,23 @@ fn csv_line(row: &Row, group: &str, shown: &[String; 4], depth: &str, volume: &s
 const CSV_HEADINGS: &str = "Group,Name,Description,Author,Kind,Page,Measured,Length,Area,Perimeter,Depth,Volume,Count,\
 Depth (m),Length (m),Area (m2),Perimeter (m),Volume (m3),Count (n),Angle (deg),Radius (m),Diameter (m),Note";
 
+/// An area or volume given `depth` metres, or none: a depth makes it a volume,
+/// and clearing the depth makes it an area again. The one statement of the rule,
+/// for the table's Depth column and for assistant edits.
+pub(super) fn with_depth(markup: &crate::domain::MeasureMarkup, depth: Option<f64>) -> crate::domain::MeasureMarkup {
+    let mut deepened = markup.clone();
+    deepened.extras.depth_m = depth;
+    deepened.kind = match depth {
+        Some(_) => MarkupKind::Volume,
+        None => MarkupKind::Area,
+    };
+    deepened
+}
+
 impl App {
     /// Every measurement as a row, in the order they read: page by page, and
     /// within a page in the order they were taken.
-    fn quantity_rows(&self) -> Vec<Row> {
+    pub(super) fn quantity_rows(&self) -> Vec<Row> {
         let Some(doc) = self.doc.as_ref() else { return Vec::new() };
         let mut rows: Vec<Row> = doc
             .session
@@ -461,7 +474,7 @@ impl App {
 
     /// The rows under the heading each belongs to, in the order the headings
     /// first appear. One nameless group when nothing is grouped.
-    fn quantity_groups(&self, rows: Vec<Row>) -> Vec<(String, Vec<Row>)> {
+    pub(super) fn quantity_groups(&self, rows: Vec<Row>) -> Vec<(String, Vec<Row>)> {
         let by = GroupBy::of_column(self.quantity_sort);
         let mut groups: Vec<(String, Vec<Row>)> = Vec::new();
         for row in rows {
@@ -595,20 +608,14 @@ impl App {
         };
         let Some(doc) = self.doc.as_mut() else { return };
         let Some(markup) = doc.session.measures().get(id) else { return };
-        let kind = match depth {
-            Some(_) => MarkupKind::Volume,
-            None => MarkupKind::Area,
-        };
-        if markup.extras.depth_m != depth || markup.kind != kind {
-            let mut deepened = markup.clone();
-            deepened.extras.depth_m = depth;
-            deepened.kind = kind;
+        let deepened = with_depth(markup, depth);
+        if deepened != *markup {
             doc.session.apply(crate::session::Command::ChangeMeasure(Box::new(deepened)));
         }
     }
 
     /// The whole table as CSV, grouped and ordered as it's shown.
-    fn quantities_csv(&self) -> String {
+    pub(super) fn quantities_csv(&self) -> String {
         let (units, precision) = self.quantity_units();
         // Excel on Windows otherwise often reads UTF-8 CSV as Windows-1252,
         // turning units such as m² into mÂ².
@@ -1299,6 +1306,18 @@ pub(super) mod tests {
         // Nothing else has a depth: a length doesn't become a volume.
         assert!(!row("", 0, MarkupKind::Length, area(1.0)).takes_depth());
         assert!(!row("", 0, MarkupKind::Count, area(1.0)).takes_depth());
+    }
+
+    #[test]
+    fn a_depth_makes_a_volume_and_clearing_it_makes_an_area_again() {
+        let square = vec![markup_model::Pt::new(0.0, 0.0), markup_model::Pt::new(10.0, 0.0), markup_model::Pt::new(10.0, 10.0)];
+        let area = crate::domain::MeasureMarkup::new(0, MarkupKind::Area, markup_model::Geometry::Polygon { pts: square, holes: Vec::new() });
+        let volume = with_depth(&area, Some(0.2));
+        assert_eq!((volume.kind, volume.extras.depth_m), (MarkupKind::Volume, Some(0.2)));
+        assert_eq!(volume.geometry, area.geometry, "only the depth and kind change");
+        let flat = with_depth(&volume, None);
+        assert_eq!((flat.kind, flat.extras.depth_m), (MarkupKind::Area, None));
+        assert_eq!(with_depth(&area, None), area, "an area with no depth is unchanged");
     }
 
     #[test]

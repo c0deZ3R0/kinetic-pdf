@@ -105,12 +105,13 @@ impl Script {
                         | Command::CancelDemo
                         | Command::DemoStatus
                         | Command::Invoke { action: crate::control::Action::OpenDialog | crate::control::Action::SaveAsDialog }
-                        | Command::Experiment { .. }
+                        | Command::Markups { .. }
+                        | Command::Sequence { .. }
                         | Command::RenderPage { .. }
                         | Command::Once { .. },
                 } => {
                     return Err(invalid(
-                        "Nested demos, native file dialogs, experiments, image renders and replay wrappers are not demo steps",
+                        "Nested demos, sequences, native file dialogs, markup edits, image renders and replay wrappers are not demo steps",
                     ))
                 }
                 Step::Pause { ms } | Step::WaitView { timeout_ms: ms }

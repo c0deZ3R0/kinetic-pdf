@@ -1,32 +1,297 @@
-//! Vector contract - a page's drawn fills and strokes, for tracing and takeoff.
+//! Vector contract - the fills and strokes a page's own drawing paints, for
+//! tracing and takeoff without exporting the PDF.
 //!
-//! One `operation`-tagged request enum and its reply. Coordinates are PDF points in
-//! unrotated user space, bottom-left origin, as everywhere in the control contract.
-//! Scaffold: the owning workstream replaces the placeholder operation.
+//! Plain request and reply data: listing shapes with colours and quantities, a
+//! summary by colour, and cleaned outlines for chosen shapes. Read only. Shapes
+//! are the page's own content as painted -- not text, images or annotations --
+//! in painting order. Coordinates are PDF points in unrotated user space,
+//! bottom-left origin, crop offsets included. Every list is bounded by the
+//! limits below. No app state lives here.
 //!
 //! PATH: src/control/vectors.rs
-//! CONSUMED BY: src/app/control/vectors.rs (execution), src/mcp/vectors.rs (tools)
+//! CONSUMED BY: src/app/control/vectors.rs (execution), src/mcp/vectors.rs (tool),
+//! src/control/mod.rs (wire format)
+use super::{Paging, PdfRect};
 #[cfg(feature = "mcp")]
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
+
+/// Shapes per `list` page when no limit is given.
+pub const DEFAULT_SHAPES: u32 = 100;
+/// Largest `limit` for `list`.
+pub const MAX_SHAPES: u32 = 500;
+/// Colour groups per `summary` page when no limit is given, and the largest limit.
+pub const DEFAULT_GROUPS: u32 = 50;
+pub const MAX_GROUPS: u32 = 200;
+/// Most ids in one `outlines` request.
+pub const MAX_IDS: usize = 64;
+/// Points per `outlines` reply when no budget is given, and the largest budget.
+pub const DEFAULT_POINTS: u32 = 5_000;
+pub const MAX_POINTS: u32 = 50_000;
+/// Most rectangles in `exclude`.
+pub const MAX_EXCLUDED: usize = 16;
+/// Ids of a group's shapes given in a summary.
+pub const GROUP_SAMPLE: usize = 5;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    /// Placeholder until the workstream lands.
-    List { page: u32 },
+    /// The shapes a page's drawing paints, in painting order (a later shape is
+    /// drawn over an earlier one), in pages of `limit` shapes (default 100, max
+    /// 500). Ids are valid for this page of this file revision only.
+    List {
+        /// One-based displayed page.
+        page: u32,
+        #[serde(default)]
+        filter: Filter,
+        /// Zero-based shape offset; use `next_offset` from the previous reply.
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// The page's shapes grouped by paint (fill or stroke), colour and opacity:
+    /// how many, their total area or length, where they are, and a few ids. Groups
+    /// come largest first, in pages of `limit` (default 50, max 200). Use it to
+    /// find "the pink fill" in one call, then list or outline that colour.
+    Summary {
+        /// One-based displayed page.
+        page: u32,
+        #[serde(default)]
+        filter: Filter,
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Simple, non-crossing outlines for up to 64 shapes by id: each polygon an
+    /// outer ring (anticlockwise) and its holes (clockwise), valid as an area
+    /// markup's outline and cutouts. Repeated points, moves that go nowhere and
+    /// hairline self-crossings are cleaned, and the area before and after is given
+    /// so you can see what cleaning removed. Shapes whose separate rings overlap are
+    /// reported, not merged. Replies stop at `max_points` points (default 5,000,
+    /// max 50,000); continue from `next_offset`.
+    Outlines {
+        /// One-based displayed page the ids were listed on.
+        page: u32,
+        ids: Vec<String>,
+        /// Index into `ids` to start from.
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        max_points: Option<u32>,
+    },
 }
 
 impl Request {
-    /// Writes need the latest document target and may be wrapped in `once`.
+    /// Every operation only reads.
     pub fn mutates(&self) -> bool {
         false
     }
 }
 
+/// Which shapes a `list` or `summary` covers. Every condition given must hold.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Filter {
+    /// Only shapes whose bounds overlap this rectangle.
+    #[serde(default)]
+    pub region: Option<PdfRect>,
+    /// Leave out shapes lying wholly inside any of these rectangles (up to 16),
+    /// such as a legend's swatches drawn in the same colours as the plan.
+    #[serde(default)]
+    pub exclude: Vec<PdfRect>,
+    #[serde(default)]
+    pub paint: PaintFilter,
+    /// Only shapes in this colour: the fill colour, or the stroke colour for a
+    /// shape that is only stroked (or with `paint: strokes`).
+    #[serde(default)]
+    pub colour: Option<ColourFilter>,
+    /// Only fills painting at least this many square points.
+    #[serde(default)]
+    pub min_area_pt2: Option<f64>,
+    /// Include shapes wholly outside the visible page (crop box). Off by default.
+    #[serde(default)]
+    pub off_page: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum PaintFilter {
+    /// Filled shapes and stroked shapes.
+    #[default]
+    All,
+    /// Filled shapes, whether also stroked or not.
+    Fills,
+    /// Stroked shapes, whether also filled or not.
+    Strokes,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ColourFilter {
+    /// `#rrggbb`, as replies give colours.
+    pub hex: String,
+    /// Largest difference allowed in each of red, green and blue, 0 to 255.
+    /// Default 8.
+    #[serde(default)]
+    pub tolerance: Option<u8>,
+    /// Only this opacity, 0 to 1, within 0.02. The same colour at different
+    /// opacities often means different things.
+    #[serde(default)]
+    pub opacity: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum FillRule {
+    NonZero,
+    EvenOdd,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Fill {
+    /// `#rrggbb`; absent for a pattern or a colour that couldn't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+    pub opacity: f32,
+    pub rule: FillRule,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Stroke {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+    pub opacity: f32,
+    pub width_pt: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Shape {
+    pub id: String,
+    /// Painting order: higher is drawn over lower.
+    pub order: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Fill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Stroke>,
+    pub bounds: PdfRect,
+    /// Area its fill paints by its fill rule, in square points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_pt2: Option<f64>,
+    /// The same in square metres, where the page has a scale at the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2: Option<f64>,
+    /// Length its stroke runs, in points, and in metres where scaled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_m: Option<f64>,
+    /// Subpaths (rings) as drawn, before cleaning.
+    pub rings: usize,
+    /// A clip hides part of it: what shows is less than its outline.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clipped: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub off_page: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum Paint {
+    Fill,
+    Stroke,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ColourGroup {
+    pub paint: Paint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub colour: Option<String>,
+    pub opacity: f32,
+    pub count: usize,
+    /// Fills: total painted area. Strokes: total length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_pt2: Option<f64>,
+    /// Present only when every shape in the group is on a scale.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_pt: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_m: Option<f64>,
+    /// Around every shape in the group.
+    pub bounds: PdfRect,
+    /// The first few shapes, in painting order.
+    pub sample_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Polygon {
+    pub outer: Vec<[f64; 2]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub holes: Vec<Vec<[f64; 2]>>,
+}
+
+/// What cleaning changed.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Repairs {
+    pub duplicate_points: usize,
+    pub spikes: usize,
+    pub degenerate_rings: usize,
+    pub crossings_split: usize,
+    pub redundant_rings: usize,
+    /// Polygons under 0.1 pt² dropped, and their area in all.
+    pub slivers: usize,
+    pub sliver_area_pt2: f64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Outline {
+    pub id: String,
+    /// The area painted as drawn, by the fill rule (fills only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub painted_area_pt2: Option<f64>,
+    /// The area of `polygons`, after cleaning.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_pt2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polygons: Vec<Polygon>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repairs: Option<Repairs>,
+    /// Why no outline could be made; the other fields are then absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Facts about the page read, given with every reply.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PageFacts {
+    pub page: u32,
+    /// The visible page (crop box within media box).
+    pub page_bounds: PdfRect,
+    /// The page had more than 200,000 paths or 4,000,000 points; only the first are read.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub truncated: bool,
+    /// Drawing content that wasn't followed and may hide or alter shapes, with counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub not_read: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
-    Empty,
+    Shapes { facts: PageFacts, paging: Paging, shapes: Vec<Shape> },
+    Summary { facts: PageFacts, paging: Paging, groups: Vec<ColourGroup> },
+    Outlines { facts: PageFacts, outlines: Vec<Outline>, #[serde(default, skip_serializing_if = "Option::is_none")] next_offset: Option<usize> },
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }

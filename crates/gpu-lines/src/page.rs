@@ -1,5 +1,9 @@
 //! The annotations shown on a page, each appearance placed where PDF says it
-//! goes, drawn into shapes.
+//! goes, drawn into shapes; and where a page sits: its visible box and the
+//! matrix from its user space to the page as displayed.
+//!
+//! PATH: crates/gpu-lines/src/page.rs
+//! CONSUMED BY: the app's GPU page reader (src/app/gpu.rs), clips, `paths`
 
 use std::collections::HashSet;
 use std::sync::atomic::AtomicBool;
@@ -97,16 +101,22 @@ fn draw_page<'d>(doc: &'d Document, page_id: ObjectId, placed: Matrix, tolerance
 /// and how big that page is in points.
 pub(crate) fn placed_page(doc: &Document, page_number: u32) -> Result<(ObjectId, Matrix, [f32; 2]), String> {
     let page_id = *doc.get_pages().get(&page_number).ok_or_else(|| format!("there's no page {page_number}"))?;
-    let boxed = |key: &[u8]| inherited(doc, page_id, key).and_then(|b| rectangle(doc, b));
-    let [left, bottom, right, top] = match (boxed(b"MediaBox"), boxed(b"CropBox")) {
-        (Some(media), Some(crop)) => [media[0].max(crop[0]), media[1].max(crop[1]), media[2].min(crop[2]), media[3].min(crop[3])],
-        (media, crop) => crop.or(media).unwrap_or([0.0; 4]),
-    };
+    let [left, bottom, right, top] = visible_box(doc, page_id);
     let quarter_turns = inherited(doc, page_id, b"Rotate").and_then(|r| number(doc, r)).map_or(0, |r| (r / 90.0).round() as i32);
     let (across, up) = (right - left, top - bottom);
     // A quarter or three-quarter turn puts the page on its side.
     let size = if quarter_turns.rem_euclid(2) == 1 { [up, across] } else { [across, up] };
     Ok((page_id, Matrix::translate(-left, -bottom).then(rotated(quarter_turns, across, up)), size))
+}
+
+/// Page `page_id`'s visible area in its user space -- its crop box within its
+/// media box, as pdfium takes it -- as left, bottom, right, top.
+pub(crate) fn visible_box(doc: &Document, page_id: ObjectId) -> [f32; 4] {
+    let boxed = |key: &[u8]| inherited(doc, page_id, key).and_then(|b| rectangle(doc, b));
+    match (boxed(b"MediaBox"), boxed(b"CropBox")) {
+        (Some(media), Some(crop)) => [media[0].max(crop[0]), media[1].max(crop[1]), media[2].min(crop[2]), media[3].min(crop[3])],
+        (media, crop) => crop.or(media).unwrap_or([0.0; 4]),
+    }
 }
 
 /// How big page `page_number` is in points, as `page_shapes` lays it out.

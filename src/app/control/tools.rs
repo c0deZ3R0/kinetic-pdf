@@ -68,17 +68,7 @@ impl App {
             .and_then(|at| self.tools.saved_tool(at))
             .filter(|t| t.key == kind)
             .map_or_else(|| ToolSettings::new(key), |t| t.settings.clone());
-        let mut value = serde_json::to_value(initial).map_err(|e| invalid(e.to_string()))?;
-        if let Some(patch) = patch {
-            merge_settings(&mut value, patch);
-        }
-        let settings: ToolSettings =
-            serde::Deserialize::deserialize(&value).map_err(|e| invalid(e.to_string()))?;
-        // A round trip through the model exposes ignored fields, including objects
-        // whose previous value was null. Validation never depends on saved values.
-        let known = serde_json::to_value(&settings).map_err(|e| invalid(e.to_string()))?;
-        check_fields(&value, &known, "settings")?;
-        validate_settings(&settings)?;
+        let settings = patched_settings(initial, patch.unwrap_or_else(|| serde_json::json!({})))?;
         self.tools.save_tool(&name, &group, key, settings);
         Ok(key.supports_placement())
     }
@@ -116,6 +106,24 @@ impl App {
         self.take_up_saved(at);
         Ok(())
     }
+}
+
+/// Patches `initial` with known settings only, then validates the result. Shared by
+/// saving a preset and restyling a markup, so both accept exactly the same fields.
+pub(super) fn patched_settings(
+    initial: ToolSettings,
+    patch: serde_json::Value,
+) -> std::result::Result<ToolSettings, Error> {
+    let mut value = serde_json::to_value(initial).map_err(|e| invalid(e.to_string()))?;
+    merge_settings(&mut value, patch);
+    let settings: ToolSettings =
+        serde::Deserialize::deserialize(&value).map_err(|e| invalid(e.to_string()))?;
+    // A round trip through the model exposes ignored fields, including objects
+    // whose previous value was null. Validation never depends on saved values.
+    let known = serde_json::to_value(&settings).map_err(|e| invalid(e.to_string()))?;
+    check_fields(&value, &known, "settings")?;
+    validate_settings(&settings)?;
+    Ok(settings)
 }
 
 fn merge_settings(base: &mut serde_json::Value, patch: serde_json::Value) {

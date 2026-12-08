@@ -16,7 +16,7 @@ use eframe::{egui, App as _};
 use kinetic_pdf::{
     app::App,
     control::{text::TextLayer, Action, Command, Data, OperationStatus, PdfRect, RenderRead, RenderRegion, Request, Response, TextDetail},
-    experiment::{Anchor, Request as Experiment},
+    control::markups::{Anchor, Placement, Reply as MarkupsReply, Request as Markups},
     mcp::Server,
 };
 use std::{
@@ -350,10 +350,10 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
-    let preview = live.call(Command::Experiment { request: Experiment::Preview { version: 1, page, kind: "highlight".into(), anchor, saved_tool: None, comment: "Pixel anchor".into() } }, true);
-    let Some(Data::Preview(preview)) = preview.data else { panic!("missing pixel preview") };
+    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into() } } }, true);
+    let Some(Data::Markups(MarkupsReply::Previewed { preview })) = preview.data else { panic!("missing pixel preview") };
     assert_eq!(preview.quads, [PdfRect { left: 360., bottom: 470., right: 390., top: 500. }]);
-    live.call(Command::Experiment { request: Experiment::Commit { preview: preview.id } }, true);
+    live.call(Command::Markups { request: Markups::Commit { preview: preview.id } }, true);
     assert!(live.app.control_state().dirty);
     let (_, detail, after) = image_result(&live.call_raw(Command::RenderPage {
         page, region: None, from_render: Some(RenderRegion { render_id: overview.render_id, rect_px: [20., 30., 50., 60.] }), dpi: Some(72.),

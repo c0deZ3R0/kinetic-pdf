@@ -1,0 +1,311 @@
+//! Markup edits and geometry changes by id, applied all or nothing.
+//!
+//! Edits change what a measurement is called and priced as, its style (a saved
+//! preset or a settings patch validated as presets are), layer, depth and slope, as
+//! the details panel does. Depth follows the Quantities table's rule. Reshapes
+//! replace points, move, add or remove cutouts and add count marks, checked with
+//! the same rules as placement (`place::check_shape`). Every item in a batch is
+//! checked before any is applied; the batch is one undo step.
+//!
+//! PATH: src/app/control/markups/edit.rs
+//! CONSUMED BY: src/app/control/markups.rs (edit, reshape)
+use super::place::{self, check_shape, MOST_LABEL};
+use super::*;
+use crate::app::tools::{ToolKey, ToolSettings};
+use crate::control::markups::{Edit, GeometryChange, Reshape, MAX_BATCH, MAX_VERTICES};
+use markup_model::{Geometry, LayerId, Markup, MarkupKind as Kind, Pt, Slope};
+
+/// Steepest slope accepted, in degrees.
+const STEEPEST: f64 = 89.0;
+
+/// Kinds whose plan lengths or areas a slope corrects.
+fn takes_slope(kind: Kind) -> bool {
+    matches!(kind, Kind::Length | Kind::Polylength | Kind::Area | Kind::Perimeter | Kind::Volume)
+}
+
+/// Settings an existing item takes through its own fields, not a settings patch:
+/// depth and slope keep their kind rules, and an item's layer is moved with `layer`.
+const PATCH_ELSEWHERE: [(&str, &str); 4] = [
+    ("/depth_m", "depth_m"),
+    ("/slope", "slope_degrees"),
+    ("/defaults/layer", "layer"),
+    ("/defaults/layer_colour", "layer"),
+];
+
+/// A depth for an area or volume, by the Quantities table's rule (see
+/// `quantities::with_depth`); 0 clears it.
+fn deepened(m: &Markup, depth_m: f64) -> Result<Markup, Error> {
+    if !matches!(m.kind, Kind::Area | Kind::Volume) {
+        return Err(invalid("Only areas and volumes take a depth"));
+    }
+    if !depth_m.is_finite() || !(0.0..=100_000.0).contains(&depth_m) {
+        return Err(invalid("depth_m must be between 0 and 100000 metres; 0 clears it"));
+    }
+    let depth = (depth_m != 0.0).then_some(depth_m);
+    Ok(crate::app::quantities::with_depth(m, depth))
+}
+
+/// The item restyled by a settings patch in the preset schema, validated as
+/// `save_preset` validates it. An empty patch changes nothing.
+fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
+    if !patch.is_object() {
+        return Err(invalid("settings must be an object in the save_preset settings schema"));
+    }
+    if let Some((_, field)) = PATCH_ELSEWHERE.iter().find(|(path, _)| patch.pointer(path).is_some()) {
+        return Err(invalid(format!("Change this with the edit field {field}, not inside settings")));
+    }
+    let settings = super::super::tools::patched_settings(ToolSettings::of_markup(m), patch.clone())?;
+    let mut restyled = m.clone();
+    settings.apply(&mut restyled);
+    Ok(restyled)
+}
+
+fn with_slope(m: &mut Markup, degrees: f64) -> Result<(), Error> {
+    if !takes_slope(m.kind) {
+        return Err(invalid("Only lengths, areas and volumes take a slope"));
+    }
+    if !degrees.is_finite() || !(0.0..=STEEPEST).contains(&degrees) {
+        return Err(invalid("slope_degrees must be between 0 and 89; 0 clears it"));
+    }
+    m.extras.slope = (degrees != 0.0).then(|| Slope::from_degrees(degrees));
+    Ok(())
+}
+
+fn checked_text(text: &str, what: &str) -> Result<(), Error> {
+    if text.len() > MOST_LABEL {
+        return Err(invalid(format!("{what} may be at most 100,000 bytes")));
+    }
+    Ok(())
+}
+
+/// Every point of a geometry, to check they stay on the page.
+fn every_point(geometry: &Geometry) -> Vec<Pt> {
+    match geometry {
+        Geometry::Ellipse { rect } => vec![rect.min, rect.max],
+        other => other.rings().into_iter().flatten().copied().collect(),
+    }
+}
+
+impl App {
+    pub(super) fn edit_markups(&mut self, items: Vec<Edit>, validate_only: bool) -> Result<Reply, Error> {
+        check_batch(items.len(), MAX_BATCH)?;
+        self.control_measurements()?;
+        let mut failures = Vec::new();
+        let mut edited = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let result = if items[..index].iter().any(|earlier| earlier.id == item.id) {
+                Err(invalid("This id is already edited earlier in the batch; merge the changes"))
+            } else {
+                self.edited(item)
+            };
+            match result {
+                Ok(change) => edited.push(change),
+                Err(error) => failures.push((index, error)),
+            }
+        }
+        if validate_only {
+            return Ok(checks(items.len(), &failures));
+        }
+        if !failures.is_empty() {
+            return Err(batch_failure("edited", items.len(), failures));
+        }
+        let ids = edited.iter().map(|(m, _)| m.id.to_nm()).collect();
+        let commands = self.with_layer_moves(edited);
+        self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));
+        Ok(Reply::Edited { ids })
+    }
+
+    /// One item as it will be, and the layer it moves to, if any.
+    fn edited(&self, item: &Edit) -> Result<(Markup, Option<LayerId>), Error> {
+        let mut m = self.editable_measure(&item.id)?.clone();
+        if let Some(preset) = &item.preset {
+            let saved = self.saved_preset(preset)?;
+            if saved.key() != ToolKey::of_markup(&m) {
+                return Err(invalid(format!("Preset {} draws {}, which does not match this {}", preset.name, saved.key, kind_name(m.kind))));
+            }
+            saved.settings.apply(&mut m);
+        }
+        if let Some(patch) = &item.settings {
+            m = patched(&m, patch)?;
+        }
+        if let Some(label) = &item.label {
+            checked_text(label, "label")?;
+            m.meta.label = label.clone();
+        }
+        if let Some(name) = &item.name {
+            checked_text(name, "name")?;
+            m.meta.name = name.clone();
+        }
+        if let Some(code) = &item.item_code {
+            checked_text(code, "item_code")?;
+            m.meta.item_code = (!code.is_empty()).then(|| code.clone());
+        }
+        if let Some(depth) = item.depth_m {
+            m = deepened(&m, depth)?;
+        }
+        if let Some(degrees) = item.slope_degrees {
+            with_slope(&mut m, degrees)?;
+        }
+        let layer = item.layer.as_deref().map(|name| self.usable_destination(name)).transpose()?;
+        check_shape(&m)?;
+        Ok((m, layer))
+    }
+
+    /// A layer to move markups to, by id or path; it must be visible and unlocked.
+    fn usable_destination(&self, name: &str) -> Result<LayerId, Error> {
+        let layers = self.control_document()?.session.layers();
+        let layer = self
+            .control_layer(name)
+            .ok()
+            .or_else(|| layers.by_path(name))
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("No layer has id or path {name}; list_layers gives them")))?;
+        if layers.is_locked(layer) || !layers.is_visible(layer) {
+            return Err(Error::new(ErrorCode::Unavailable, format!("Layer {name} is hidden or locked; show and unlock it first")));
+        }
+        Ok(layer)
+    }
+
+    /// The edits as Session changes, each moved item put in front on its new
+    /// layer as moving it in the Layers panel does.
+    fn with_layer_moves(&self, edited: Vec<(Markup, Option<LayerId>)>) -> Vec<Command> {
+        let session = &self.doc.as_ref().unwrap().session;
+        let mut placed = std::collections::HashMap::new();
+        let mut destinations: Vec<LayerId> = edited.iter().filter_map(|(_, layer)| *layer).collect();
+        destinations.sort_unstable();
+        destinations.dedup();
+        for to in destinations {
+            let moving: Vec<_> = edited.iter().filter(|(_, layer)| *layer == Some(to)).map(|(m, _)| m.id).collect();
+            if let Some(Command::Batch(moves)) = crate::layering::move_to_layer(session, &moving, to) {
+                for command in moves {
+                    if let Command::ChangeMeasure(moved) = command {
+                        placed.insert(moved.id, (moved.layer, moved.extras.z));
+                    }
+                }
+            }
+        }
+        edited
+            .into_iter()
+            .map(|(mut m, _)| {
+                if let Some(&(layer, z)) = placed.get(&m.id) {
+                    m.layer = layer;
+                    m.extras.z = z;
+                }
+                Command::ChangeMeasure(Box::new(m))
+            })
+            .collect()
+    }
+
+    pub(super) fn reshape_markups(&mut self, items: Vec<Reshape>, validate_only: bool) -> Result<Reply, Error> {
+        check_batch(items.len(), MAX_BATCH)?;
+        let vertices = |item: &Reshape| match &item.change {
+            GeometryChange::Replace { anchor } | GeometryChange::AddCutout { anchor } | GeometryChange::AddMarks { anchor } => anchor.vertex_count(),
+            GeometryChange::Move { .. } | GeometryChange::RemoveCutout { .. } => 0,
+        };
+        if items.iter().map(vertices).sum::<usize>() > MAX_VERTICES {
+            return Err(invalid(format!("A batch may have at most {MAX_VERTICES} vertices; split it")));
+        }
+        self.control_measurements()?;
+        let mut failures = Vec::new();
+        let mut reshaped = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let result = if items[..index].iter().any(|earlier| earlier.id == item.id) {
+                Err(invalid("This id is already reshaped earlier in the batch; one change per item"))
+            } else {
+                self.reshaped(item)
+            };
+            match result {
+                Ok(m) => reshaped.push(m),
+                Err(error) => failures.push((index, error)),
+            }
+        }
+        if validate_only {
+            return Ok(checks(items.len(), &failures));
+        }
+        if !failures.is_empty() {
+            return Err(batch_failure("reshaped", items.len(), failures));
+        }
+        let ids = reshaped.iter().map(|m| m.id.to_nm()).collect();
+        let commands = reshaped.into_iter().map(|m| Command::ChangeMeasure(Box::new(m))).collect();
+        self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));
+        Ok(Reply::Reshaped { ids })
+    }
+
+    /// One item with its geometry changed and checked.
+    fn reshaped(&self, item: &Reshape) -> Result<Markup, Error> {
+        let mut m = self.editable_measure(&item.id)?.clone();
+        let sheet = self.control_page(item.page)?;
+        let doc = self.control_document()?;
+        if doc.sheet_page(sheet) != Some(m.page as usize) {
+            return Err(invalid(format!("Page {} does not show {}; use a page that does", item.page, item.id)));
+        }
+        let geometry = doc.sheet_geometry(sheet).ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry is loading; read the page and retry"))?;
+        match &item.change {
+            GeometryChange::Replace { anchor } => {
+                let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
+                replace_points(&mut m, &resolved.points)?;
+            }
+            GeometryChange::Move { by } => {
+                if !by.iter().all(|n| n.is_finite()) {
+                    return Err(invalid("by must be two finite numbers of PDF points"));
+                }
+                let offset = Pt::new(by[0].into(), by[1].into());
+                m.for_each_place_mut(|p| *p = *p + offset);
+            }
+            GeometryChange::AddCutout { anchor } => {
+                let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
+                let Geometry::Polygon { holes, .. } = &mut m.geometry else {
+                    return Err(invalid("Only areas and volumes take cutouts"));
+                };
+                if resolved.points.len() < 3 {
+                    return Err(invalid("A cutout needs at least 3 points"));
+                }
+                holes.push(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())).collect());
+            }
+            GeometryChange::RemoveCutout { number } => {
+                let Geometry::Polygon { holes, .. } = &mut m.geometry else {
+                    return Err(invalid("Only areas and volumes have cutouts"));
+                };
+                let at = (*number as usize).checked_sub(1).filter(|at| *at < holes.len());
+                let at = at.ok_or_else(|| invalid(format!("There is no cutout {number}; list with vertices to see them")))?;
+                holes.remove(at);
+            }
+            GeometryChange::AddMarks { anchor } => {
+                let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
+                let Geometry::Points { pts } = &mut m.geometry else {
+                    return Err(invalid("Only counts take marks"));
+                };
+                pts.extend(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())));
+            }
+        }
+        let bounds = geometry.bounds;
+        let on_page = |p: &Pt| bounds.contains(p.x as f32, p.y as f32);
+        if !every_point(&m.geometry).iter().all(on_page) {
+            return Err(invalid("The change takes the item off the visible page; keep it inside page_bounds"));
+        }
+        check_shape(&m)?;
+        Ok(m)
+    }
+}
+
+/// New points for an item, read as a placement of its own tool reads them. An
+/// area keeps its cutouts. Text boxes are moved, not redrawn.
+fn replace_points(m: &mut Markup, points: &[[f32; 2]]) -> Result<(), Error> {
+    let file_page = m.page as usize;
+    let replacement = match ToolKey::of_markup(m) {
+        Some(ToolKey::Measure(tool)) => {
+            let kind = tool.kind().ok_or_else(|| invalid("This item cannot be redrawn"))?;
+            place::measurement(kind, points, file_page)?
+        }
+        Some(ToolKey::Draw(drawn)) => place::drawing(drawn, points, file_page)?,
+        _ => return Err(Error::new(ErrorCode::Unsupported, "Text boxes and other items cannot be redrawn; move them instead")),
+    };
+    let holes = match &mut m.geometry {
+        Geometry::Polygon { holes, .. } => std::mem::take(holes),
+        _ => Vec::new(),
+    };
+    m.geometry = replacement.geometry;
+    if let Geometry::Polygon { holes: new_holes, .. } = &mut m.geometry {
+        *new_holes = holes;
+    }
+    Ok(())
+}

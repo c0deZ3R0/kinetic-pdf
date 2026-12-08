@@ -24,7 +24,15 @@
 //!   page's shapes are uploaded apart, as an `Uploaded`, so any number of
 //!   pages share its shaders.
 //!
+//! - `page_paths` runs the same interpreter in recording mode, keeping each
+//!   path a page's content paints as flattened outlines with its colours, for
+//!   reading a drawing's vectors rather than drawing them (`paths`).
+//!
 //! `examples/viewer` puts them on screen next to pdfium's own drawing.
+//!
+//! PATH: crates/gpu-lines/src/lib.rs
+//! CONSUMED BY: the app's GPU page drawing (src/app/gpu.rs), snapping, clips,
+//! erasing, and vector reads (src/vectors.rs)
 
 pub use pdf_content::lopdf;
 
@@ -38,6 +46,7 @@ mod geometry;
 mod image;
 mod interpret;
 mod page;
+mod paths;
 mod pdf;
 mod render;
 mod shapes;
@@ -52,6 +61,7 @@ pub use geometry::Matrix;
 pub use erase_font::{GlyphMetrics, TextMetrics};
 pub use clip::erase_page_with_metrics;
 pub use interpret::{Interpreter, MOST_IMAGE_DENSITY};
+pub use paths::{page_paths, Limits, PagePaths, PaintedPath, PathFill, PathStroke, Rule, Subpath};
 pub use page::{annotation_shapes, page_matrix, page_shapes, page_shapes_unless, page_size, STOPPED};
 pub use render::{cost, Canvas, CanvasBatch, CanvasPool, Mark, PendingImage, Prepared, Progress, Renderer, Tint, Upload, Uploaded};
 pub use shapes::{Blend, Primitive, Run, Shape, Shapes, Style};

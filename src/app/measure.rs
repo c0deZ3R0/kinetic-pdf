@@ -1,6 +1,6 @@
 //! Measurement placement and rendering, shared with assistant markup proposals.
 //! PATH: src/app/measure.rs
-//! CONSUMED BY: the viewer and app/control/experiment.
+//! CONSUMED BY: the viewer and app/control/markups.
 //!
 //! Each is placed by clicking, snapping to the drawing as it goes (see
 //! `scale.rs` and the model's `snap`), and shows what it measures while it's

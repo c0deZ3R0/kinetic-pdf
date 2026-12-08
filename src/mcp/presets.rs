@@ -1,12 +1,16 @@
-//! Focused MCP tools for Kinetic's saved presets and guarded markup placement.
+//! MCP tools for saved presets and single-shape placement.
+//!
+//! `kinetic_save_preset` and `kinetic_select_preset_for_user` manage the user's
+//! saved tools; `kinetic_preview_markup` and `kinetic_commit_markup` place one shape
+//! through the markups area's preview and commit (`control::markups`). Selecting a
+//! preset and applying it to the document are independent. All calls go through
+//! the UI queue; nothing here touches the document.
 //!
 //! PATH: src/mcp/presets.rs
-//! CONSUMED BY: MCP discovery and dispatch. All mutations run through the existing
-//! UI queue; selecting a preset and applying it to a document are independent.
-
+//! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
 use super::*;
+use control::markups::{Anchor, Placement, PresetRef, Reply, Request as Markups};
 use control::{Command, Data, DocumentTarget, Error, ErrorCode, Request};
-use crate::experiment::{Anchor, Request as Placement, SavedTool};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -18,12 +22,15 @@ pub(super) const COMMIT: &str = "kinetic_commit_markup";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Select { preset: SavedTool }
+struct Select {
+    preset: PresetRef,
+}
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct Preview {
     /// Existing saved tool (group and name from list_tools or save_preset). Supply either preset or kind.
-    preset: Option<SavedTool>,
+    preset: Option<PresetRef>,
     /// Built-in tool from list_tools, e.g. measure.area; uses the user's current settings for that kind.
     kind: Option<String>,
     /// One-based displayed sheet.
@@ -33,65 +40,114 @@ struct Preview {
     /// From the latest read, inspect or save_preset. Required for render pixel anchors.
     target: Option<DocumentTarget>,
     /// Visible body for text tools (required); optional label for a pin or markup.
-    #[serde(default)] comment: String,
+    #[serde(default)]
+    comment: String,
 }
+
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct Commit { preview_id: String, target: DocumentTarget }
+struct Commit {
+    preview_id: String,
+    target: DocumentTarget,
+}
 
 fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
-    Tool::new(name, description, Arc::new(serde_json::from_value(schemars::schema_for!(T).to_value()).expect("object schema")))
+    let schema = serde_json::from_value(schemars::schema_for!(T).to_value()).expect("object schema");
+    Tool::new(name, description, Arc::new(schema))
 }
+
 pub(super) fn tools() -> [Tool; 4] {
-    [tool::<control::SavePreset>(SAVE,"Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. Returns its preset reference, placement capability, and an example next call."),
-     tool::<Select>(SELECT,"Select a saved preset for the human to draw with. Does not place a mark. Do not call this before preview_markup."),
-     tool::<Preview>(PREVIEW,"Preview one markup using a saved preset or built-in tool, without selecting it or changing the PDF. Replaces any previous preview."),
-     tool::<Commit>(COMMIT,"Apply the preview as one undoable edit. Pass its preview_id and target unchanged. Does not save the PDF.")]
+    [
+        tool::<control::SavePreset>(SAVE, "Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. Returns its preset reference, placement capability, and an example next call."),
+        tool::<Select>(SELECT, "Select a saved preset for the human to draw with. Does not place a mark. Do not call this before preview_markup."),
+        tool::<Preview>(PREVIEW, "Preview one markup using a saved preset or built-in tool, without selecting it or changing the PDF. Replaces any previous preview. For many shapes use kinetic_markups place."),
+        tool::<Commit>(COMMIT, "Apply the preview as one undoable edit. Pass its preview_id and target unchanged. Does not save the PDF."),
+    ]
+}
+
+fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ErrorData> {
+    serde_json::from_value(args).map_err(|e| ErrorData::invalid_params(e.to_string(), None))
+}
+
+/// The command a call runs, and the target it runs against.
+fn command_of(name: &str, args: Value) -> Result<(Command, Option<DocumentTarget>), ErrorData> {
+    Ok(match name {
+        SAVE => (Command::SavePreset(parse(args)?), None),
+        SELECT => {
+            let Select { preset } = parse(args)?;
+            (Command::SelectSavedTool { name: preset.name, group: preset.group }, None)
+        }
+        PREVIEW => {
+            let p: Preview = parse(args)?;
+            if p.preset.is_some() == p.kind.is_some() {
+                return Err(ErrorData::invalid_params("Supply exactly one of preset or kind", None));
+            }
+            let item = Placement { kind: p.kind, preset: p.preset, page: p.page, anchor: p.anchor, label: p.comment };
+            (Command::Markups { request: Markups::Preview { item } }, p.target)
+        }
+        COMMIT => {
+            let c: Commit = parse(args)?;
+            (Command::Markups { request: Markups::Commit { preview: c.preview_id } }, Some(c.target))
+        }
+        _ => return Err(ErrorData::invalid_params("Unknown preset tool", None)),
+    })
+}
+
+/// Example points for a saved preset's first placement, as page fractions.
+fn example_points(kind: &str) -> Value {
+    match kind {
+        "pin" | "measure.count" => json!([[0.25, 0.25]]),
+        "measure.area" | "measure.angle" | "text.callout" => json!([[0.25, 0.25], [0.5, 0.5], [0.6, 0.25]]),
+        _ => json!([[0.25, 0.25], [0.5, 0.5]]),
+    }
+}
+
+/// What to call next after saving a preset: a preview with example geometry, or
+/// selection for the user when the assistant cannot place this kind.
+fn saved_reply(preset: PresetRef, kind: String, placeable: bool, target: Option<DocumentTarget>, page: usize) -> Value {
+    let example = if placeable {
+        let anchor = json!({"space": "page_fractions", "points": example_points(&kind)});
+        let mut args = json!({"preset": preset, "target": target, "page": page.max(1), "anchor": anchor});
+        if kind.starts_with("text.") {
+            args["comment"] = json!("Replace with the text to display");
+        }
+        json!({"name": PREVIEW, "arguments": args})
+    } else {
+        json!({"name": SELECT, "arguments": {"preset": preset}})
+    };
+    let hint = if placeable {
+        "Example geometry only: replace the page and anchor with the intended location. No selection needed."
+    } else {
+        "Selection only: the assistant cannot place this kind of tool."
+    };
+    json!({"preset": preset, "kind": kind, "can_place": placeable, "target": target, "example_next_call": example, "hint": hint})
+}
+
+/// The compact reply each tool returns.
+fn reply_of(name: &str, response: control::Response) -> Result<Value, Error> {
+    let target = response.state.document;
+    let page = response.state.current_page;
+    Ok(match (name, response.data) {
+        (SAVE, Some(Data::SavedPreset { preset, kind, placeable })) => saved_reply(preset, kind, placeable, target, page),
+        (SELECT, None) => json!({"selected_for_user": true, "target": target}),
+        (PREVIEW, Some(Data::Markups(Reply::Previewed { preview }))) => {
+            let next = json!({"name": COMMIT, "arguments": {"preview_id": preview.id, "target": target}});
+            json!({"preview_id": preview.id, "target": target, "preview": preview, "next_call": next})
+        }
+        (COMMIT, Some(Data::Markups(Reply::Placed { ids }))) => json!({"committed": true, "ids": ids, "target": target}),
+        _ => return Err(Error::new(ErrorCode::Failed, "Unexpected preset operation response")),
+    })
 }
 
 impl Handler {
-    pub(super) async fn preset_tool(&self, name: &str, args: Map<String, Value>, cancel: &CancellationToken) -> Result<CallToolResponse,ErrorData> {
-        let args = Value::Object(args);
-        let invalid = |e: serde_json::Error| ErrorData::invalid_params(e.to_string(), None);
-        let (command,target) = match name {
-            SAVE => (Command::SavePreset(serde_json::from_value(args).map_err(invalid)?),None),
-            SELECT => {
-                let Select {preset} = serde_json::from_value(args).map_err(invalid)?;
-                (Command::SelectSavedTool { name:preset.name, group:preset.group }, None)
-            }
-            PREVIEW => {
-                let p: Preview = serde_json::from_value(args).map_err(invalid)?;
-                if p.preset.is_some() == p.kind.is_some() { return Err(ErrorData::invalid_params("Supply exactly one of preset or kind",None)); }
-                (Command::Experiment { request: Placement::Preview { version:1, page:p.page, kind:p.kind.unwrap_or_default(), anchor:p.anchor, saved_tool:p.preset, comment:p.comment } }, p.target)
-            }
-            COMMIT => {
-                let c: Commit = serde_json::from_value(args).map_err(invalid)?;
-                (Command::Experiment { request:Placement::Commit {preview:c.preview_id} },Some(c.target))
-            }
-            _ => return Err(ErrorData::invalid_params("Unknown preset tool",None)),
+    pub(super) async fn preset_tool(&self, name: &str, args: Map<String, Value>, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
+        let (command, target) = command_of(name, Value::Object(args))?;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let result = self.submit(Request { command, target }, deadline, cancel).await.and_then(|response| reply_of(name, response));
+        let result = match result {
+            Ok(data) => CallToolResult::structured(data),
+            Err(error) => CallToolResult::structured_error(json!({"error": error})),
         };
-        let result = self.submit(Request { command,target },Instant::now()+Duration::from_secs(30),cancel).await.and_then(|r| {
-            let target = r.state.document;
-            Ok(match (name,r.data) {
-                (SAVE,Some(Data::SavedPreset { preset,kind,placeable })) => {
-                    let example = if placeable {
-                        let points = match kind.as_str() {
-                            "pin" | "measure.count" => json!([[0.25,0.25]]),
-                            "measure.area" | "measure.angle" | "text.callout" => json!([[0.25,0.25],[0.5,0.5],[0.6,0.25]]),
-                            _ => json!([[0.25,0.25],[0.5,0.5]]),
-                        };
-                        let mut args = json!({"preset":preset,"target":target,"page":r.state.current_page.max(1),"anchor":{"space":"page_fractions","points":points}});
-                        if kind.starts_with("text.") { args["comment"] = json!("Replace with the text to display"); }
-                        json!({"name":PREVIEW,"arguments":args})
-                    } else { json!({"name":SELECT,"arguments":{"preset":preset}}) };
-                    json!({"preset":preset,"kind":kind,"can_place":placeable,"target":target,"example_next_call":example,"hint":if placeable {"Example geometry only: replace the page and anchor with the intended location. No selection needed."} else {"Selection only: the assistant cannot place this kind of tool."}})
-                }
-                (SELECT,None) => json!({"selected_for_user":true,"target":target}),
-                (PREVIEW,Some(Data::Preview(p))) => json!({"preview_id":p.id,"target":target,"preview":p,"next_call":{"name":COMMIT,"arguments":{"preview_id":p.id,"target":target}}}),
-                (COMMIT,Some(Data::Identifiers(ids))) => json!({"committed":true,"ids":ids,"target":target}),
-                _ => return Err(Error::new(ErrorCode::Failed,"Unexpected preset operation response")),
-            })
-        });
-        Ok(match result { Ok(data)=>CallToolResult::structured(data),Err(e)=>CallToolResult::structured_error(json!({"error":e})) }.into())
+        Ok(result.into())
     }
 }

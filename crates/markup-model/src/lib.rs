@@ -22,6 +22,11 @@
 //! - `transform`: user space to screen, with /Rotate and CropBox
 //! - `affine`: turning and stretching markups
 //! - `hash`: the /KPDF /GeomHash
+//! - `outline`: a drawing's filled subpaths cleaned into simple polygons
+//!
+//! PATH: crates/markup-model/src/lib.rs
+//! CONSUMED BY: the app (session, tools, measuring, saving), pdf-io, and
+//! vector outlines (src/vectors.rs)
 
 pub mod affine;
 pub mod geom;
@@ -30,6 +35,7 @@ pub mod hit;
 pub mod id;
 pub mod layers;
 pub mod markup;
+pub mod outline;
 pub mod quantity;
 pub mod scale;
 pub mod snap;

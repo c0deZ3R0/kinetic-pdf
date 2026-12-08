@@ -10,8 +10,11 @@
 //! forms, and marked content on layers, which is left out while its layer is
 //! off. Everything else is counted in `Shapes::not_drawn`.
 //!
+//! In recording mode (`record_paths`) painted paths are kept as outlines
+//! (`paths`) instead of being drawn, and text and images are skipped.
+//!
 //! PATH: crates/gpu-lines/src/interpret.rs
-//! CONSUMED BY: GPU page and annotation shape readers
+//! CONSUMED BY: GPU page and annotation shape readers; `paths` (recording mode)
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +30,7 @@ use crate::colour::{space, Space};
 use crate::font::Font;
 use crate::geometry::{fill, Matrix, Piece};
 use crate::image::{self, Raw};
+use crate::paths::{triangles_area, Paint, PathFill, PathStroke, Recorder, Rule};
 use crate::pdf::{matrix, rectangle};
 use crate::shapes::{Blend, Shape, Shapes, Unsupported};
 use crate::stroke::{stroke, Cap, Dash, Join, Stroked, Style};
@@ -174,6 +178,8 @@ pub struct Interpreter<'d> {
     /// The layer of each marked-content section open, across forms as well
     /// as within one: what's drawn is on the innermost's.
     marked_layers: Vec<u16>,
+    /// Set in recording mode: painted paths go here rather than into `shapes`.
+    paths: Option<Recorder>,
 }
 
 impl<'d> Interpreter<'d> {
@@ -196,7 +202,19 @@ impl<'d> Interpreter<'d> {
             stop: None,
             shapes: Shapes::default(),
             marked_layers: Vec::new(),
+            paths: None,
         }
+    }
+
+    /// Records painted paths into `recorder` from now on, instead of drawing
+    /// them; text and images are skipped (`crate::paths`).
+    pub(crate) fn record_paths(&mut self, recorder: Recorder) {
+        self.paths = Some(recorder);
+    }
+
+    /// The paths recorded, ending recording mode.
+    pub(crate) fn take_paths(&mut self) -> Option<Recorder> {
+        self.paths.take()
     }
 
     /// Stops reading, between one operator and the next, once `flag` is set:
@@ -591,6 +609,9 @@ impl<'d> Interpreter<'d> {
     /// Shows `items` -- strings, and in a `TJ` array numbers moving between
     /// them -- in the text state's font, glyph by glyph along the line.
     fn show(&mut self, frame: &mut Frame<'d>, items: &[Operand]) {
+        if self.paths.is_some() {
+            return;
+        }
         let text = frame.state.text;
         let Interpreter { fonts, shapes, tessellator, tolerance, .. } = self;
         let font = match text.font.and_then(|key| fonts.get_mut(&key)) {
@@ -638,6 +659,13 @@ impl<'d> Interpreter<'d> {
             b"B*" | b"b*" => (Some(FillRule::EvenOdd), true),
             _ => (None, false),
         };
+        if self.paths.is_some() {
+            // `n` paints nothing: only the clip it may set counts.
+            if rule.is_some() || stroked {
+                self.record_outline(state, outline, rule, stroked);
+            }
+            return;
+        }
         if let Some(rule) = rule {
             match (state.fill, state.fill_pattern) {
                 (None, Some(pattern)) => self.fill_with_pattern(state, outline, rule, pattern),
@@ -650,6 +678,20 @@ impl<'d> Interpreter<'d> {
         if stroked {
             stroke_outline(&mut self.shapes, state, outline, self.tolerance);
         }
+    }
+
+    /// Records `outline` as painted in `state`, filled by `rule` if it has
+    /// one, and stroked or not.
+    fn record_outline(&mut self, state: &State, outline: &[Piece], rule: Option<FillRule>, stroked: bool) {
+        let Interpreter { paths: Some(recorder), tessellator, tolerance, shapes, .. } = self else { return };
+        let fill = rule.map(|rule| PathFill {
+            colour: state.fill,
+            alpha: state.fill_alpha,
+            rule: if rule == FillRule::EvenOdd { Rule::EvenOdd } else { Rule::NonZero },
+            area: fill(outline, rule, *tolerance, tessellator).map(|triangles| triangles_area(&triangles)),
+        });
+        let stroke = stroked.then(|| PathStroke { colour: state.stroke, alpha: state.stroke_alpha, width: state.style.width * state.ctm.length_scale() });
+        recorder.record(outline, Paint { fill, stroke, clip: state.clip }, *tolerance, &shapes.clips);
     }
 
     /// Fills `outline` by `rule` with tiling pattern `pattern`: its cell is
@@ -845,6 +887,9 @@ impl<'d> Interpreter<'d> {
     /// transform, its top row at the top, putting it in the atlas the first
     /// time: in parts, if it's too big for an atlas page.
     fn draw_image(&mut self, state: &State, image: &'d Stream) {
+        if self.paths.is_some() {
+            return;
+        }
         let is_mask = image.dict.get(b"ImageMask").and_then(Object::as_bool).unwrap_or(false);
         let fill = state.fill.filter(|_| is_mask);
         let key = (image as *const Stream as usize, fill.map(|colour| colour.map(f32::to_bits)));

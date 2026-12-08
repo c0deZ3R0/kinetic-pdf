@@ -1,15 +1,180 @@
-//! Markup contract - bulk read, create, edit and delete of markups and measurements - UI-thread execution.
+//! Markups area - read, place, edit, reshape, delete and select markups and measurements.
 //!
-//! Runs `control::markups::Request` through the normal Session and document guards.
-//! Scaffold: the owning workstream implements the operations.
+//! Runs `control::markups::Request` on the UI thread through the same Session
+//! commands and guards as the UI: edits need an editable document, refuse items on
+//! hidden or locked layers, keep undo (one step per batch) and never touch PDFium.
+//! Placement, preview and commit share one core (`place`). Ids are measurement ids (`KPDF-...`); delete and select also take the
+//! numeric ids `list_annotations` gives highlights and imported drawings.
 //!
 //! PATH: src/app/control/markups.rs
-//! CONSUMED BY: src/app/control.rs dispatch
-use super::*;
+//! CONSUMED BY: src/app/control.rs (dispatch of `Command::Markups`, the window's draft),
+mod anchor;
+mod edit;
+mod list;
+mod manage;
+mod place;
+mod preview;
+mod table;
+#[cfg(test)]
+mod tests;
 
-impl App {
-    pub(super) fn control_markups(&mut self, request: api::markups::Request) -> std::result::Result<api::Data, Error> {
-        let _ = request;
-        Err(Error::new(ErrorCode::Unsupported, "Not implemented in this build"))
+use super::*;
+use crate::app::quantities::RowId;
+use crate::control::markups::{self as contract, Check, Reply};
+
+pub(super) use preview::Draft;
+
+/// One edit, placement or geometry change that failed, by its position in the batch.
+type Failure = (usize, Error);
+
+/// An item kind as the contract names it: `area`, `count`, `box`, `text`, ...
+fn kind_name(kind: markup_model::MarkupKind) -> String {
+    serde_json::to_value(kind)
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_lowercase))
+        .unwrap_or_default()
+}
+
+/// Model quantities as the contract carries them.
+fn quantities_of(q: &markup_model::Quantities) -> contract::Quantities {
+    contract::Quantities {
+        length_m: q.length_m,
+        area_m2: q.area_m2,
+        perimeter_m: q.perimeter_m,
+        volume_m3: q.volume_m3,
+        count: q.count,
+        angle_deg: q.angle_deg,
+        radius_m: q.radius_m,
+        diameter_m: q.diameter_m,
+        uncalibrated: q.uncalibrated,
     }
 }
+
+/// A row id as the contract carries it.
+fn row_name(row: RowId) -> String {
+    match row {
+        RowId::Measure(id) => id.to_nm(),
+        RowId::Note(uid) | RowId::Drawing(uid) => uid.to_string(),
+    }
+}
+
+/// Checks a batch's size before any item is looked at.
+fn check_batch(count: usize, most: usize) -> Result<(), Error> {
+    if count == 0 || count > most {
+        return Err(invalid(format!("Give between 1 and {most} items")));
+    }
+    Ok(())
+}
+
+/// Every item's result in request order, for a `validate_only` reply.
+fn checks(count: usize, failures: &[Failure]) -> Reply {
+    let items = (0..count)
+        .map(|index| Check { index, error: failures.iter().find(|(at, _)| *at == index).map(|(_, e)| e.message.clone()) })
+        .collect();
+    Reply::Validated { valid: failures.is_empty(), items }
+}
+
+/// One error for a whole failed batch, naming each failing item. It keeps the
+/// items' own code when they share one, so `busy` still means "retry".
+fn batch_failure(verb: &str, count: usize, failures: Vec<Failure>) -> Error {
+    const LISTED: usize = 20;
+    let code = failures[0].1.code.clone();
+    let shared = failures.iter().all(|(_, e)| e.code == code);
+    let mut message = format!("{} of {count} items failed; nothing was {verb}.", failures.len());
+    for (index, error) in failures.iter().take(LISTED) {
+        message.push_str(&format!(" Item {index}: {}", error.message));
+    }
+    if failures.len() > LISTED {
+        message.push_str(" Run with validate_only for the rest.");
+    }
+    let code = if shared { code } else { ErrorCode::InvalidParameters };
+    Error::new(code, message)
+}
+
+impl App {
+    pub(super) fn control_markups(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
+        use contract::Request as R;
+        let reply = match request {
+            R::List { page, region, layer, kinds, preset, label, vertices, totals, offset, limit } => {
+                let filter = list::Filter { page, region, layer, kinds, preset, label };
+                self.list_markups(filter, vertices, totals, offset, limit)?
+            }
+            R::Place { items, validate_only } => self.place_markups(items, validate_only)?,
+            R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
+            R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
+            R::Delete { ids } => self.delete_markups(ids)?,
+            R::Select { ids, reveal } => self.select_markups(ids, reveal)?,
+            R::Quantities { offset, limit } => self.quantity_table(offset, limit)?,
+            R::ExportCsv { path, overwrite } => self.export_quantity_csv(&path, overwrite)?,
+            R::Preview { item } => self.preview_markup(item)?,
+            R::Commit { preview } => self.commit_markup(&preview)?,
+            R::Discard => self.discard_markup(),
+        };
+        Ok(api::Data::Markups(reply))
+    }
+
+    /// Places every item as one undo step, or none of them.
+    fn place_markups(&mut self, items: Vec<contract::Placement>, validate_only: bool) -> Result<Reply, Error> {
+        check_batch(items.len(), contract::MAX_BATCH)?;
+        let vertices: usize = items.iter().map(|item| item.anchor.vertex_count()).sum();
+        if vertices > contract::MAX_VERTICES {
+            return Err(invalid(format!("A batch may have at most {} vertices; split it", contract::MAX_VERTICES)));
+        }
+        self.control_measurements()?;
+        let mut failures = Vec::new();
+        let mut planned = Vec::new();
+        let mut positions = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            match self.plan_placement(item) {
+                Ok(plan) => {
+                    planned.push(plan);
+                    positions.push(index);
+                }
+                Err(error) => failures.push((index, error)),
+            }
+        }
+        let staged = match self.stage_placements(planned) {
+            Ok(staged) => Some(staged),
+            Err(errors) => {
+                failures.extend(errors.into_iter().map(|(at, error)| (positions[at], error)));
+                None
+            }
+        };
+        failures.sort_by_key(|(index, _)| *index);
+        if validate_only {
+            return Ok(checks(items.len(), &failures));
+        }
+        match staged {
+            Some(staged) if failures.is_empty() => Ok(Reply::Placed { ids: self.apply_staged(staged) }),
+            _ => Err(batch_failure("placed", items.len(), failures)),
+        }
+    }
+
+    /// The row an id names: a measurement, or a highlight or imported drawing.
+    fn row_of(&self, id: &str) -> Result<RowId, Error> {
+        let session = &self.control_document()?.session;
+        let missing = || Error::new(ErrorCode::NotFound, format!("No markup has id {id}; list markups or annotations again"));
+        if let Some(measure) = markup_model::MarkupId::from_nm(id) {
+            return session.measures().get(measure).map(|_| RowId::Measure(measure)).ok_or_else(missing);
+        }
+        let uid: u64 = id.parse().map_err(|_| missing())?;
+        if session.highlight(uid).is_some() {
+            return Ok(RowId::Note(uid));
+        }
+        session.markup(uid).map(|_| RowId::Drawing(uid)).ok_or_else(missing)
+    }
+
+    /// A measurement by id, refused when its layer is hidden or locked.
+    fn editable_measure(&self, id: &str) -> Result<&markup_model::Markup, Error> {
+        let session = &self.control_document()?.session;
+        let measure = markup_model::MarkupId::from_nm(id)
+            .and_then(|id| session.measures().get(id))
+            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("No measurement or shape has id {id}; list markups again")))?;
+        if !session.layers().is_editable(measure) {
+            let path = session.layers().path(measure.layer);
+            return Err(Error::new(ErrorCode::Unavailable, format!("{id} is on hidden or locked layer {path}; show and unlock it first")));
+        }
+        Ok(measure)
+    }
+}
+

@@ -9,7 +9,6 @@
 //! CONSUMED BY: App frame loop (src/app/mod.rs); requests arrive from src/mcp
 use super::*;
 mod demo;
-mod experiment;
 mod operations;
 mod reads;
 mod scale;
@@ -35,7 +34,7 @@ pub(super) struct Control {
     renders: render::Renders,
     demo: Option<crate::demo::Player>,
     pub(super) findings_enabled: bool,
-    draft: Option<experiment::Draft>,
+    draft: Option<markups::Draft>,
     next_preview: u64,
     verified_scale: Option<scale::Proposal>,
     failed_scale_check: Option<(DocumentTarget, u32, api::page_scale::AxisRatios)>,
@@ -283,9 +282,6 @@ impl App {
             }
             C::ListPdfFindings { page, offset } => data = Some(self.list_pdf_findings(page, offset)?),
             C::Once { .. } => unreachable!("replay wrapper is handled before target validation"),
-            C::Experiment { request } => {
-                data = self.control_experiment(request)?;
-            }
             C::RunDemo { script } => {
                 self.control_start_demo(script)?;
                 data = Some(api::Data::Demo(
@@ -501,7 +497,7 @@ impl App {
                 ))
             }
             C::SavePreset(spec) => {
-                let preset = crate::experiment::SavedTool { name: spec.name.trim().into(), group: spec.group.trim().into() };
+                let preset = api::markups::PresetRef { name: spec.name.trim().into(), group: spec.group.trim().into() };
                 let placeable = self.control_configure_tool(spec.name, spec.group, spec.kind.clone(), spec.settings, spec.replace)?;
                 data = Some(api::Data::SavedPreset { preset, kind: spec.kind, placeable });
             }
@@ -763,16 +759,13 @@ fn checked_path(path: &str, existing: bool) -> std::result::Result<PathBuf, Erro
 }
 fn requires_target(command: &api::Command) -> bool {
     match command {
-        api::Command::Markups { request } => return request.mutates(),
+        api::Command::Markups { request } => return request.requires_target(),
         api::Command::Vectors { request } => return request.mutates(),
         _ => {}
     }
     matches!(
         command,
-        api::Command::Experiment {
-            request: crate::experiment::Request::Commit { .. }
-                | crate::experiment::Request::Preview { anchor: crate::experiment::Anchor::RenderPixels { .. }, .. }
-        } | api::Command::RememberPdfFinding { .. } | api::Command::ListPdfFindings { .. } | api::Command::RenderPage { .. }
+        api::Command::RememberPdfFinding { .. } | api::Command::ListPdfFindings { .. } | api::Command::RenderPage { .. }
             | api::Command::Save
             | api::Command::SaveAs { .. }
             | api::Command::CreateLayer { .. }

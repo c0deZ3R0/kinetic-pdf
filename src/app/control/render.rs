@@ -2,7 +2,7 @@
 //! Pending erasures prevent new images and invalidate retained image bytes.
 //!
 //! PATH: src/app/control/render.rs
-//! CONSUMED BY: control dispatch and experiment preview; PDF work stays on the worker.
+//! CONSUMED BY: control dispatch and markup previews; PDF work stays on the worker.
 
 use super::*;
 use crate::control::{Operation, OperationStatus, RenderOmission, RenderRead, RenderRegion};
@@ -236,7 +236,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::experiment::{Anchor as PlacementAnchor, Request as Experiment};
+    use crate::control::markups::{Anchor as PlacementAnchor, Placement, Reply, Request as Markups};
 
     fn setup() -> (App, Receiver<Request>, PageGeometry) {
         let (mut app, _) = crate::app::tests::app_with_a_document();
@@ -280,16 +280,16 @@ mod tests {
         doc.arrange.click(0, false, false);
         assert!(doc.arrange.duplicate());
         let (id, render) = finish(&mut app, &rx, g);
-        let preview = |page, x| api::Command::Experiment { request: Experiment::Preview {
-            version: 1, page, kind: "highlight".into(), saved_tool: None, comment: "image".into(),
+        let preview = |page, x| api::Command::Markups { request: Markups::Preview { item: Placement {
+            kind: Some("highlight".into()), preset: None, page, label: "image".into(),
             anchor: PlacementAnchor::RenderPixels { render_id: render.render_id.clone(), points: vec![[x, 20.], [x + 20., 40.]] },
-        } };
+        } } };
         assert_eq!(call(&mut app, preview(2, 0.)).unwrap_err().code, ErrorCode::InvalidParameters);
         let stale = app.control_state().document;
         for x in [0., 50.] {
-            let Some(api::Data::Preview(draft)) = call(&mut app, preview(1, x)).unwrap().data else { panic!("missing preview") };
+            let Some(api::Data::Markups(Reply::Previewed { preview: draft })) = call(&mut app, preview(1, x)).unwrap().data else { panic!("missing preview") };
             assert!(g.bounds.contains(draft.points[0][0], draft.points[0][1]));
-            call(&mut app, api::Command::Experiment { request: Experiment::Commit { preview: draft.id } }).unwrap();
+            call(&mut app, api::Command::Markups { request: Markups::Commit { preview: draft.id } }).unwrap();
         }
         assert_eq!(app.doc.as_ref().unwrap().session.highlights().len(), 2);
         let outcome = app.execute_control(api::Request { command: preview(1, 90.), target: stale });
