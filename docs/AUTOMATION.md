@@ -66,7 +66,7 @@ view sharp and has settled its navigation targets, not that a video recorder cap
 
 | Area | Commands |
 |---|---|
-| State/read | inspect, list_pages, read_text, list_annotations, list_layers, list_tools, tool_schema |
+| State/read | inspect, list_pages, read_text, render_page, list_annotations, list_layers, list_tools, tool_schema |
 | File | open (absolute PDF path), save, save_as (absolute path; explicit overwrite) |
 | Document | set_page_label, insert_blank_page, create_layer, rename_layer, select_layer |
 | Tools | configure_tool, select_tool, select_saved_tool |
@@ -171,6 +171,50 @@ after an erasure, undo of one, or a change of the find text, `search_results` an
 1,000), with the same paging fields. Each item's `page` is the requested page when
 filtered (also for a sheet duplicating another), otherwise the first sheet showing it,
 or `null` when no sheet shows it.
+
+### Rendering a page or detail
+
+Call `render_page` with the current document `target` and a one-based displayed `page`.
+It renders off screen and does not navigate. Omit both crop inputs for a page overview,
+pass `region: {left,bottom,right,top}` in unrotated PDF points (the same as `read_text`),
+or pass `from_render: {render_id,rect_px:[left,top,right,bottom]}` to crop from an
+image of the same displayed sheet. PDF regions are clipped to the visible box;
+pixel regions must fit inside the image. Only one render can be pending per window.
+
+The PNG is an MCP image block alongside structured metadata (`data.kind: "render"`).
+The response includes `render_id`, the capture `target`, `page`, exact `page_bounds`,
+covered `region` (rounded outward to 0.01 pt and clipped), `size_px`, `rotation_quarters`
+(file rotation plus sheet turns), `pixels_per_pt`, and `limited` when explicit DPI had
+to be reduced. Both transforms, `pixel_to_pdf_pt` and `pdf_to_pixel`, are arrays
+`[a,b,c,d,e,f]` for `(a*x+b*y+c, d*x+e*y+f)`. Pixels have a top-left origin, x right,
+y down; valid edge coordinates run through `(width,height)`. Pixel indices have centres
+`(i+0.5,j+0.5)`. Use the transforms, not the rounded `region`, for exact mapping.
+
+Output is limited to a 1,568 px long edge and 1,568 padded 28 × 28 pixel patches.
+Optional `dpi` (1–600) is a ceiling; output may be smaller to fit. An A1 overview is
+about 40 DPI: request a detail of about 510 × 340 pt at `dpi: 150` for roughly
+1,063 × 709 px. Prefer positioned text for precision; some hosts may resize or drop images.
+
+The calling tool waits up to about 25 seconds. If it returns pending, poll the operation
+without a target. The latest PNG can be fetched repeatedly for up to 30 seconds or until
+superseded or invalidated. IDs retain only transforms for up to 10 minutes (last 64).
+They survive ordinary edits but not a file revision, arrangement change, window change,
+or access revocation. The old picture may no longer show current contents. Supply the
+current target to newer requests. To propose markup from pixels, use experiment preview
+with `anchor: {space:"render_pixels",render_id,points:[[x,y],…]}` and the same displayed
+page. The existing local experimental opt-in and preview/commit checks still apply.
+
+The image shows saved appearances and live highlight changes. `unsaved_not_shown` names
+other changes not reflected in the image: `markups`, `measurements`, `scales`, `layers`,
+`layer_visibility`, `pins`, `page_label`, or `annotation_notes`. PDFium may draw saved
+hidden-layer annotations; unsaved layer changes and deleted saved non-highlight markups
+may leave content visible in the image. Don't treat the render as matching the viewer's
+visibility settings. Viewer overlays such as selection and search tint are not rendered.
+
+**Unsaved erasures:** A sheet affected by an unsaved erasure cannot be rendered. Pixels
+captured before a subsequent erasure on that source page are also unavailable to polls,
+even if the erasure was quickly undone. This protects content the user removed; it does
+not save the file, revoke images already delivered, or invalidate transform-only anchors.
 
 ### Asynchronous work and retries
 

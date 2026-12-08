@@ -4,15 +4,18 @@
 //! annotation bounds) land back on the same text when passed to add_highlight,
 //! on a rotated page whose crop box is offset from the origin, and that text
 //! beyond a crop box cutting through a line is never offered as placeable.
+//! Renders arrive as native MCP images and feed experimental pixel anchors.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
 #![cfg(feature = "mcp")]
 mod common;
+use base64::{Engine, prelude::BASE64_STANDARD};
 use eframe::{egui, App as _};
 use kinetic_pdf::{
     app::App,
-    control::{text::TextLayer, Command, Data, OperationStatus, PdfRect, Request, Response, TextDetail},
+    control::{text::TextLayer, Action, Command, Data, OperationStatus, PdfRect, RenderRead, RenderRegion, Request, Response, TextDetail},
+    experiment::{Anchor, Request as Experiment},
     mcp::Server,
 };
 use std::{
@@ -30,12 +33,16 @@ struct Live {
 }
 impl Live {
     fn tick(&mut self) {
+        self.frame_with(Vec::new());
+    }
+    fn frame_with(&mut self, events: Vec<egui::Event>) -> egui::FullOutput {
         self.clock += 0.02;
         let app = &mut self.app;
         let frame = &mut self.frame;
         let mut output = self.ctx.run_ui(
             egui::RawInput {
                 time: Some(self.clock),
+                events,
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::vec2(1200.0, 900.0),
@@ -45,6 +52,37 @@ impl Live {
             |ui| app.ui(ui, frame),
         );
         output.textures_delta.clear();
+        output
+    }
+    fn click_label(&mut self, label: &str) {
+        fn labels(shape: egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((t.galley.text().into(), t.pos + 0.5 * t.galley.size())),
+                egui::Shape::Vec(shapes) => shapes.into_iter().for_each(|s| labels(s, out)),
+                _ => {}
+            }
+        }
+        let mut painted = Vec::new();
+        let mut events = Vec::new();
+        let pos = (0..12).find_map(|_| {
+            painted.clear();
+            for s in self.frame_with(std::mem::take(&mut events)).shapes { labels(s.shape, &mut painted); }
+            let found = painted.iter().find(|(text, _)| text == label).map(|(_, pos)| *pos);
+            if found.is_none() {
+                if let Some(&(_, pos)) = painted.iter().find(|(text, _)| text == "Assistant access (MCP)") {
+                    events = vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -250.), phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE,
+                    }];
+                }
+            }
+            found
+        }).unwrap_or_else(|| panic!("Button not visible: {label}; painted labels: {painted:?}"));
+        for pressed in [true, false] {
+            self.frame_with(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+            }]);
+        }
     }
     fn rpc(&mut self, request: serde_json::Value) -> serde_json::Value {
         let url = self.server.url().to_string();
@@ -75,15 +113,16 @@ impl Live {
             std::thread::sleep(Duration::from_millis(2));
         }
     }
-    fn call(&mut self, command: Command, targeted: bool) -> Response {
-        let target = targeted
-            .then(|| self.app.control_state().document)
-            .flatten();
+    fn call_raw(&mut self, command: Command, targeted: bool) -> serde_json::Value {
+        let target = targeted.then(|| self.app.control_state().document).flatten();
         let request = Request { command, target };
-        let result = self.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_control","arguments":request}}));
-        let result = &result["result"];
+        let mut result = self.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_control","arguments":request}}));
+        let result = result["result"].take();
         assert_ne!(result["isError"], true, "{}", result["structuredContent"]);
-        serde_json::from_value(result["structuredContent"].clone()).unwrap()
+        result
+    }
+    fn call(&mut self, command: Command, targeted: bool) -> Response {
+        serde_json::from_value(self.call_raw(command, targeted)["structuredContent"].take()).unwrap()
     }
     fn wait(&mut self, response: Response) {
         let Some(mut operation) = response.operation else {
@@ -219,6 +258,64 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     }
 }
 
+fn image_result(value: &serde_json::Value) -> (u64, RenderRead, Vec<u8>) {
+    let metadata = &value["structuredContent"];
+    let response: Response = serde_json::from_value(metadata.clone()).unwrap();
+    assert!(metadata.get("image_png").is_none() && response.image_png.is_none());
+    let op = response.operation.unwrap();
+    assert_eq!(op.status, OperationStatus::Complete, "test image must return in the originating call");
+    let Some(Data::Render(render)) = response.data else { panic!("missing render metadata") };
+    let content = value["content"].as_array().unwrap();
+    assert_eq!(content.len(), 2, "structured JSON fallback and one image");
+    assert_eq!(serde_json::from_str::<serde_json::Value>(content[0]["text"].as_str().unwrap()).unwrap(), *metadata);
+    assert_eq!(content[1]["type"], "image");
+    assert_eq!(content[1]["mimeType"], "image/png");
+    let png = BASE64_STANDARD.decode(content[1]["data"].as_str().unwrap()).unwrap();
+    let mut reader = png::Decoder::new(std::io::Cursor::new(png)).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    let info = reader.next_frame(&mut pixels).unwrap();
+    assert_eq!([info.width, info.height], render.size_px);
+    assert_eq!(info.color_type, png::ColorType::Rgb);
+    (op.id, render, pixels)
+}
+
+fn render_and_preview_over_http(live: &mut Live) {
+    let page = 1;
+    let region = PdfRect { left: 330., bottom: 450., right: 450., top: 540. };
+    let command = || Command::RenderPage { page, region: Some(region), from_render: None, dpi: Some(72.) };
+    let (id, overview, before) = image_result(&live.call_raw(command(), true));
+    assert_eq!(overview.rotation_quarters, 1);
+    assert_eq!(overview.page_bounds, PdfRect { left: 36., bottom: 30., right: 580., top: 750. });
+    let (_, same, repeated) = image_result(&live.call_raw(Command::PollOperation { id }, false));
+    assert_eq!(same.render_id, overview.render_id);
+    assert_eq!(before, repeated);
+    assert!(!live.app.control_state().dirty, "rendering is read only");
+
+    // Use the real local opt-in; no transport command can toggle it.
+    live.call(Command::Invoke { action: Action::CommandPalette }, false);
+    live.call(Command::PaletteQuery { query: "Settings".into() }, false);
+    live.call(Command::PaletteChoose { label: "Settings…".into() }, true);
+    live.click_label("Allow experimental markup proposals for this window");
+    live.click_label("Done");
+    let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
+    let preview = live.call(Command::Experiment { request: Experiment::Preview { version: 1, page, kind: "highlight".into(), anchor, saved_tool: None, comment: "Pixel anchor".into() } }, true);
+    let Some(Data::Preview(preview)) = preview.data else { panic!("missing pixel preview") };
+    assert_eq!(preview.quads, [PdfRect { left: 360., bottom: 470., right: 390., top: 500. }]);
+    live.call(Command::Experiment { request: Experiment::Commit { preview: preview.id } }, true);
+    assert!(live.app.control_state().dirty);
+    let (_, detail, after) = image_result(&live.call_raw(Command::RenderPage {
+        page, region: None, from_render: Some(RenderRegion { render_id: overview.render_id, rect_px: [20., 30., 50., 60.] }), dpi: Some(72.),
+    }, true));
+    assert_eq!(detail.region, preview.quads[0]);
+    let ix = |size: [u32; 2], x, y| ((y * size[0] + x) * 3) as usize;
+    let a = ix(overview.size_px, 35, 45);
+    let b = ix(detail.size_px, 15, 15);
+    assert_eq!(&before[a..a+3], &[255; 3]);
+    assert_ne!(&after[b..b+3], &[255; 3], "the next image must show the unsaved highlight");
+    live.call(Command::Invoke { action: Action::Undo }, true);
+    assert!(!live.app.control_state().dirty);
+}
+
 #[test]
 fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     // Bind PDFium from its usual location before redirecting LOCALAPPDATA:
@@ -287,6 +384,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert_eq!(live.app.control_state().current_page, 2);
     live.call(Command::GoToPage { page: 1 }, true);
     positions_round_trip_into_highlights(&mut live);
+    render_and_preview_over_http(&mut live);
     live.call(
         Command::AddHighlight {
             page: 1,
