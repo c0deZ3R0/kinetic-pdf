@@ -1,0 +1,14 @@
+{
+  "manifest_version": "0.3",
+  "name": "kinetic-pdf",
+  "display_name": "Kinetic PDF",
+  "version": "0.1.0",
+  "description": "Work with the Kinetic PDF windows you allow in Assistant access.",
+  "author": { "name": "Kinetic PDF" },
+  "server": {
+    "type": "binary",
+    "entry_point": "server/kinetic-claude.exe",
+    "mcp_config": { "command": "${__dirname}/server/kinetic-claude.exe", "args": [] }
+  },
+  "compatibility": { "platforms": ["win32"] }
+}

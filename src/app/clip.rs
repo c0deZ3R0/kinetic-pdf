@@ -18,7 +18,8 @@
 //!
 //! The Cut and Erase tools share the same path (`lift_as`), which automation
 //! calls with the tool it wants; a lift automation waits for can put its piece
-//! down once it's on the clipboard (`Clipping::then`).
+//! down only if its original document target and grant still admit it. A manual
+//! lift only publishes to the clipboard; Ctrl+V remains a separate gesture.
 //!
 //! PATH: src/app/clip.rs
 //! CONSUMED BY: the page view's area tools (src/app/pages.rs), page content
@@ -194,6 +195,12 @@ pub(super) struct Clipping {
 /// What to do once automation's lift is done.
 pub(super) struct Then {
     pub(super) lift: u64,
+    /// Captured after the cut's own erasure. Arrangement revision + displayed
+    /// index identifies a sheet even when several sheets show the same page.
+    pub(super) target: crate::control::DocumentTarget,
+    /// Capability of the request that started this lift, not the currently
+    /// enabled server (which may now have a completely different grant).
+    pub(super) admission: Option<crate::control::Admission>,
     /// The sheet to put it down on, and its middle there as seen (`put_down`):
     /// `None` for where it came from.
     pub(super) place: Option<(usize, Option<[f32; 2]>)>,
@@ -378,16 +385,16 @@ impl App {
         let overlays = if clipping { overlays(doc, page) } else { Vec::new() };
         let capture = Capture { page, to_clip, size, outline, annotations: clipping, erased, layer_erased, only_layer: layer, overlays, reply };
         // The thread reading the pages has the file parsed already; with no
-        // GPU there's none, and a thread of its own reads the file.
+        // GPU there's none, so parse the same immutable revision off thread.
         let capture = match doc.render.reader.as_ref() {
             Some(reader) => reader.capture(capture).err(),
             None => Some(capture),
         };
         if let Some(capture) = capture {
-            let path = doc.path.clone();
+            let snapshot = doc.snapshot.clone();
             let ctx = self.ctx.clone();
             let run = move || {
-                let parsed = std::fs::read(&path).map_err(|e| e.to_string()).and_then(|bytes| lopdf::Document::load_mem(&bytes).map_err(|e| e.to_string()));
+                let parsed = lopdf::Document::load_mem(snapshot.bytes()).map_err(|e| e.to_string());
                 capture.run(parsed.as_ref().map_err(Clone::clone));
                 ctx.request_repaint();
             };
@@ -411,22 +418,35 @@ impl App {
         self.clipping.lifting.is_some()
     }
 
-    /// Finishes automation's lift, if it's the one waited for: puts the
-    /// piece down as asked and keeps what came of it.
-    fn settle_lift(&mut self, result: Result<Copied, String>) {
-        let Some(then) = self.clipping.then.take() else { return };
-        let result = result.map(|copied| {
-            let size = copied.items.iter().find_map(|item| match item {
-                super::copying::Item::Measure(m) => m.extras.clip.as_ref().map(|art| art.size),
-                super::copying::Item::Drawing(_) => None,
-            });
-            let rows = match then.place {
-                Some((sheet, at)) => self.put_down(copied, sheet, at),
-                None => Vec::new(),
+    /// The UI thread starts the completion here. Do not publish even to the
+    /// shared clipboard until the original assistant request is revalidated.
+    fn finish_lift(&mut self, copied: Copied, size: [f64; 2], done: &str) {
+        let Some(then) = self.clipping.then.take() else {
+            self.hold(copied);
+            self.toast(done.to_owned());
+            return;
+        };
+        let result = self.check_lift_completion(&then).and_then(|()| {
+            let rows = if let Some((sheet, at)) = then.place {
+                let rows = self.put_down(copied.clone(), sheet, at);
+                if rows.is_empty() {
+                    return Err("Nothing could be placed on that sheet".to_owned());
+                }
+                rows
+            } else {
+                Vec::new()
             };
-            (size.unwrap_or_default(), rows)
+            self.hold(copied);
+            Ok((size, rows))
         });
+        self.toast(result.as_ref().map_or_else(|why| why.clone(), |_| done.to_owned()));
         self.clipping.outcome = Some(Outcome { lift: then.lift, result });
+    }
+
+    fn fail_lift(&mut self, error: String) {
+        if let Some(then) = self.clipping.then.take() {
+            self.clipping.outcome = Some(Outcome { lift: then.lift, result: Err(error) });
+        }
     }
 
     /// Once a frame: takes a clip lifted since the last, onto the clipboard,
@@ -439,20 +459,19 @@ impl App {
                 Ok(Ok(lifted)) => {
                     self.clipping.lifting = None;
                     crate::worker::trace(format_args!("clip: kept {} of {} painted, {} bytes", lifted.kept, lifted.kept + lifted.dropped, lifted.art.pdf.len()));
+                    let size = lifted.art.size;
                     let copied = Copied::clip(lifted.art, sheet, corners);
-                    self.hold(copied.clone());
-                    self.toast(done.to_owned());
-                    self.settle_lift(Ok(copied));
+                    self.finish_lift(copied, size, done);
                 }
                 Ok(Err(error)) => {
                     self.clipping.lifting = None;
                     self.toast(format!("Couldn't clip that: {error}"));
-                    self.settle_lift(Err(error));
+                    self.fail_lift(error);
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.clipping.lifting = None;
                     self.toast("Couldn't clip that.".to_owned());
-                    self.settle_lift(Err("The lift stopped without a result".to_owned()));
+                    self.fail_lift("The lift stopped without a result".to_owned());
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             }

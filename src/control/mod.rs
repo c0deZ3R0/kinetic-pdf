@@ -22,7 +22,7 @@ pub mod vectors;
 mod queue;
 pub(crate) mod replay;
 pub mod text;
-pub use queue::{channel, Client, Inbox, Ticket};
+pub use queue::{channel, Admission, Client, Inbox, Ticket};
 #[cfg(feature = "mcp")]
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};

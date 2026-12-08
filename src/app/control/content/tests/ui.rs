@@ -119,14 +119,15 @@ fn notice_displays_all_permissions_and_warnings_within_the_modal() {
             _ => None,
         })
         .collect();
-    let left = labels.iter().find(|t| t.galley.text() == "Enable assistant access?").unwrap().pos.x;
+    let left = labels.iter().find(|t| t.galley.text() == "Enable MCP for every window?").unwrap().pos.x;
     for words in [
         "bearer token can",
         "read text",
         "erase, cut or clip",
         "saved tool presets",
         "clients you trust",
-        "shared credential lasts",
+        "now and after restarts",
+        "Revoke also invalidates the credential",
         "responsible for third-party",
         "Enable MCP",
         "Cancel",

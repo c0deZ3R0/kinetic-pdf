@@ -17,18 +17,20 @@ pub(super) fn version() -> &'static str {
     WIRE.get_or_init(|| {
         let schema = serde_json::to_vec(&crate::mcp::all_tools()).expect("static MCP tool schemas");
         let digest: String = Sha256::digest(schema).iter().map(|b| format!("{b:02x}")).collect();
-        format!("kinetic-broker/1/{}/{digest}", env!("CARGO_PKG_VERSION"))
+        format!("kinetic-broker/3/{}/{digest}", env!("CARGO_PKG_VERSION"))
     })
 }
 #[derive(Serialize, Deserialize)]
 pub(super) enum Hello {
-    Join { version: String, id: String, callback: u64 },
+    Join { version: String, id: String, callback: u64, consent: super::vault::Consent },
     Manage { version: String, action: Action },
 }
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub enum Action {
     Rotate,
     Revoke,
+    EveryWindow,
+    ThisWindowOnly,
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Welcome {
@@ -40,7 +42,7 @@ pub(super) struct Welcome {
 pub(crate) enum Op {
     Tool { name: String, args: JsonObject },
     Inspect,
-    Fence { next: u64 },
+
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Call {
@@ -49,13 +51,15 @@ pub(super) struct Call {
     pub nonce: u64,
     pub expires_ms: u64,
     pub op: Op,
+    pub lease: Option<super::lease::LeaseId>,
 }
 impl Call {
     pub fn new(grant: Grant, epoch: u64, nonce: u64, op: Op) -> Self {
-        Self { grant, epoch, nonce, expires_ms: ticks() + 34_000, op }
+        Self { grant, epoch, nonce, expires_ms: ticks() + 34_000, op, lease: None }
     }
 }
 pub(super) fn ticks() -> u64 {
+    // SAFETY: monotonic machine uptime query takes no pointers or handles.
     unsafe { windows_sys::Win32::System::SystemInformation::GetTickCount64() }
 }
 #[derive(Serialize, Deserialize)]
@@ -78,19 +82,58 @@ pub(crate) enum Payload {
 }
 
 pub(super) async fn read<T: DeserializeOwned>(r: &mut (impl AsyncRead + Unpin), cap: usize) -> io::Result<T> {
+    serde_json::from_slice(&frame(r,cap).await?).map_err(io::Error::other)
+}
+pub(super) async fn from_writer<T: DeserializeOwned>(pipe:&mut tokio::net::windows::named_pipe::NamedPipeServer,peer:&super::pipe::Peer,cap:usize)->io::Result<T>{
+    let bytes=frame(pipe,cap).await?;
+    peer.check_writer(pipe)?;
+    serde_json::from_slice(&bytes).map_err(io::Error::other)
+}
+async fn frame(r:&mut (impl AsyncRead+Unpin),cap:usize)->io::Result<Vec<u8>>{
     let n = r.read_u32().await? as usize;
     if n > cap {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "Broker frame too large"));
     }
     let mut buf = vec![0; n];
     r.read_exact(&mut buf).await?;
-    serde_json::from_slice(&buf).map_err(io::Error::other)
+    Ok(buf)
 }
-pub(super) async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), data: &T, cap: usize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(data).map_err(io::Error::other)?;
-    if bytes.len() > cap {
-        return Err(io::Error::other("Broker frame exceeds the response limit; request a smaller result"));
+/// Refuse the first write that crosses the logical wire budget, without allocating the excess.
+fn encode<T:Serialize>(data:&T,cap:usize,w:impl io::Write)->io::Result<()> {
+    struct Limited<W> {inner:W, left:usize}
+    impl<W:io::Write> io::Write for Limited<W>{
+        fn write(&mut self,b:&[u8])->io::Result<usize>{
+            if b.len()>self.left{return Err(io::Error::other("Result exceeds the broker limit; the command may have run. Inspect before retrying"));}
+            let n=self.inner.write(b)?;self.left-=n;Ok(n)
+        }
+        fn flush(&mut self)->io::Result<()>{self.inner.flush()}
     }
+    serde_json::to_writer(Limited{inner:w,left:cap},data).map_err(io::Error::other)
+}
+pub(super) fn mirror(value:&serde_json::Value)->Result<String,String>{
+    let mut bytes=Vec::new();encode(value,REPLY,&mut bytes).map_err(|e|e.to_string())?;
+    Ok(String::from_utf8(bytes).expect("JSON serializer writes UTF-8"))
+}
+pub(super) fn check_size<T:Serialize>(data:&T,cap:usize)->io::Result<()>{encode(data,cap,io::sink())}
+pub(super) async fn write<T: Serialize>(w: &mut (impl AsyncWrite + Unpin), data: &T, cap: usize) -> io::Result<()> {
+    let mut bytes=Vec::new();
+    encode(data,cap,&mut bytes)?;
     w.write_u32(bytes.len() as u32).await?;
     w.write_all(&bytes).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_encoding_never_writes_past_the_cap_and_bad_frames_are_refused(){
+        let mut out=Vec::new();let huge="x".repeat(4096);
+        assert!(encode(&huge,32,&mut out).is_err());assert!(out.len()<=32);
+        assert!(check_size(&huge,32).is_err());
+        super::super::runtime().unwrap().block_on(async {
+            for bytes in [&[0,0,1,0][..],&[0,0,0,2,b'{'][..],&[0,0,0,1,b'}'][..]] {
+                assert!(read::<serde_json::Value>(&mut &bytes[..],8).await.is_err());
+            }
+        });
+    }
 }

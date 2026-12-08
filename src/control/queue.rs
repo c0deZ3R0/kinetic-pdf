@@ -12,11 +12,19 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+/// Grant checked at the start of queued work and any later UI-frame effect.
+#[derive(Clone)]
+pub struct Admission(Arc<dyn Fn() -> bool + Send + Sync>);
+impl Admission {
+    pub fn new(check:impl Fn()->bool+Send+Sync+'static)->Self { Self(Arc::new(check)) }
+    pub fn active(&self)->bool { (self.0)() }
+}
+
 #[derive(Clone)]
 pub struct Client {
     tx: mpsc::SyncSender<Envelope>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    access: Option<Arc<AtomicBool>>,
+    access: Option<Admission>,
 }
 pub struct Inbox(mpsc::Receiver<Envelope>);
 pub struct Ticket {
@@ -28,7 +36,7 @@ pub struct Envelope {
     tx: mpsc::SyncSender<Result>,
     cancelled: Arc<AtomicBool>,
     deadline: Instant,
-    access: Option<Arc<AtomicBool>>,
+    access: Option<Admission>,
 }
 
 pub fn channel(wake: impl Fn() + Send + Sync + 'static) -> (Client, Inbox) {
@@ -46,7 +54,10 @@ pub fn channel(wake: impl Fn() + Send + Sync + 'static) -> (Client, Inbox) {
 impl Client {
     /// A transport lifetime can revoke queued work before the UI starts it.
     #[cfg(any(feature = "mcp", test))]
-    pub(crate) fn scoped(mut self, access: Arc<AtomicBool>) -> Self {
+    pub(crate) fn scoped(self, access: Arc<AtomicBool>) -> Self {
+        self.scoped_admission(Admission::new(move || access.load(Ordering::Acquire)))
+    }
+    pub(crate) fn scoped_admission(mut self, access: Admission) -> Self {
         self.access = Some(access);
         self
     }
@@ -58,7 +69,7 @@ impl Client {
         if self
             .access
             .as_ref()
-            .is_some_and(|access| !access.load(Ordering::Acquire))
+            .is_some_and(|access| !access.active())
         {
             return Err(Error::new(
                 ErrorCode::Cancelled,
@@ -93,10 +104,11 @@ impl Inbox {
     }
 }
 impl Envelope {
+    pub fn admission(&self)->Option<Admission> { self.access.clone() }
     pub fn can_start(&self) -> bool {
         self.access
             .as_ref()
-            .is_none_or(|access| access.load(Ordering::Acquire))
+            .is_none_or(|access| access.active())
             && !self.cancelled.load(Ordering::Acquire)
             && Instant::now() < self.deadline
     }

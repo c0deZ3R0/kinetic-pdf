@@ -1,5 +1,5 @@
 //! The thin bar across the bottom of the window, above the quantities: the
-//! zoom, how the page is fitted, and which page the view is on.
+//! zoom, page position and a clickable assistant-reachability indicator.
 //!
 //! PATH: src/app/status_bar.rs
 //! CONSUMED BY: app window; protected documents retain a visible read-only,
@@ -8,6 +8,13 @@
 use super::*;
 
 impl App {
+    #[cfg(feature="mcp")]
+    pub(super) fn assistant_indicator(&mut self, ui:&mut Ui) {
+        if self.assistant_view().reachable && slim_button(ui, "Assistant on", Tone::Secondary, true)
+            .on_hover_text("Reachable by an assistant — open access settings").clicked() {
+            self.open_assistant_settings(ui.ctx());
+        }
+    }
     pub(super) fn status_bar(&mut self, ui: &mut Ui) {
         let frame = Frame::NONE
             .fill(SURFACE)
@@ -21,6 +28,8 @@ impl App {
                 // page group is centred on the window, not on what is left of
                 // the bar once the zoom controls have had their side.
                 let bar = ui.max_rect();
+                #[cfg(feature="mcp")]
+                self.assistant_indicator(ui);
 
                 // The way to the table of quantities and notes, at the end
                 // the bar itself sits on.

@@ -11,6 +11,15 @@ impl Server {
     pub fn status(&self) -> String {
         match self.0 {}
     }
+    pub(crate) fn reachable(&self) -> bool {
+        match self.0 {}
+    }
+    pub(crate) fn finished(&self) -> bool {
+        match self.0 {}
+    }
+    pub(crate) fn generation(&self) -> u64 {
+        match self.0 {}
+    }
     pub fn running(&self) -> bool {
         match self.0 {}
     }
@@ -19,10 +28,21 @@ impl Server {
 pub enum CredentialAction {
     Rotate,
     Revoke,
+    EveryWindow,
+    ThisWindowOnly,
 }
 #[derive(Default, Clone)]
 pub struct ConnectionProfile;
 impl ConnectionProfile {
+    pub(crate) fn access(&self) -> Result<Option<(bool, bool, u64)>, String> {
+        Err(REASON.into())
+    }
+    pub(crate) fn follow(&self, _: crate::control::Client, _: String, _: u64) -> Result<Server, String> {
+        Err(REASON.into())
+    }
+    pub fn status(&self) -> Result<Option<(String, bool)>, String> {
+        Err(REASON.into())
+    }
     pub fn enable(&self, _: crate::control::Client, _: String) -> Result<Server, String> {
         Err(REASON.into())
     }

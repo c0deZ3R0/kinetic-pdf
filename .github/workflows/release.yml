@@ -46,6 +46,13 @@ jobs:
         shell: pwsh
         run: ./make-notices.ps1
 
+      - name: Prepare embedded Claude extension
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = 'target'
+          ./packaging/make-claude.ps1
+          "KINETIC_MCPB=$((Resolve-Path target/Kinetic-PDF.mcpb).Path)" >> $env:GITHUB_ENV
+
       - name: Build
         run: cargo build --release --bin kinetic-pdf
 

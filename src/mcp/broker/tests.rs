@@ -10,6 +10,10 @@ use std::thread;
 // Keep independent native vault fixture lifetimes disjoint. Simultaneous
 // contenders *within* a fixture still race on real Windows pipes.
 pub(super) static VAULT_FIXTURE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+fn eventually(mut ok:impl FnMut()->bool){
+    let end=std::time::Instant::now()+Duration::from_secs(5);
+    while !ok(){assert!(std::time::Instant::now()<end,"broker condition did not become true");thread::yield_now();}
+}
 struct Fixture(String);
 impl Fixture {
     fn new() -> Self {
@@ -19,9 +23,11 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         use windows_sys::Win32::Security::Credentials::*;
-        let key: Vec<u16> = self.0.encode_utf16().chain(Some(0)).collect();
-        unsafe {
-            CredDeleteW(key.as_ptr(), CRED_TYPE_GENERIC, 0);
+        for name in [self.0.clone(), format!("{}/status",self.0)] {
+            let key:Vec<u16>=name.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: exact, NUL-terminated synthetic target owned by this fixture.
+            let ok=unsafe {CredDeleteW(key.as_ptr(),CRED_TYPE_GENERIC,0)};
+            if ok==0 && io::Error::last_os_error().raw_os_error()!=Some(1168){eprintln!("Synthetic broker credential cleanup failed");}
         }
     }
 }
@@ -47,8 +53,8 @@ fn simultaneous_enable_takeover_disable_and_offline_management() {
     assert_eq!(a.url(), b.url());
     runtime().unwrap().block_on(async {
         let ep = Endpoint::new(&group.0).unwrap();
-        let mut pipe = connect(&ep).await.unwrap();
-        let join = Hello::Join { version: "incompatible".into(), id: "not-registered".into(), callback: 0 };
+        let (mut pipe,_pin) = connect(&ep).await.unwrap();
+        let join = Hello::Join { version: "incompatible".into(), id: "not-registered".into(), callback: 0, consent:Default::default() };
         write(&mut pipe, &join, SMALL).await.unwrap();
         let refused: Result<Welcome, String> = read(&mut pipe, SMALL).await.unwrap();
         assert!(refused.is_err_and(|e| e.contains("Update")));
@@ -57,13 +63,10 @@ fn simultaneous_enable_takeover_disable_and_offline_management() {
     manage_in(&group.0, Action::Rotate).unwrap();
     assert!(vault::load(&group.0).unwrap().unwrap().bearer != profile.bearer);
     drop(a);
-    thread::sleep(Duration::from_millis(350));
-    assert!(b.running(), "{}", b.status());
-    manage_in(&group.0, Action::Revoke).unwrap();
+    eventually(|| b.running() && manage_in(&group.0,Action::Revoke).is_ok());
     assert!(vault::load(&group.0).unwrap().unwrap().bearer.is_none());
     drop(b);
-    thread::sleep(Duration::from_millis(150));
-    assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, profile.port)).is_err());
+    eventually(||std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,profile.port)).is_err());
     manage_in(&group.0, Action::Rotate).unwrap();
     assert_eq!(vault::load(&group.0).unwrap().unwrap().port, profile.port);
 }
@@ -98,10 +101,8 @@ fn separate_process_exit_releases_election_and_port_for_the_enabled_peer() {
     drop(child.stdin.take());
     assert!(child.wait().unwrap().success());
     // Wait for a successful authenticated management exchange in the survivor.
-    thread::sleep(Duration::from_millis(400));
-    assert!(survivor.running(), "{}", survivor.status());
     let profile = vault::load(&group.0).unwrap().unwrap();
-    assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, profile.port)).is_ok());
+    eventually(||survivor.running() && std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,profile.port)).is_ok());
     manage_in(&group.0, Action::Rotate).unwrap();
     assert!(vault::load(&group.0).unwrap().unwrap().bearer != profile.bearer);
 }
@@ -135,6 +136,68 @@ fn occupied_port_refuses_access_without_switching_url() {
     assert_eq!(vault::load(&group.0).unwrap().unwrap().port, profile.port);
 }
 #[test]
+fn successor_and_offline_manager_retire_an_envelope_before_the_old_peer_observes_disconnect(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    for takeover in [false,true] {
+        let group=Fixture::new();manage_in(&group.0,Action::Rotate).unwrap();
+        runtime().unwrap().block_on(async {
+            let profile=vault::load(&group.0).unwrap().unwrap();
+            let owner=Owner::new(group.0.clone(),71,profile.port,profile.bearer).unwrap();
+            let notified=Arc::new(tokio::sync::Notify::new());let wake=notified.clone();
+            let (client,inbox)=control::channel(move||wake.notify_one());
+            let window=Arc::new(Window::new("lagging".into(),client));
+            let (grant,epoch)=owner.register("lagging".into(),Route::Local(window.clone())).unwrap();
+            window.bind(grant,epoch).unwrap();
+            let mut call=Call::new(grant,epoch,1,Op::Tool{name:"kinetic_inspect".into(),args:JsonObject::new()});
+            call.lease=vault::Status::load(&group.0).unwrap().unwrap().lease;
+            let pending=tokio::spawn(async move{window.execute(call,CancellationToken::new()).await});
+            timeout(Duration::from_secs(2),notified.notified()).await.unwrap();
+            let queued=inbox.next().unwrap();assert!(queued.can_start());
+            drop(owner);assert!(queued.can_start(),"peer has deliberately not observed EOF");
+            let target=group.0.clone();tokio::task::spawn_blocking(move||{
+                let (client,_inbox)=control::channel(||{});
+                let _new=takeover.then(||Server::start_in(client,"successor".into(),target.clone()).unwrap());
+                manage_in(&target,Action::Rotate).unwrap();
+            }).await.unwrap();
+            assert!(!queued.can_start(),"management succeeded but a previous term could still edit");
+            drop(queued);let _=pending.await;
+        });
+    }
+}
+#[test]
+fn real_join_waiting_for_ack_cannot_be_selected_or_activated_after_rotate(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    let group=Fixture::new();runtime().unwrap().block_on(async {
+        let owner=Arc::new(Owner::new(group.0.clone(),31,47811,None).unwrap());
+        let ep=Endpoint::new(&group.0).unwrap();let pipe=ep.create(true).unwrap();
+        let (mut peer,_process)=connect(&ep).await.unwrap();pipe.connect().await.unwrap();let identity=ep.verify_client(&pipe).unwrap();
+        let task=tokio::spawn(connection(owner.clone(),pipe,identity,47811));
+        write(&mut peer,&Hello::Join{version:version().into(),id:"pending".into(),callback:1,consent:Default::default()},SMALL).await.unwrap();
+        let welcome:Result<Welcome,String>=read(&mut peer,SMALL).await.unwrap();let (epoch,id)=(welcome.unwrap().epoch,"pending");
+        assert!(owner.members(epoch).unwrap().1.is_empty());
+        owner.manage(Action::Rotate).await.unwrap();peer.write_u8(1).await.unwrap();task.await.unwrap().unwrap();
+        assert!(peer.read_u8().await.is_err());assert!(!owner.members(epoch+1).unwrap().1.contains(&id.to_string()));
+    });
+}
+#[test]
+fn listing_refuses_membership_aba_outside_the_requested_page(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    let group=Fixture::new();runtime().unwrap().block_on(async {
+        let owner=Arc::new(Owner::new(group.0.clone(),31,47811,None).unwrap());
+        let ready=Arc::new(tokio::sync::Notify::new());let wake=ready.clone();
+        let (client,inbox)=control::channel(move||wake.notify_one());let w=Arc::new(Window::new("a".into(),client));
+        let (a,epoch)=owner.register("a".into(),Route::Local(w.clone())).unwrap();w.bind(a,epoch).unwrap();
+        let other=owner.register("b".into(),Route::Local(w.clone())).unwrap().0;
+        let handler=routing::RouterHandler{owner:owner.clone()};let args=serde_json::from_value(serde_json::json!({"limit":1})).unwrap();
+        let list=tokio::spawn(async move{handler.list(epoch,args,&CancellationToken::new()).await});
+        timeout(Duration::from_secs(1),ready.notified()).await.unwrap();let held=inbox.next().unwrap();
+        owner.remove("b",other);owner.register("b".into(),Route::Local(w)).unwrap();
+        held.finish(Err(control::Error::new(control::ErrorCode::QueueFull,"busy UI")));
+        let rmcp::model::CallToolResponse::Complete(r)=list.await.unwrap().unwrap() else{panic!()};
+        assert_eq!(r.structured_content.unwrap()["error"]["code"],"busy");
+    });
+}
+#[test]
 fn mismatched_callback_replies_are_not_delivered() {
     let grant = registry::Grant { term: 2, number: 3 };
     let call = Call::new(grant, 1, 5, Op::Inspect);
@@ -147,6 +210,48 @@ fn mismatched_callback_replies_are_not_delivered() {
     assert!(!answer.matches(&call));
 }
 #[test]
+fn standing_withdrawal_fences_a_held_command_even_before_window_notification(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    let group=Fixture::new();manage_in(&group.0,Action::EveryWindow).unwrap();
+    runtime().unwrap().block_on(async {
+        let prior=vault::Status::load(&group.0).unwrap().unwrap();
+        let profile=vault::load(&group.0).unwrap().unwrap();
+        let owner=Arc::new(Owner::with_consent(group.0.clone(),47,prior.port,profile.bearer,prior.consent).unwrap());
+        let ready=Arc::new(tokio::sync::Notify::new());let wake=ready.clone();
+        let (client,inbox)=control::channel(move||wake.notify_one());
+        let w=Arc::new(Window::new("old".into(),client));let (g,e)=owner.register(w.id.clone(),Route::Local(w.clone())).unwrap();w.bind(g,e).unwrap();
+        let other=owner.clone();let t=tokio::spawn(async move{other.run(e,None,None,Op::Inspect,&CancellationToken::new()).await});
+        timeout(Duration::from_secs(2),ready.notified()).await.unwrap();let held=inbox.next().unwrap();assert!(held.can_start());
+        owner.manage(Action::ThisWindowOnly).await.unwrap();assert!(!held.can_start());
+        let now=vault::Status::load(&group.0).unwrap().unwrap();assert!(!now.consent.every && now.consent.generation != prior.consent.generation);
+        drop(held);let _=t.await;drop(owner);
+        let (client,_)=control::channel(||{});
+        let (_handle,rx)=Server::launch(client,"lagging-old-consent".into(),group.0.clone(),prior.consent).unwrap();
+        assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_err());
+    });
+}
+#[test]
+fn a_delayed_automatic_launch_cannot_bootstrap_a_missing_profile(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    let group=Fixture::new();let (client,_)=control::channel(||{});
+    let consent=vault::Consent{every:true,generation:0};
+    let (_handle,rx)=Server::launch(client,"stale-observer".into(),group.0.clone(),consent).unwrap();
+    assert!(rx.recv_timeout(Duration::from_secs(3)).unwrap().is_err());
+    assert!(vault::load(&group.0).unwrap().is_none() && vault::Status::load(&group.0).unwrap().is_none());
+}
+#[test]
+fn recovery_cannot_be_promoted_to_standing_access_without_explicit_credential_repair(){
+    let _guard=VAULT_FIXTURE.lock().unwrap_or_else(|p|p.into_inner());
+    let group=Fixture::new();manage_in(&group.0,Action::EveryWindow).unwrap();
+    let prior=vault::Status::load(&group.0).unwrap().unwrap();prior.close(&group.0).unwrap();
+    let profile=ConnectionProfile(group.0.clone());assert_eq!(profile.access().unwrap(),Some((true,false,prior.consent.generation)));
+    let (client,_)=control::channel(||{});
+    assert!(profile.follow(client,"auto".into(),prior.consent.generation).is_err());
+    assert!(manage_in(&group.0,Action::EveryWindow).is_err());
+    assert!(matches!(vault::Status::load(&group.0).unwrap().unwrap().mode,vault::Mode::Recovery));
+    assert!(std::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,prior.port)).is_err());
+}
+#[test]
 fn remote_epoch_fence_and_disable_cancel_already_queued_work() {
     let _guard = VAULT_FIXTURE.lock().unwrap_or_else(|p| p.into_inner());
     let group = Fixture::new();
@@ -155,7 +260,7 @@ fn remote_epoch_fence_and_disable_cancel_already_queued_work() {
         let window = Arc::new(Window::new("window".into(), client));
         let ep = Endpoint::new(&window::callback_name(&group.0, 42)).unwrap();
         let server = ep.create(true).unwrap();
-        let owner = Arc::new(Owner::new(group.0.clone(), 91, None));
+        let owner = Arc::new(Owner::new(group.0.clone(), 91,47999, None).unwrap());
         let (grant, epoch) = owner.register(window.id.clone(), owner.remote(42).unwrap()).unwrap();
         window.bind(grant, epoch).unwrap();
         let stale = Call::new(registry::Grant { term: 90, number: grant.number }, epoch, 3, Op::Inspect);
@@ -202,5 +307,11 @@ fn remote_epoch_fence_and_disable_cancel_already_queued_work() {
             let _ = task.await;
         }
         assert!(inbox.next().is_none());
+        assert!(owner.manage_with(Action::Rotate, |_,_|Err("injected failure".into())).await.is_err());
+        assert!(matches!(vault::Status::load(&group.0).unwrap().unwrap().mode,vault::Mode::Recovery));
+        drop(owner);
+        let (client,_inbox)=control::channel(||{});
+        let refused=Server::start_in(client,"next-term".into(),group.0.clone()).err().unwrap();
+        assert!(refused.contains("change incomplete"));
     });
 }

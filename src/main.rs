@@ -85,6 +85,11 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Kinetic PDF",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, initial)))),
+        Box::new(move |cc| {
+            let app = app::App::new(cc, initial);
+            #[cfg(all(windows, feature = "mcp"))]
+            let app = { let mut app = app; app.observe_assistant_profile(); app };
+            Ok(Box::new(app))
+        }),
     )
 }

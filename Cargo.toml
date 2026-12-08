@@ -33,6 +33,11 @@ name = "bench"
 path = "src/bin/bench/main.rs"
 required-features = ["bench"]
 
+[[bin]]
+name = "kinetic-claude"
+path = "src/bin/kinetic-claude.rs"
+required-features = ["mcp"]
+
 [dependencies]
 rmcp = { version = "3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"], optional = true }
 tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"], optional = true }

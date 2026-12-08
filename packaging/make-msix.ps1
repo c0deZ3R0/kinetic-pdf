@@ -1,5 +1,6 @@
 <#
-  Builds the Microsoft Store package, target\msix\KineticPDF_<version>_x64.msix.
+  Builds the Microsoft Store package, including the on-consent Claude installer.
+  PATH: packaging/make-msix.ps1; CONSUMED BY: release workflow and Windows packagers.
 
   The Store build (cargo feature `store`) checks for updates through the
   Store and offers its install dialog, and loads pdfium.dll from the package instead of
@@ -51,10 +52,19 @@ if (-not (Test-Path $dll)) { throw 'pdfium.dll is missing. Run get-pdfium.ps1 fi
 
 $targetDir = Join-Path $root 'target\store'
 Push-Location $root
+$priorBundle = $env:KINETIC_MCPB
+$priorTarget = $env:CARGO_TARGET_DIR
 try {
+    if (!$priorBundle) {
+        $env:CARGO_TARGET_DIR = $targetDir
+        & (Join-Path $here 'make-claude.ps1')
+        $env:KINETIC_MCPB = Join-Path $targetDir 'Kinetic-PDF.mcpb'
+    }
     cargo build --release --bin kinetic-pdf --features store --target-dir $targetDir
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed (exit $LASTEXITCODE)." }
 } finally {
+    $env:KINETIC_MCPB = $priorBundle
+    $env:CARGO_TARGET_DIR = $priorTarget
     Pop-Location
 }
 

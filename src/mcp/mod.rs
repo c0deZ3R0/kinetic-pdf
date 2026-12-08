@@ -34,6 +34,8 @@ use base64::{prelude::BASE64_STANDARD, Engine};
 use crate::control;
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
 #[cfg(windows)]
+pub use broker::desktop::run_stdio;
+#[cfg(windows)]
 pub use broker::{Action as CredentialAction, ConnectionProfile, Server, TestConnection};
 #[cfg(windows)]
 use broker::routing::RouterHandler;
@@ -90,7 +92,11 @@ fn control_tool() -> Tool {
     Tool::new(CONTROL, description, object_schema(schema))
 }
 
-fn all_tools() -> Vec<Tool> {
+fn all_tools() -> &'static [Tool] {
+    static SCHEMAS: std::sync::OnceLock<Vec<Tool>> = std::sync::OnceLock::new();
+    SCHEMAS.get_or_init(build_tools)
+}
+fn build_tools() -> Vec<Tool> {
     let mut tools: Vec<Tool> = reads::tools().into();
     tools.extend([region::tool(), inspect_tool(), control_tool(), findings::tool()]);
     tools.extend(presets::tools());

@@ -6,13 +6,12 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 
 ## Setup
 
-1. In the window to share, open **Settings → Assistant access → Enable for this window**,
-   read the access notice, and choose **Enable MCP**.
-2. Add **one Streamable HTTP server** to your local client. Settings offers **Copy URL**,
-   **Copy token**, and setup snippets for Codex CLI, Claude Code (PowerShell) and Pi.
+1. Open **Settings → Assistant access**. Choose **Enable MCP** to share current and future windows after restarts. Read the notice and choose **Enable MCP**. **Assistant on** in a reachable window opens these settings.
+2. Choose your host under **Connect an MCP client…**. For **Claude Desktop**, builds bundled with the extension offer **Show extension in folder**. Confirming Enable MCP prepares the installer at `%LOCALAPPDATA%\kinetic-pdf\extensions\Kinetic-PDF.mcpb`. Choose **Install Extension…** inside Claude Desktop and select that file; no token copying is needed. For other hosts, add **one Streamable HTTP server** to your local client. Settings offers **Copy URL**,
+   **Copy token**, and setup snippets for Codex CLI, Claude Code (a `.mcp.json` entry, not a shell command) and Pi.
    Set `KINETIC_MCP_TOKEN` privately for the client before using a snippet. Clients
-   that take headers use `Authorization: Bearer <token>`. Kinetic does not modify client configs.
-3. Enable another window only when you want to share it. Call `kinetic_list_windows`
+   that take headers use `Authorization: Bearer <token>`. Never put the token in a shell command. Kinetic does not modify client configs.
+3. In **Every window** mode, even empty windows register automatically. Use **Pause this window** to exclude one until resumed or closed. Call `kinetic_list_windows`
    with `{}` for the enabled document paths, pages, dirty state and IDs. With one
    window, no selector is needed; with several, pass the chosen `window_id` at the
    top level of each tool's arguments. Reuse the document target returned by that window.
@@ -26,7 +25,7 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 - **Ending access:** disabling a window cancels queued calls there, not elsewhere.
   When the serving window closes, another enabled window takes over. Reconnect to
   the same URL and inspect before retrying: a write interrupted in transit may have run.
-  Closing the last enabled window releases the port. Every window starts with access off.
+  Closing the last enabled window releases the port. **Turn off for every window** withdraws all registrations and returns to per-window access without changing the bearer. **Revoke for all clients** also invalidates the credential and clears standing permission. Rotation alone keeps the selected mode. If the vault or credential is unavailable, check Settings; no automatic repair is attempted.
 
 ## Safety
 

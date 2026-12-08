@@ -1,4 +1,6 @@
-//! Two jobs before the app compiles:
+//! Build inputs for the Kinetic PDF executable, including its optional desktop extension.
+//! PATH: build.rs
+//! CONSUMED BY: Cargo, src/app/settings.rs and the app packaging scripts.
 //!
 //! - pdfium.dll is compiled into the exe with `include_bytes!` (see worker.rs).
 //!   Stop early with instructions if it hasn't been downloaded, rather than
@@ -11,6 +13,14 @@
 use std::path::{Path, PathBuf};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=KINETIC_MCPB");
+    println!("cargo:rustc-check-cfg=cfg(bundled_mcpb)");
+    if let Some(bundle) = std::env::var_os("KINETIC_MCPB") {
+        let path = PathBuf::from(bundle).canonicalize().expect("KINETIC_MCPB must name the packaged extension");
+        println!("cargo:rerun-if-changed={}", path.display());
+        println!("cargo:rustc-env=KINETIC_MCPB_PATH={}", path.display());
+        println!("cargo:rustc-cfg=bundled_mcpb");
+    }
     println!("cargo:rerun-if-changed=pdfium.dll");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=packaging");

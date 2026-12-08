@@ -69,6 +69,7 @@ pub struct Progress {
 }
 
 pub struct Player {
+    pub(crate) admission: Option<crate::control::Admission>,
     script: Script,
     pub cue: Cue,
     pub progress: Progress,
@@ -150,6 +151,7 @@ impl Player {
     pub fn new(script: Script, state: &State) -> Result<Self, Error> {
         script.validate()?;
         Ok(Self {
+            admission: None,
             progress: Progress {
                 status: Status::Running,
                 step: 0,

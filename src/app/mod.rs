@@ -1483,6 +1483,10 @@ impl eframe::App for App {
             self.tool_rail(ui);
             self.tool_panel(ui);
         }
+        #[cfg(feature = "mcp")]
+        if (comparing || self.fatal.is_some()) && self.assistant_view().reachable {
+            egui::Panel::bottom("assistant-status").show(ui, |ui| self.assistant_indicator(ui));
+        }
         self.release_left_compare();
         self.apply_overlay_fades(&ctx);
         self.pacer.mark("panels");

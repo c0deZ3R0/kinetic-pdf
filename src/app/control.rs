@@ -30,8 +30,13 @@ use operations::{Pending, Wait};
 use views::checked_rect;
 
 pub(super) struct Control {
-    #[cfg(feature = "mcp")]
+    // A transport injected by the held-placement unit test, not a production registration.
+    #[cfg(all(test, windows, feature = "mcp"))]
     pub(super) server: Option<crate::mcp::Server>,
+    #[cfg(feature = "mcp")]
+    pub(super) enrollment: Option<super::settings::enrollment::Enrollment>,
+    #[cfg(feature = "mcp")]
+    pub(super) withdrawals: u64,
     #[cfg(feature = "mcp")]
     pub(super) broker_error: Option<String>,
     #[cfg(feature = "mcp")]
@@ -41,6 +46,7 @@ pub(super) struct Control {
     operations: Vec<Pending>,
     next_operation: u64,
     renders: render::Renders,
+    pub(super) admission: Option<api::Admission>,
     demo: Option<crate::demo::Player>,
     pub(super) findings_enabled: bool,
     draft: Option<markups::Draft>,
@@ -55,7 +61,14 @@ pub(super) struct Control {
 impl Control {
     #[cfg(feature = "mcp")]
     pub(in crate::app) fn revoke(&mut self) {
-        self.server = None;
+        #[cfg(all(windows,test))]
+        { self.server = None; }
+        if let Some(access) = &self.enrollment { access.pause(); }
+        self.clear_assistant_state();
+    }
+    #[cfg(feature = "mcp")]
+    pub(super) fn clear_assistant_state(&mut self) {
+        self.replay = Default::default();
         self.findings_enabled = false;
         self.draft = None;
         self.verified_scale = None;
@@ -82,6 +95,7 @@ impl Control {
             operations: Vec::new(),
             next_operation: 0,
             renders: Default::default(),
+            admission: None,
             demo: None,
             findings_enabled: false,
             draft: None,
@@ -90,8 +104,12 @@ impl Control {
             failed_scale_check: None,
             next_scale: 1,
             replay: Default::default(),
-            #[cfg(feature = "mcp")]
+            #[cfg(all(test, windows, feature = "mcp"))]
             server: None,
+            #[cfg(feature = "mcp")]
+            enrollment: None,
+            #[cfg(feature = "mcp")]
+            withdrawals: 0,
             #[cfg(feature = "mcp")]
             broker_error: None,
             #[cfg(feature = "mcp")]
@@ -106,16 +124,26 @@ impl App {
     #[doc(hidden)]
     pub fn use_assistant_test_profile(&mut self, test: &crate::mcp::TestConnection) {
         self.control.connection_profile = test.profile();
+        self.observe_assistant_profile();
     }
     #[cfg(feature = "mcp")]
     pub(super) fn start_mcp(&mut self) {
         self.control.broker_error = None;
-        match self.control.connection_profile.enable(self.control_client(), self.control.instance.clone()) {
-            Ok(server) => self.control.server = Some(server),
+        let result = self.control.enrollment.as_ref().ok_or_else(|| "Assistant profile is not available".to_string()).and_then(|access| access.enable_local());
+        match result {
+            Ok(()) => {},
             Err(error) => {
                 self.control.broker_error = Some(error.clone());
                 self.toast(format!("Could not enable MCP: {error}"));
             }
+        }
+    }
+    /// Only native startup or an explicitly isolated test profile enrolls a window.
+    #[cfg(feature = "mcp")]
+    pub fn observe_assistant_profile(&mut self) {
+        match super::settings::enrollment::Enrollment::start(self.control.connection_profile.clone(), self.control_client(), self.control.instance.clone(), self.ctx.clone()) {
+            Ok(access) => self.control.enrollment = Some(access),
+            Err(error) => self.control.broker_error = Some(error),
         }
     }
     pub fn control_client(&self) -> api::Client {
@@ -185,6 +213,14 @@ impl App {
     }
 
     pub(super) fn drain_control(&mut self) {
+        #[cfg(feature = "mcp")]
+        if let Some(access) = &self.control.enrollment {
+            let generation = access.withdrawals();
+            if generation != self.control.withdrawals {
+                self.control.withdrawals = generation;
+                self.control.clear_assistant_state();
+            }
+        }
         self.refresh_operations();
         // A bounded amount per frame leaves input and drawing responsive.
         for _ in 0..8 {
@@ -192,7 +228,9 @@ impl App {
                 break;
             };
             if envelope.can_start() {
+                self.control.admission = envelope.admission();
                 let result = self.execute_control(envelope.request.clone());
+                self.control.admission = None;
                 envelope.finish(result);
             }
         }
@@ -601,10 +639,12 @@ fn checked_path(path: &str, existing: bool) -> std::result::Result<PathBuf, Erro
 /// compare and acting on what the user has picked out stay with the user.
 fn palette_action_allowed(action: actions::Action) -> bool {
     use actions::Action as A;
-    !matches!(
-        action,
-        A::NewPdf | A::Open | A::Save | A::SaveAs | A::Print | A::ExportCsv | A::Quit | A::Compare | A::Signatures | A::Paste | A::PasteInPlace | A::DeletePicked
-    )
+    match action {
+        A::NewPdf | A::Open | A::Save | A::SaveAs | A::Print | A::ExportCsv | A::Quit | A::Compare | A::Signatures | A::Paste | A::PasteInPlace | A::DeletePicked => false,
+        A::ZoomIn | A::ZoomOut | A::FitWidth | A::FitPage | A::ShrinkWide | A::SideBySide | A::GoToPage | A::FirstPage | A::LastPage | A::NextPage | A::PreviousPage |
+        A::Find | A::FindNext | A::FindPrevious | A::Undo | A::Redo | A::PickAll | A::Details | A::KeptTools | A::Scale | A::Quantities | A::About | A::Settings | A::WhatsNew |
+        A::Select | A::Pin | A::Pins | A::Area(_) | A::Highlighter | A::Text(_) | A::Draw(_) | A::Measure(_) => true,
+    }
 }
 
 fn requires_target(command: &api::Command) -> bool {
@@ -664,6 +704,15 @@ mod tests {
             ErrorCode::InvalidParameters
         );
         assert_eq!(app.doc.as_ref().unwrap().arrange.len(), 4);
+    }
+    #[test]
+    #[cfg(feature="mcp")]
+    fn disable_does_not_replay_a_prior_grants_cached_response(){
+        let (mut app,_)=app_with_a_document();
+        let request=api::Request{target:app.control_state().document,command:api::Command::Once{key:"isolated".into(),write:Box::new(blank(2))}};
+        app.execute_control(request.clone()).unwrap();
+        app.control.revoke();
+        assert_eq!(app.execute_control(request).unwrap_err().code,ErrorCode::StaleDocument);
     }
     #[test]
     fn replay_history_is_bounded_and_transient_errors_can_be_retried() {

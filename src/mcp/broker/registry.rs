@@ -18,33 +18,54 @@ pub(super) struct Registry<R> {
     epoch: u64,
     open: bool,
     rows: BTreeMap<String, (Grant, R)>,
+    pending: BTreeMap<String, (Grant,R)>,
+    membership:u64,
 }
 
 impl<R> Registry<R> {
     pub fn new(term: u64) -> Self {
-        Self { term, next: 0, epoch: 1, open: true, rows: BTreeMap::new() }
+        Self { term, next: 0, epoch: 1, open: true, rows: BTreeMap::new(),pending:BTreeMap::new(),membership:0 }
     }
     pub fn register(&mut self, id: String, route: R) -> Result<Grant, Error> {
-        if id.is_empty() || id.len() > 128 || self.rows.contains_key(&id) {
+        let grant = self.reserve(id.clone(),route)?;
+        self.activate(&id,grant,self.epoch)?;
+        Ok(grant)
+    }
+    pub fn reserve(&mut self,id:String,route:R)->Result<Grant,Error>{
+        if id.is_empty() || id.len() > 128 || self.rows.contains_key(&id) || self.pending.contains_key(&id) {
             return Err(Error::new(ErrorCode::InvalidParameters, "Invalid or duplicate window ID; reconnect"));
         }
-        if !self.open || self.rows.len() >= MAX_WINDOWS {
+        if !self.open || self.rows.len()+self.pending.len() >= MAX_WINDOWS {
             return Err(Error::new(ErrorCode::Busy, "Broker unavailable or window limit reached; retry later"));
         }
         self.next += 1;
         let grant = Grant { term: self.term, number: self.next };
-        self.rows.insert(id, (grant, route));
+        self.pending.insert(id, (grant, route));
         Ok(grant)
     }
+    pub fn activate(&mut self,id:&str,grant:Grant,epoch:u64)->Result<(),Error>{
+        if self.epoch()!=Some(epoch) || !self.pending.get(id).is_some_and(|r|r.0==grant){
+            return Err(Error::new(ErrorCode::Cancelled,"Consent changed during registration; reconnect"));
+        }
+        self.rows.insert(id.to_owned(),self.pending.remove(id).unwrap());
+        self.membership+=1;
+        Ok(())
+    }
+    pub fn membership(&self)->u64 { self.membership }
     pub fn remove(&mut self, id: &str, grant: Grant) {
         if self.rows.get(id).is_some_and(|r| r.0 == grant) {
             self.rows.remove(id);
+            self.membership+=1;
+        }
+        if self.pending.get(id).is_some_and(|r|r.0==grant){
+            self.pending.remove(id);
         }
     }
     pub fn epoch(&self) -> Option<u64> {
         self.open.then_some(self.epoch)
     }
     pub fn invalidate(&mut self) {
+        self.pending.clear();
         self.open = false;
         self.epoch += 1;
     }
@@ -106,6 +127,20 @@ mod tests {
         assert!(r.select(1, None, None).is_err());
         assert!(r.select(2, None, None).is_ok());
         assert_ne!(r.register("b".into(), 2).unwrap(), b);
+    }
+    #[test]
+    fn join_ack_and_list_snapshots_do_not_survive_epoch_or_membership_aba(){
+        let mut r=Registry::new(4);
+        let pending=r.reserve("a".into(),()).unwrap();
+        assert!(r.ids().is_empty());
+        r.invalidate(); r.resume();
+        assert!(r.activate("a",pending,1).is_err());
+        let a=r.register("a".into(),()).unwrap();
+        let snapshot=(r.membership(),r.ids());
+        r.remove("a",a);
+        r.register("a".into(),()).unwrap();
+        assert_eq!(snapshot.1,r.ids());
+        assert_ne!(snapshot.0,r.membership());
     }
     #[test]
     fn registrations_are_bounded_and_old_terms_cannot_remove_a_new_window() {

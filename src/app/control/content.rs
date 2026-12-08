@@ -5,8 +5,8 @@
 //! cut erases and lifts the page's drawing to the clipboard, clip lifts the
 //! region with everything over it. Lifting runs off the UI thread as it does
 //! for the tools; `status` reports it, and a piece asked to be placed is put
-//! down as Ctrl+V would once it's lifted. Edits pass the usual edit guards;
-//! an erasure then holds renders and vector reads of the page until saved.
+//! down only if its original target and permission are still current. Edits
+//! pass the usual guards; an erasure holds renders and vector reads until saved.
 //!
 //! PATH: src/app/control/content.rs
 //! CONSUMED BY: src/app/control.rs dispatch
@@ -124,9 +124,26 @@ impl App {
         }
         self.clipping.lifts += 1;
         let lift = self.clipping.lifts;
-        self.clipping.then = Some(Then { lift, place });
+        // A cut advanced the target by erasing; bind the continuation to the
+        // resulting revision, not the pre-cut request or a future focused sheet.
+        let target = self.control_state().document.expect("started a lift with an open document");
+        self.clipping.then = Some(Then { lift, place, target, admission: self.control.admission.clone() });
         self.ctx.request_repaint();
         Ok(Reply::Lifting { lift, erased: cuts, render })
+    }
+
+    pub(in crate::app) fn check_lift_completion(&self, then: &Then) -> std::result::Result<(), String> {
+        if self.control_state().document.as_ref() != Some(&then.target) {
+            return Err("The document or sheet changed before the lift finished; inspect it again".to_owned());
+        }
+        let ready = if then.place.is_some() { self.control_editable() } else { self.control_idle() };
+        ready.map_err(|e| e.message)?;
+        // Last check before starting the completion: unlike the document,
+        // this grant can be retired by a thread other than the UI thread.
+        if then.admission.as_ref().is_some_and(|grant| !grant.active()) {
+            return Err("Assistant access changed before the lift finished; the clip was not published or placed".to_owned());
+        }
+        Ok(())
     }
 
     /// The sheet and middle (as seen) `place` names.
@@ -174,8 +191,7 @@ mod tests {
     use gpu_lines::lopdf::{dictionary, Document, Object, Stream};
     use std::sync::mpsc::Receiver;
 
-    /// A one-page drawing on disk, where lifting reads the file when the GPU
-    /// isn't reading pages: a red square and a blue bar.
+    /// A one-page drawing for the committed revision: a red square and a blue bar.
     fn drawing(dir: &std::path::Path) -> std::path::PathBuf {
         let mut doc = Document::with_version("1.7");
         let content = doc.add_object(Stream::new(dictionary! {}, b"1 0 0 rg 100 100 100 100 re f 0 0 1 rg 300 500 200 20 re f".to_vec()));
@@ -203,6 +219,7 @@ mod tests {
         app.tx = tx;
         let doc = app.doc.as_mut().unwrap();
         doc.path = drawing(dir.path());
+        doc.snapshot = crate::document::Snapshot::new(std::fs::read(&doc.path).unwrap());
         doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
         doc.measurements = MeasureRead::Ready;
         Setup { app, ctx, renders, _dir: dir }
@@ -302,6 +319,127 @@ mod tests {
         assert_eq!(run(&mut s.app, Request::Erase { page: 4, region: square() }).unwrap_err().code, ErrorCode::InvalidParameters);
         assert!(s.app.doc.as_ref().unwrap().session.erasures().is_empty());
         assert_eq!(run(&mut s.app, Request::Status { lift: 7 }).unwrap_err().code, ErrorCode::NotFound);
+    }
+
+    fn start_placing_clip(s: &mut Setup) -> u64 {
+        let place_at = Some(PlaceAt { page: 1, at: None });
+        let Reply::Lifting { lift, .. } = run(&mut s.app, Request::Clip { page: 1, region: square(), place_at, image: false }).unwrap() else { panic!() };
+        lift
+    }
+
+    fn refused_lift(s: &mut Setup, lift: u64) {
+        // The worker can already have sent its result, but only this UI thread
+        // can apply it. No frame has drained it since the lift started.
+        let status = finished(s, lift);
+        assert!(matches!(status, Reply::Lift { status: LiftStatus::Failed, ref placed, error: Some(_), .. } if placed.is_empty()), "{status:?}");
+        assert!(clips_on(&s.app, 0).is_empty());
+        assert!(s.app.clipboard_contents().is_none());
+    }
+
+    #[test]
+    fn deferred_clip_cannot_land_in_another_document() {
+        let mut s = setup();
+        let lift = start_placing_clip(&mut s);
+        let mut replacement = setup();
+        let mut doc = replacement.app.doc.take().unwrap();
+        doc.generation = s.app.doc.as_ref().unwrap().generation + 1;
+        s.app.doc = Some(doc);
+        refused_lift(&mut s, lift);
+    }
+
+    #[test]
+    fn deferred_clip_refuses_a_changed_sheet_even_after_arrangement_undo() {
+        let mut s = setup();
+        let lift = start_placing_clip(&mut s);
+        let arrange = &mut s.app.doc.as_mut().unwrap().arrange;
+        arrange.insert_blank(0, [300.0, 400.0]);
+        assert!(arrange.undo());
+        refused_lift(&mut s, lift);
+    }
+
+    #[test]
+    fn undoing_a_cut_before_its_placement_does_not_leave_a_copy() {
+        let mut s = setup();
+        let place_at = Some(PlaceAt { page: 1, at: None });
+        let Reply::Lifting { lift, .. } = run(&mut s.app, Request::Cut { page: 1, region: square(), place_at }).unwrap() else { panic!() };
+        assert!(s.app.doc.as_mut().unwrap().session.undo());
+        refused_lift(&mut s, lift);
+        assert!(s.app.doc.as_ref().unwrap().session.erasures().is_empty());
+    }
+
+    #[test]
+    fn deferred_clip_rechecks_the_edit_gate() {
+        let mut s = setup();
+        let lift = start_placing_clip(&mut s);
+        s.app.doc.as_mut().unwrap().session.block_editing(true);
+        refused_lift(&mut s, lift);
+    }
+
+    #[test]
+    fn retiring_only_the_originating_grant_cancels_its_placement() {
+        let mut s = setup();
+        let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let client = s.app.control_client().scoped(active.clone());
+        let place_at = Some(PlaceAt { page: 1, at: None });
+        let request = Request::Clip { page: 1, region: square(), place_at, image: false };
+        let command = api::Command::Content { request };
+        let ticket = client.submit(api::Request { command, target: s.app.control_state().document }, Duration::from_secs(10)).unwrap();
+        s.app.drain_control();
+        let response = ticket.try_result().expect("dispatched").unwrap();
+        let Some(api::Data::Content(Reply::Lifting { lift, .. })) = response.data else { panic!("no lift") };
+        active.store(false, std::sync::atomic::Ordering::Release);
+        // A new grant may be active in the same enabled window. It cannot
+        // lend its authority to an earlier grant's clipboard write or edit.
+        s.app.control.admission = Some(api::Admission::new(|| true));
+        refused_lift(&mut s, lift);
+    }
+
+    #[cfg(all(windows, feature = "mcp"))]
+    #[test]
+    fn disabling_the_originating_grant_before_cut_completion_keeps_only_the_erase() {
+        let mut s = setup();
+        let profile = crate::mcp::TestConnection::new().unwrap();
+        let state = s.app.control_state();
+        let server = profile.enable(s.app.control_client(), state.instance).unwrap();
+        let url = server.url().to_owned();
+        s.app.control.server = Some(server);
+        let secret = profile.bearer().unwrap();
+        let place_at = Some(PlaceAt { page: 1, at: None });
+        let request = api::Request { target: state.document, command: api::Command::Content { request: Request::Cut { page: 1, region: square(), place_at } } };
+        let call = std::thread::spawn(move || {
+            let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kinetic_control","arguments":request}});
+            let reply = ureq::post(&url)
+                .header("Authorization", &format!("Bearer {}", secret.as_str()))
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json, text/event-stream")
+                .header("MCP-Protocol-Version", "2025-11-25")
+                .send(body.to_string().as_str()).unwrap().body_mut().read_to_string().unwrap();
+            let reply: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert!(reply["error"].is_null() && reply["result"]["isError"] != true, "{reply}");
+        });
+        // Dispatch the HTTP call, but deliberately hold the completion frame.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !call.is_finished() {
+            assert!(std::time::Instant::now() < deadline, "the cut was never acknowledged");
+            s.app.drain_control();
+            std::thread::yield_now();
+        }
+        call.join().unwrap();
+        let lift = s.app.clipping.then.as_ref().expect("the cut was started").lift;
+        s.app.control.revoke(); // The Settings Disable path, synchronously invalidating the actual grant.
+        refused_lift(&mut s, lift);
+        assert_eq!(s.app.doc.as_ref().unwrap().session.erasures().len(), 1, "the already-applied cut still undoes normally");
+        assert!(s.app.doc.as_mut().unwrap().session.undo());
+        assert!(s.app.doc.as_ref().unwrap().session.erasures().is_empty());
+    }
+
+    #[test]
+    fn no_reader_lifts_from_the_authorised_snapshot_not_the_mutable_path() {
+        let mut s = setup();
+        std::fs::remove_file(&s.app.doc.as_ref().unwrap().path).unwrap();
+        let lift = start_placing_clip(&mut s);
+        assert!(matches!(finished(&mut s, lift), Reply::Lift { status: LiftStatus::Done, .. }));
+        assert_eq!(clips_on(&s.app, 0).len(), 1);
     }
 
     #[test]

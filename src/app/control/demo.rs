@@ -14,7 +14,8 @@ impl App {
         if self.control.demo.as_ref().is_some_and(Player::running) {
             return Err(Error::new(ErrorCode::Busy, "A demo is already running"));
         }
-        let player = Player::new(script.clone(), &self.control_state())?;
+        let mut player = Player::new(script.clone(), &self.control_state())?;
+        player.admission = self.control.admission.clone();
         if let Some([x, y]) = script.window {
             self.ctx
                 .send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(x, y)));
@@ -45,17 +46,26 @@ impl App {
                 )
             })
         });
-        if manual_input {
+        if manual_input || player.admission.as_ref().is_some_and(|grant| !grant.active()) {
             player.cancel();
             self.control.demo = Some(player);
             return;
         }
         let now = self.ctx.input(|i| i.time);
-        match player.next(now, &self.control_state()) {
+        let effect = player.next(now, &self.control_state());
+        // Preparing a step/state snapshot is not starting its UI effect.
+        if player.admission.as_ref().is_some_and(|grant| !grant.active()) {
+            player.cancel();
+            self.control.demo = Some(player);
+            return;
+        }
+        match effect {
             Some(Effect::Command(command)) => {
                 let poll = matches!(command, api::Command::PollOperation { .. });
                 let target = if poll { None } else { player.target() };
+                self.control.admission = player.admission.clone();
                 let result = self.execute_control(api::Request { command, target });
+                self.control.admission = None;
                 if poll {
                     match result {
                         Ok(response) => player.observe_operation(response),
@@ -130,6 +140,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_revoked_demo_cannot_start_its_next_step(){
+        use std::sync::{Arc,atomic::{AtomicBool,Ordering}};
+        let (mut app,_) = app_with_a_document();
+        let live=Arc::new(AtomicBool::new(true));
+        let token=live.clone();
+        app.control.admission=Some(api::Admission::new(move||token.load(Ordering::Acquire)));
+        app.control_start_demo(script(vec![Step::Command{command:api::Command::GoToPage{page:2}},Step::Command{command:api::Command::GoToPage{page:3}}])).unwrap();
+        app.control.admission=None;
+        app.tick_demo(); assert_eq!(app.current_page,1);
+        live.store(false,Ordering::Release);
+        app.tick_demo(); assert_eq!(app.current_page,1);
+        assert_eq!(app.control.demo.as_ref().unwrap().progress.status,Status::Cancelled);
+    }
     #[test]
     fn terminal_progress_is_retained_and_a_new_demo_can_start() {
         for status in [Status::Complete, Status::Cancelled, Status::Failed] {

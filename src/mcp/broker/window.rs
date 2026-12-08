@@ -28,6 +28,7 @@ struct Binding {
     epoch: u64,
     admitted: Arc<AtomicBool>,
     handles: super::operations::Handles,
+    lease: Option<(super::lease::LeaseId,Arc<super::lease::Lease>)>,
 }
 struct State {
     enabled: bool,
@@ -42,6 +43,9 @@ impl Window {
     pub fn new(id: String, client: control::Client) -> Self {
         Self { id, client, state: Mutex::new(State { enabled: true, current: None }) }
     }
+    pub fn term(&self) -> Option<u64> {
+        self.state.lock().unwrap().current.as_ref().map(|binding| binding.grant.term)
+    }
     pub fn bind(&self, grant: Grant, epoch: u64) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         if !s.enabled {
@@ -51,7 +55,7 @@ impl Window {
             b.admitted.store(false, Ordering::Release);
         }
         s.current =
-            Some(Binding { grant, epoch, admitted: Arc::new(AtomicBool::new(true)), handles: Default::default() });
+            Some(Binding { grant, epoch, admitted: Arc::new(AtomicBool::new(true)), handles: Default::default(), lease:None });
         Ok(())
     }
     pub fn clear(&self, disable: bool) {
@@ -62,6 +66,11 @@ impl Window {
         if let Some(b) = s.current.take() {
             b.admitted.store(false, Ordering::Release);
         }
+    }
+    pub async fn answer(&self,call:Call,cancel:CancellationToken)->Answer {
+        let mut answer=Answer{grant:call.grant,nonce:call.nonce,result:self.execute(call,cancel).await};
+        if let Err(e)=check_size(&answer,REPLY){answer.result=Err(e.to_string());}
+        answer
     }
     pub async fn execute(&self, call: Call, cancel: CancellationToken) -> Result<Payload, String> {
         let expires_ms = call.expires_ms;
@@ -76,27 +85,24 @@ impl Window {
             let b = s
                 .current
                 .as_mut()
-                .filter(|b| b.grant == call.grant && b.epoch == call.epoch)
+                .filter(|b| b.grant == call.grant && b.epoch <= call.epoch)
                 .ok_or("Access changed; list windows again")?;
-            if let Op::Fence { next } = call.op {
-                b.admitted.store(false, Ordering::Release);
-                b.admitted = Arc::new(AtomicBool::new(true));
-                b.epoch = next;
-                return Ok(Payload::Ack);
+            let lease_id=call.lease.ok_or("Missing credential lease")?;
+            if !b.lease.as_ref().is_some_and(|(id,_)|*id==lease_id){
+                let observer=lease_id.observer()?;
+                if !observer.active(){return Err("Credential retired".into());}
+                b.lease=Some((lease_id,Arc::new(observer)));
+                b.epoch=call.epoch;
+                b.handles=Default::default();
             }
-            if let Op::Tool { name, args } = &mut call.op {
-                if name == crate::mcp::CONTROL {
-                    if let Some(cmd) = args.get_mut("command") {
-                        if let Err(e) = b.handles.resolve(cmd) {
-                            let error = control::Error::new(control::ErrorCode::NotFound, e);
-                            return Ok(Payload::Tool(rmcp::model::CallToolResult::structured_error(
-                                serde_json::json!({"error":error}),
-                            )));
-                        }
-                    }
-                }
+            let lease=b.lease.as_ref().unwrap().1.clone();
+            let local=b.admitted.clone();
+            let admission=control::Admission::new(move ||local.load(Ordering::Acquire)&&lease.active());
+            if !admission.active(){return Err("Credential retired".into());}
+            if let Op::Tool {name,args}=&mut call.op {
+                if let Err(e)=b.handles.request(name,args){return Ok(Payload::Tool(rmcp::model::CallToolResult::structured_error(serde_json::json!({"error":control::Error::new(control::ErrorCode::NotFound,e)}))));}
             }
-            self.client.clone().scoped(b.admitted.clone())
+            self.client.clone().scoped_admission(admission)
         };
         let handler = Handler { client };
         match call.op {
@@ -121,6 +127,7 @@ impl Window {
                     .and_then(|p| std::path::Path::new(p).file_name())
                     .map(|n| n.to_string_lossy());
                 let mut pid = 0;
+                // SAFETY: foreground HWND may be null; Win32 then returns zero. pid is writable.
                 unsafe {
                     use windows_sys::Win32::UI::WindowsAndMessaging::*;
                     GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
@@ -132,23 +139,18 @@ impl Window {
             }
             Op::Tool { name, args } => match handler.dispatch(&name, args, &cancel).await {
                 Ok(CallToolResponse::Complete(mut r)) => {
-                    if let Some(id) = r.structured_content.as_mut().and_then(|v| v.pointer_mut("/operation/id")) {
-                        if let Some(local) = id.as_u64() {
-                            let mut s = self.state.lock().unwrap();
-                            let b = s
-                                .current
-                                .as_mut()
-                                .filter(|b| b.grant == call.grant && b.epoch == call.epoch)
-                                .ok_or("Window access changed")?;
-                            *id = serde_json::Value::from(b.handles.publish(local)?);
-                        }
+                    if let Some(data)=r.structured_content.as_mut(){
+                        let mut s=self.state.lock().unwrap();
+                        let b=s.current.as_mut().filter(|b| b.grant==call.grant && b.epoch==call.epoch).ok_or("Window access changed")?;
+                        b.handles.reply(data,&self.id)?;
+                        drop(s);
+                        if let Some(block @ rmcp::model::ContentBlock::Text(_))=r.content.first_mut(){*block=rmcp::model::ContentBlock::text(mirror(data)?);}
                     }
                     Ok(Payload::Tool(r))
                 }
                 Err(e) => Ok(Payload::ProtocolError(e)),
                 _ => Err("Unexpected non-final Kinetic tool result".into()),
             },
-            Op::Fence { .. } => unreachable!(),
         }
     }
 }
@@ -162,33 +164,30 @@ pub(super) async fn callbacks(
     mut listener: NamedPipeServer,
     window: Arc<Window>,
 ) -> io::Result<()> {
-    // At most eight HTTP calls globally. Leave room for a revocation fence even when all eight are waiting here.
+    // Bound private callback tasks as well as the public HTTP requests.
     let slots = Arc::new(Semaphore::new(9));
     loop {
         listener.connect().await?;
         let pipe = std::mem::replace(&mut listener, endpoint.create(false)?);
-        if endpoint.verify_client(&pipe).is_err() {
-            continue;
-        }
+        let Ok(peer)=endpoint.verify_client(&pipe) else {continue};
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
         let window = window.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            let _ = timeout(Duration::from_secs(35), serve(window, pipe)).await;
+            let _ = timeout(Duration::from_secs(35), serve(window, pipe,peer)).await;
         });
     }
 }
-async fn serve(window: Arc<Window>, mut pipe: NamedPipeServer) -> io::Result<()> {
-    let call: Call = read(&mut pipe, REQUEST).await?;
-    let (grant, nonce) = (call.grant, call.nonce);
-    // Exactly one request per connection. EOF cancels the handler by dropping its ticket.
-    let result = tokio::select! {
-        result = window.execute(call, CancellationToken::new()) => result,
+async fn serve(window: Arc<Window>, mut pipe: NamedPipeServer,peer:super::pipe::Peer) -> io::Result<()> {
+    let call: Call = from_writer(&mut pipe,&peer, REQUEST).await?;
+    // Exactly one request per connection. Local and remote use the same final reply budget.
+    let answer = tokio::select! {
+        result = window.answer(call, CancellationToken::new()) => result,
         _ = pipe.read_u8() => return Ok(()),
     };
-    write(&mut pipe, &Answer { grant, nonce, result }, REPLY).await?;
+    write(&mut pipe, &answer, REPLY).await?;
     // NamedPipeServer disconnect discards unread data. Keep the instance alive until ACK/EOF.
     let _ = pipe.read_u8().await;
     Ok(())

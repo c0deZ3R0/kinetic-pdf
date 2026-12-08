@@ -32,7 +32,7 @@ impl ServerHandler for RouterHandler {
         _: Option<PaginatedRequestParams>,
         _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult { tools: all_tools(), ..Default::default() })
+        Ok(ListToolsResult { tools: all_tools().to_vec(), ..Default::default() })
     }
     async fn call_tool(
         &self,
@@ -59,21 +59,13 @@ impl ServerHandler for RouterHandler {
         let target = args.get("target").and_then(|t| t.get("instance")).and_then(Value::as_str).map(str::to_owned);
         let op = Op::Tool { name: request.name.to_string(), args };
         match self.owner.run(epoch, id.as_deref(), target.as_deref(), op, &context.ct).await {
-            Ok((id, Payload::Tool(mut result))) => {
-                if let Some(data) = &mut result.structured_content {
-                    data["window_id"] = json!(id);
-                    if let Some(block @ ContentBlock::Text(_)) = result.content.first_mut() {
-                        *block = ContentBlock::text(data.to_string());
-                    }
-                }
-                Ok(result.into())
-            }
+            Ok((_, Payload::Tool(result))) => Ok(result.into()),
             Ok((_, Payload::ProtocolError(error))) => Err(error),
             Ok(_) => Err(ErrorData::internal_error("Unexpected window reply", None)),
             Err(e) => {
                 let mut data = json!({"error":e});
                 if e.code == control::ErrorCode::InvalidParameters && id.is_none() {
-                    data["window_ids"] = json!(self.owner.ids(epoch).unwrap_or_default());
+                    data["window_ids"] = json!(self.owner.members(epoch).map(|m|m.1).unwrap_or_default());
                 }
                 Ok(CallToolResult::structured_error(data).into())
             }
@@ -81,7 +73,7 @@ impl ServerHandler for RouterHandler {
     }
 }
 impl RouterHandler {
-    async fn list(&self, epoch: u64, args: JsonObject, ct: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
+    pub(super) async fn list(&self, epoch: u64, args: JsonObject, ct: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
         #[derive(serde::Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Page {
@@ -95,7 +87,7 @@ impl RouterHandler {
         if !(1..=64).contains(&limit) {
             return Err(ErrorData::invalid_params("limit must be 1–64", None));
         }
-        let ids = self.owner.ids(epoch).map_err(|e| ErrorData::invalid_request(e.message, None))?;
+        let (generation, ids) = self.owner.members(epoch).map_err(|e| ErrorData::invalid_request(e.message, None))?;
         let mut windows = Vec::new();
         for chunk in ids.iter().skip(page.offset).take(limit).collect::<Vec<_>>().chunks(4) {
             let mut work = tokio::task::JoinSet::new();
@@ -121,8 +113,8 @@ impl RouterHandler {
                 windows.push(row);
             }
         }
-        let current = self.owner.ids(epoch).map_err(|e| ErrorData::invalid_request(e.message, None))?;
-        if ids != current {
+        let (current,_) = self.owner.members(epoch).map_err(|e| ErrorData::invalid_request(e.message, None))?;
+        if generation != current {
             return Ok(CallToolResult::structured_error(
                 json!({"error":{"code":"busy","message":"Enabled windows changed; list again"}}),
             )

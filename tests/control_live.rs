@@ -366,10 +366,10 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.call(Command::PaletteQuery { query: "Settings".into() }, false);
     live.call(Command::PaletteChoose { label: "Settings…".into() }, true);
     live.click_label("Assistant access");
-    live.click_label("Enable for this window");
+    live.click_label("Enable MCP");
     live.click_label("Cancel");
-    // The test's separate server still works, but the app's listener was not enabled.
-    live.click_label("Enable for this window");
+    // The test's separate server still works, but standing access was not enabled.
+    live.click_label("Enable MCP");
     live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };

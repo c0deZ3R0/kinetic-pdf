@@ -6,13 +6,13 @@ Effective 8 October 2026. Kinetic PDF is published by Corymbia Software.
 
 Corymbia Software does not collect your PDFs or personal information through
 Kinetic PDF. There are no accounts, analytics, advertising or tracking. Files
-stay on your PC during ordinary use. If you enable assistant access, your
+stay in the locations you choose during ordinary use. If you enable assistant access, your
 chosen assistant can read content and may send it to its AI provider.
 
 ## Your files
 
-Kinetic PDF opens and saves the PDF files you choose, on your PC. It never
-uploads them anywhere. Highlights, notes and markups are written into the PDF
+Kinetic PDF opens and saves the PDF files you choose, including on accessible
+network or mapped drives. It does not upload them to Corymbia Software. Highlights, notes and markups are written into the PDF
 file itself when you save. An assistant you connect can also read and edit
 these files through the commands you authorize. If you share a PDF, whoever
 you share it with
@@ -62,9 +62,12 @@ The optional local findings cache stores short observations, their evidence sour
 
 ## Optional assistant access (MCP)
 
-Assistant access starts disabled and must be enabled for each window in
-Settings. Enabled windows share one authenticated loopback listener on your PC
-(`127.0.0.1`). Clients can list only enabled windows and their document paths.
+Assistant access is off by default. In **Settings → Assistant access**, choosing **Enable MCP** and confirming the notice grants standing permission: while Kinetic runs, anyone with the credential can reach any open document in an unpaused window, now and after restarts. Empty windows are shared too. Click **Assistant on** to open Settings. **Pause this window** excludes only this window until resumed or closed. **Turn off for every window** withdraws all windows and restores the default without changing the credential.
+
+Enabled windows share one authenticated loopback listener on your PC
+(`127.0.0.1`). Clients can list and control only enabled windows. This limits
+routing, not which files or user-wide data those windows may access: recent paths,
+preferences and the clipboard can be shared, including across windows.
 With the user's connection credential a client can read PDF text, page
 images, the page's drawn shapes, annotations, document paths, layer names, tool
 settings, preferences and recent file paths, and application state, and can
@@ -75,11 +78,16 @@ privacy policy and settings govern its use. Only connect a client you trust.
 
 The random connection credential persists in this Windows user's Credential Manager
 on this PC, not a settings file. Kinetic does not log it. Copying the token puts it
-on the clipboard; clipboard history and client config may retain copies. Full-trust
+on the clipboard; clipboard history, process memory and client config may retain
+copies. The setup snippets reference an environment variable rather than expanding
+the token into command-line arguments. Full-trust
 software running as you may read your credentials. Disable or close a window to stop
 its queued calls. Already-started operations may finish; other enabled windows remain
 reachable. Disable the last window and the listener closes. Rotate or revoke in
-Settings to invalidate the credential for every window and client.
+Settings to invalidate the credential for every window and client. Rotation keeps the selected permission; revocation also clears standing permission. A successful
+change also stops unstarted effects of assistant demos and pending placements.
+It does not erase copies held by other software. If Settings reports failure,
+do not assume revocation succeeded: close all Kinetic windows, resolve the error and retry before reconnecting clients.
 
 The endpoint uses plain HTTP on loopback. While Kinetic is closed, another local
 program, even under another account, could hold the port and capture the bearer from
