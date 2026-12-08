@@ -1,0 +1,4 @@
+New in this version:
+- Connect Claude Desktop, Claude Code, Codex, Pi, or another local MCP client from Assistant settings. Access is off until you enable it, and you can pause individual windows.
+- Connected assistants can help review drawings, work with markups and measurements, and organize sheets and layers in shared windows.
+- Clip, cut, or erase parts of drawings. Paste clips into the same document or another Kinetic PDF window.
