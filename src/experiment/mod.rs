@@ -1,4 +1,8 @@
-//! Deliberately versioned markup placement experiments, separate from stable commands.
+//! Versioned markup placement experiments, separate from stable commands.
+//!
+//! PATH: src/experiment/mod.rs
+//! CONSUMED BY: control schema and app preview adapter; render pixels must be
+//! resolved to PDF points by the live app before placement validation.
 use crate::{
     control::{Error, ErrorCode},
     domain::{PageGeometry, PdfBox, TextChar},
@@ -45,6 +49,11 @@ pub enum Anchor {
     PageFractions {
         points: Vec<[f32; 2]>,
     },
+    /// Absolute top-left pixel coordinates on an earlier render of this sheet.
+    RenderPixels {
+        render_id: String,
+        points: Vec<[f64; 2]>,
+    },
     /// Exact, case-sensitive quote in selectable text. Occurrences are one-based.
     Text {
         quote: String,
@@ -75,6 +84,7 @@ pub fn resolve(
     let invalid = |s| Error::new(ErrorCode::InvalidParameters, s);
     let (points, quads) = match anchor {
         Anchor::PdfPoints { points } => (points.clone(), Vec::new()),
+        Anchor::RenderPixels { .. } => return Err(invalid("Resolve the render ID in the live app first")),
         Anchor::PageFractions { points } => {
             if points
                 .iter()

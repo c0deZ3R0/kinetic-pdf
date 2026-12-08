@@ -3,6 +3,7 @@
 //! Drains the bounded control queue each frame and maps requests onto the normal
 //! app operations (actions, Session, Arrangement, worker requests). Never bypasses
 //! session/signature edit guards; transports never touch the document directly.
+//! Assistant renders return PNG attachments separately from read metadata.
 //!
 //! PATH: src/app/control.rs
 //! CONSUMED BY: App frame loop (src/app/mod.rs); requests arrive from src/mcp
@@ -11,6 +12,7 @@ mod demo;
 mod experiment;
 mod operations;
 mod reads;
+mod render;
 mod tools;
 mod views;
 use crate::control::{self as api, DocumentRevision, DocumentTarget, Error, ErrorCode};
@@ -26,6 +28,7 @@ pub(super) struct Control {
     inbox: api::Inbox,
     operations: Vec<Pending>,
     next_operation: u64,
+    renders: render::Renders,
     demo: Option<crate::demo::Player>,
     pub(in crate::app) experimental: bool,
     draft: Option<experiment::Draft>,
@@ -40,6 +43,7 @@ impl Control {
         self.server = None;
         self.experimental = false;
         self.draft = None;
+        self.revoke_renders();
         if let Some(player) = &mut self.demo {
             player.cancel();
         }
@@ -60,6 +64,7 @@ impl Control {
             instance,
             operations: Vec::new(),
             next_operation: 0,
+            renders: Default::default(),
             demo: None,
             experimental: false,
             draft: None,
@@ -214,6 +219,7 @@ impl App {
         }
         let mut data = None;
         let mut operation = None;
+        let mut image_png = None;
         match request.command {
             C::Inspect => {}
             C::Once { .. } => unreachable!("replay wrapper is handled before target validation"),
@@ -241,20 +247,21 @@ impl App {
             }
             C::PollOperation { id } => {
                 self.refresh_operations();
-                operation = Some(
-                    self.control
-                        .operations
-                        .iter()
-                        .find(|p| p.operation.id == id)
-                        .ok_or_else(|| {
-                            Error::new(
-                                ErrorCode::NotFound,
-                                "Operation is no longer in the recent history",
-                            )
-                        })?
-                        .operation
-                        .clone(),
-                );
+                if let Some(render) = self.control.renders.latest.as_ref().filter(|r| r.id == id) {
+                    data = Some(api::Data::Render(render.metadata.clone()));
+                    image_png = Some(render.png.clone());
+                    operation = Some(api::Operation { id, status: api::OperationStatus::Complete, error: None });
+                } else {
+                    let pending = self.control.operations.iter().find(|p| p.operation.id == id)
+                        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Operation is no longer in the recent history"))?;
+                    if matches!(pending.wait, Wait::Render) && pending.operation.status == api::OperationStatus::Complete {
+                        return Err(Error::new(ErrorCode::NotFound, "Render image expired or was superseded; render the sheet again"));
+                    }
+                    operation = Some(pending.operation.clone());
+                }
+            }
+            C::RenderPage { page, region, from_render, dpi } => {
+                operation = Some(self.control_render(page, region, from_render, dpi)?);
             }
             C::GoToPage { page } => {
                 self.control_idle()?;
@@ -596,6 +603,7 @@ impl App {
             state: self.control_state(),
             data,
             operation,
+            image_png,
         })
     }
 
@@ -701,7 +709,9 @@ fn requires_target(command: &api::Command) -> bool {
         command,
         api::Command::Experiment {
             request: crate::experiment::Request::Commit { .. }
-        } | api::Command::Save
+                | crate::experiment::Request::Preview { anchor: crate::experiment::Anchor::RenderPixels { .. }, .. }
+        } | api::Command::RenderPage { .. }
+            | api::Command::Save
             | api::Command::SaveAs { .. }
             | api::Command::CreateLayer { .. }
             | api::Command::RenameLayer { .. }

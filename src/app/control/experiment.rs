@@ -1,4 +1,7 @@
-//! Resolves an experimental proposal without editing; commits through normal session history.
+//! Resolves an experimental proposal without editing, including render anchors.
+//!
+//! PATH: src/app/control/experiment.rs
+//! CONSUMED BY: live control; commit uses normal Session history.
 use super::super::tools::{ToolKey, ToolSettings};
 use super::*;
 use crate::experiment::{self, Anchor, Preview};
@@ -470,6 +473,12 @@ impl App {
                     ));
                 }
                 let sheet = self.control_page(page)?;
+                let anchor = match anchor {
+                    Anchor::RenderPixels { render_id, points } => Anchor::PdfPoints {
+                        points: self.points_from_render(sheet, &render_id, points)?,
+                    },
+                    anchor => anchor,
+                };
                 let doc = self.doc.as_ref().unwrap();
                 let geometry = doc
                     .sheet_geometry(sheet)

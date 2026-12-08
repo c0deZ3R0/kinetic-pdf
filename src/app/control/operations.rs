@@ -4,6 +4,7 @@
 //! submission. Opening and saving also wait for the document's layers and
 //! measurements to load, since loading them advances the document target: a
 //! target read after the operation completes stays valid until something edits.
+//! Assistant PNGs are retained separately; the history only tracks their status.
 //!
 //! PATH: src/app/control/operations.rs
 //! CONSUMED BY: src/app/control.rs (begin, poll_operation), src/app/mod.rs (observe_reply)
@@ -11,18 +12,21 @@ use super::*;
 use api::{Operation, OperationStatus};
 use std::time::Instant;
 
+pub(super) const OPERATION_TIMEOUT: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy)]
 pub(super) enum Wait {
     Open,
     Save,
     Text(usize),
     Search(u64),
+    Render,
 }
 pub(super) struct Pending {
     pub(super) operation: Operation,
     pub(super) wait: Wait,
     generation: u64,
-    started: Instant,
+    pub(super) started: Instant,
     done: bool,
 }
 
@@ -151,7 +155,7 @@ impl App {
                     ErrorCode::StaleDocument,
                     "The document was replaced during the operation",
                 ));
-            } else if pending.started.elapsed() > Duration::from_secs(60) {
+            } else if pending.started.elapsed() >= OPERATION_TIMEOUT {
                 pending.operation.status = OperationStatus::Failed;
                 pending.operation.error = Some(Error::new(
                     ErrorCode::Timeout,
@@ -159,5 +163,6 @@ impl App {
                 ));
             }
         }
+        self.refresh_renders();
     }
 }

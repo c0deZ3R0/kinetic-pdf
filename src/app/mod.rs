@@ -4,7 +4,7 @@
 //! This thread never touches pdfium. It lays out every page from sizes the
 //! worker reports up front, asks for pixels and text only for the pages in
 //! view, and draws highlights and search matches itself on top of the
-//! rendered pages.
+//! rendered pages. Explicit assistant reads can also render off screen.
 //!
 //! PATH: src/app/mod.rs
 //! CONSUMED BY: main window and app feature modules; locks document mutations
@@ -1003,6 +1003,8 @@ impl App {
                         doc.highlights_done = done;
                     }
                 }
+
+                Reply::AssistantRendered { id, result } => self.receive_assistant_render(id, result),
 
                 Reply::Text { generation, page, chars } => {
                     if let Some(doc) = self.doc.as_mut().filter(|d| d.generation == generation) {

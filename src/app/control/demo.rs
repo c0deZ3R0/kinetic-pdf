@@ -1,4 +1,7 @@
 //! UI-thread adapter and presentation overlay for the transport-independent player.
+//!
+//! PATH: src/app/control/demo.rs
+//! CONSUMED BY: app control and frame loop.
 use super::*;
 use crate::demo::{Effect, Player};
 
@@ -238,6 +241,7 @@ mod tests {
         let response = api::Response {
             state: state.clone(),
             data: None,
+            image_png: None,
             operation: Some(api::Operation {
                 id: 42,
                 status: api::OperationStatus::Pending,

@@ -4,7 +4,8 @@
 //! owner of document and presentation state. Every coordinate is PDF points in
 //! unrotated user space, bottom-left origin, crop offsets included. Text and
 //! search boxes from reads are accepted by write commands; annotation bounds are
-//! extents only. Positioned reads are paged (see `text`).
+//! extents only. Positioned reads are paged (see `text`). Render anchors use
+//! absolute image pixels; image bytes travel separately from metadata JSON.
 //!
 //! PATH: src/control/mod.rs
 //! CONSUMED BY: src/mcp (schema, transport), src/app/control (execution), src/demo
@@ -86,6 +87,17 @@ pub enum Command {
         /// (`lines`: default 200, `words`: default 100, max 1000).
         #[serde(default)]
         limit: Option<u32>,
+    },
+    /// Render a displayed sheet or detail as a PNG, with exact pixel transforms.
+    /// The image shows saved appearances and live highlights, not viewer overlays.
+    RenderPage {
+        page: u32,
+        /// Unrotated PDF points, as in read_text. Omit both regions for the whole page.
+        region: Option<PdfRect>,
+        /// Crop by absolute top-left pixel edges on an earlier image of this sheet.
+        from_render: Option<RenderRegion>,
+        /// Requested ceiling, from 1 to 600 DPI. Output also fits the model size limits.
+        dpi: Option<f64>,
     },
     /// Lists highlights, markups and measurements with their geometry extents,
     /// in pages of at most 200 items (and a response size budget).
@@ -247,6 +259,46 @@ pub struct PdfRect {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RenderRegion {
+    pub render_id: String,
+    /// Absolute pixel edges: left, top, right, bottom.
+    pub rect_px: [f64; 4],
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderOmission {
+    Markups,
+    Measurements,
+    Erasures,
+    Scales,
+    Layers,
+    LayerVisibility,
+    Pins,
+    PageLabel,
+    AnnotationNotes,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RenderRead {
+    pub render_id: String,
+    pub page: u32,
+    /// The document target at capture, not necessarily the latest edit revision.
+    pub target: DocumentTarget,
+    pub size_px: [u32; 2],
+    pub page_bounds: PdfRect,
+    pub region: PdfRect,
+    pub rotation_quarters: u8,
+    pub pixels_per_pt: [f64; 2],
+    pub limited: bool,
+    pub pixel_to_pdf_pt: [f64; 6],
+    pub pdf_to_pixel: [f64; 6],
+    pub unsaved_not_shown: Vec<RenderOmission>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Page {
     pub position: usize,
     pub file_page: usize,
@@ -326,6 +378,7 @@ pub enum Data {
     /// Uses Kinetic's existing tool-file configuration schema.
     ToolSchema(serde_json::Value),
     Text(text::TextRead),
+    Render(RenderRead),
     Annotations {
         items: Vec<Annotation>,
         complete: bool,
@@ -361,6 +414,9 @@ pub struct Response {
     pub state: State,
     pub data: Option<Data>,
     pub operation: Option<Operation>,
+    /// The single render PNG, never serialized into the control JSON.
+    #[serde(skip)]
+    pub image_png: Option<std::sync::Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

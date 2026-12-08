@@ -1,4 +1,7 @@
-//! Replay format and clock-driven player. No egui, transport, or video encoder here.
+//! Replay format and clock-driven player. No egui, transport or image encoding.
+//!
+//! PATH: src/demo/mod.rs
+//! CONSUMED BY: app control, MCP schema and demo tests.
 use crate::control::{
     Command, DocumentTarget, Error, ErrorCode, Operation, OperationStatus, Response, State,
 };
@@ -103,10 +106,11 @@ impl Script {
                         | Command::DemoStatus
                         | Command::Invoke { action: crate::control::Action::OpenDialog | crate::control::Action::SaveAsDialog }
                         | Command::Experiment { .. }
+                        | Command::RenderPage { .. }
                         | Command::Once { .. },
                 } => {
                     return Err(invalid(
-                        "Nested demos, native file dialogs, experiments and replay wrappers are not demo steps",
+                        "Nested demos, native file dialogs, experiments, image renders and replay wrappers are not demo steps",
                     ))
                 }
                 Step::Pause { ms } | Step::WaitView { timeout_ms: ms }

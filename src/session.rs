@@ -12,7 +12,8 @@
 //! undo and edits made while the save was running all carry on.
 //!
 //! Nothing here runs per frame: each command costs a pass over the document's
-//! highlights and markups at most.
+//! highlights and markups at most. Assistant reads can capture just one page's
+//! highlight edits and the categories of changes its raster won't show.
 //!
 //! PATH: src/session.rs
 //! CONSUMED BY: app and session tests; persistent signature protection is
@@ -1028,6 +1029,66 @@ impl Session {
     pub fn is_signature_read_only(&self) -> bool { self.signature_read_only }
 
     pub fn can_edit(&self) -> bool { !self.editing_blocked && !self.signature_read_only }
+
+    /// A read-only delta for an off-screen image. Only highlight edits are
+    /// cloned; the remaining differences are reported as categories.
+    pub(crate) fn render_changes(&self, page: usize, author: String) -> (Changes, Vec<crate::control::RenderOmission>) {
+        use crate::control::RenderOmission as O;
+        let mut changes = Changes { author, ..Changes::default() };
+        let mut markups = self.markups.iter().any(|e| e.markup.page == page && e.markup.key.is_none());
+        let mut measurements = false;
+        let mut notes = false;
+        for e in self.highlights.iter().filter(|e| e.hl.page == page) {
+            let h = &e.hl;
+            if e.is_new() {
+                if !h.quads.is_empty() {
+                    changes.adds.push(NewHighlight { page, quads: h.quads.clone(), color: h.color, comment: h.comment.clone() });
+                }
+            } else if let Some(saved) = self.file.get(&e.uid).filter(|f| f.comment != h.comment || f.author != h.author) {
+                changes.edits.push(AnnotEdit { key: saved.key, comment: h.comment.clone(), author: h.author.clone() });
+            }
+        }
+        for (&uid, item) in &self.removed {
+            let Some(saved) = self.file.get(&uid).filter(|f| f.key.page == page) else { continue };
+            match item {
+                Item::Highlight(_) => changes.deletes.push(saved.key),
+                Item::Markup(_) => markups = true,
+            }
+        }
+        for e in self.markups.iter().filter(|e| e.markup.page == page) {
+            notes |= self.file.get(&e.uid).is_some_and(|f| f.comment != e.markup.comment || f.author != e.markup.author);
+        }
+        let scoped = |m: &MeasureMarkup| m.page as usize == page;
+        for (m, _) in self.measures.iter().filter(|(m, _)| scoped(m)) {
+            if self.file_measures.get(&m.id) != Some(m) {
+                if m.kind.is_measurement() { measurements = true; } else { markups = true; }
+            }
+        }
+        for m in self.file_measures.values().filter(|m| scoped(m)) {
+            if self.measures.get(m.id).is_none_or(|live| live.page != m.page) {
+                if m.kind.is_measurement() { measurements = true; } else { markups = true; }
+            }
+        }
+        let before = self.file_scales.viewports(page as u32);
+        let after = self.scales.viewports(page as u32);
+        let scales = before != after || after.iter().any(|v| self.scales.scale(v.scale) != self.file_scales.scale(v.scale))
+            || (self.scales != self.file_scales && self.measures.iter().filter(|(m, _)| scoped(m) && m.kind.needs_scale()).any(|(m, _)| {
+                let at = m.geometry.first_point();
+                self.scales.resolve(m.page, at, m.scale_ref).map(|(s, _)| s) != self.file_scales.resolve(m.page, at, m.scale_ref).map(|(s, _)| s)
+            }));
+        // Visibility can also affect objects not represented in the Session;
+        // conservatively report the document-wide change on any requested page.
+        let layers = self.layers != self.file_layers;
+        let visibility = layers && self.layers.layers().iter().chain(self.file_layers.layers()).any(|l|
+            self.layers.is_visible(l.id) != self.file_layers.is_visible(l.id));
+        let pins = self.pins.iter().filter(|p| p.page == page).ne(self.file_pins.iter().filter(|p| p.page == page));
+        let label = self.page_labels.get(page).and_then(Option::as_ref) != self.file_page_labels.get(page).and_then(Option::as_ref);
+        let omissions = [
+            (markups, O::Markups), (measurements, O::Measurements), (self.erasures.iter().any(|e| e.page == page), O::Erasures),
+            (scales, O::Scales), (layers, O::Layers), (visibility, O::LayerVisibility), (pins, O::Pins), (label, O::PageLabel), (notes, O::AnnotationNotes),
+        ].into_iter().filter_map(|(changed, kind)| changed.then_some(kind)).collect();
+        (changes, omissions)
+    }
 
     /// A snapshot for printing; leaves dirty state and undo history unchanged.
     pub fn changes(&self, author: String) -> Changes {
