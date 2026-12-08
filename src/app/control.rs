@@ -14,7 +14,10 @@ mod reads;
 mod scale;
 mod render;
 mod findings;
+mod layers;
 mod markups;
+mod pins;
+mod sheets;
 mod tools;
 mod vectors;
 mod views;
@@ -277,6 +280,9 @@ impl App {
             C::Sequence { .. } => unreachable!("sequences are unrolled before dispatch"),
             C::Markups { request } => data = Some(self.control_markups(request)?),
             C::Vectors { request } => data = Some(self.control_vectors(request)?),
+            C::Layers { request } => data = Some(self.control_layers_area(request)?),
+            C::Sheets { request } => data = Some(self.control_sheets(request)?),
+            C::Pins { request } => data = Some(self.control_pins(request)?),
             C::RememberPdfFinding { page, point, label, note, source } => {
                 data = Some(self.remember_pdf_finding(page, point, label, note, source)?);
             }
@@ -316,8 +322,8 @@ impl App {
                     operation = Some(pending.operation.clone());
                 }
             }
-            C::RenderPage { page, region, from_render, dpi } => {
-                operation = Some(self.control_render(page, region, from_render, dpi)?);
+            C::RenderPage { page, region, from_render, dpi, include_unsaved } => {
+                operation = Some(self.control_render(page, region, from_render, dpi, include_unsaved)?);
             }
             C::GoToPage { page } => {
                 self.control_idle()?;
@@ -761,6 +767,9 @@ fn requires_target(command: &api::Command) -> bool {
     match command {
         api::Command::Markups { request } => return request.requires_target(),
         api::Command::Vectors { request } => return request.mutates(),
+        api::Command::Layers { request } => return request.mutates(),
+        api::Command::Sheets { request } => return request.mutates(),
+        api::Command::Pins { request } => return request.mutates(),
         _ => {}
     }
     matches!(

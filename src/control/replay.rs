@@ -46,6 +46,9 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
     let area_write = match &request.command {
         Command::Markups { request } => request.mutates(),
         Command::Vectors { request } => request.mutates(),
+        Command::Layers { request } => request.mutates(),
+        Command::Sheets { request } => request.mutates(),
+        Command::Pins { request } => request.mutates(),
         _ => false,
     };
     if !area_write && !matches!(

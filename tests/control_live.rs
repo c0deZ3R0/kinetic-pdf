@@ -329,7 +329,7 @@ fn image_result(value: &serde_json::Value) -> (u64, RenderRead, Vec<u8>) {
 fn render_and_preview_over_http(live: &mut Live) {
     let page = 1;
     let region = PdfRect { left: 330., bottom: 450., right: 450., top: 540. };
-    let command = || Command::RenderPage { page, region: Some(region), from_render: None, dpi: Some(72.) };
+    let command = || Command::RenderPage { page, region: Some(region), from_render: None, dpi: Some(72.), include_unsaved: false };
     let (id, overview, before) = image_result(&live.call_raw(command(), true));
     assert_eq!(overview.rotation_quarters, 1);
     assert_eq!(overview.page_bounds, PdfRect { left: 36., bottom: 30., right: 580., top: 750. });
@@ -356,7 +356,7 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.call(Command::Markups { request: Markups::Commit { preview: preview.id } }, true);
     assert!(live.app.control_state().dirty);
     let (_, detail, after) = image_result(&live.call_raw(Command::RenderPage {
-        page, region: None, from_render: Some(RenderRegion { render_id: overview.render_id, rect_px: [20., 30., 50., 60.] }), dpi: Some(72.),
+        page, region: None, from_render: Some(RenderRegion { render_id: overview.render_id, rect_px: [20., 30., 50., 60.] }), dpi: Some(72.), include_unsaved: false,
     }, true));
     assert_eq!(detail.region, preview.quads[0]);
     let ix = |size: [u32; 2], x, y| ((y * size[0] + x) * 3) as usize;

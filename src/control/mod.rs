@@ -10,7 +10,10 @@
 //! PATH: src/control/mod.rs
 //! CONSUMED BY: src/mcp (schema, transport), src/app/control (execution), src/demo
 
+pub mod layers;
 pub mod markups;
+pub mod pins;
+pub mod sheets;
 pub mod page_scale;
 pub mod vectors;
 mod queue;
@@ -43,6 +46,12 @@ pub struct DocumentRevision {
 pub enum Command {
     /// Read, place, edit and delete markups and measurements in bulk. See `markups::Request`.
     Markups { request: markups::Request },
+    /// Manage markup layers. See `layers::Request`.
+    Layers { request: layers::Request },
+    /// Manage displayed pages (sheets). See `sheets::Request`.
+    Sheets { request: sheets::Request },
+    /// Manage pins. See `pins::Request`.
+    Pins { request: pins::Request },
     /// Read a page's drawn fills and strokes for tracing. See `vectors::Request`.
     Vectors { request: vectors::Request },
     /// Run up to 64 commands in order from one starting target; each step uses the target
@@ -112,6 +121,11 @@ pub enum Command {
         from_render: Option<RenderRegion>,
         /// Requested ceiling, from 1 to 600 DPI. Output also fits the model size limits.
         dpi: Option<f64>,
+        /// Also draw unsaved markups and measurements as saving would write them, so an
+        /// edit can be checked before saving. Slower on large files. Unsaved pins and page
+        /// labels are still not shown.
+        #[serde(default)]
+        include_unsaved: bool,
     },
     /// Lists highlights, markups and measurements with their geometry extents,
     /// in pages of at most 200 items (and a response size budget).
@@ -426,6 +440,9 @@ pub struct Paging {
 pub enum Data {
     Markups(markups::Reply),
     Vectors(vectors::Reply),
+    LayerArea(layers::Reply),
+    Sheets(sheets::Reply),
+    Pins(pins::Reply),
     /// One entry per completed step, in order; `error` is the step that stopped the run.
     Sequence { completed: usize, results: Vec<Option<Data>>, error: Option<Error> },
     SavedPreset { preset: markups::PresetRef, kind: String, placeable: bool },

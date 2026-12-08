@@ -104,7 +104,10 @@ impl Control {
 }
 
 impl App {
-    pub(super) fn control_render(&mut self, page: u32, region: Option<api::PdfRect>, from_render: Option<RenderRegion>, dpi: Option<f64>) -> std::result::Result<Operation, Error> {
+    pub(super) fn control_render(&mut self, page: u32, region: Option<api::PdfRect>, from_render: Option<RenderRegion>, dpi: Option<f64>, include_unsaved: bool) -> std::result::Result<Operation, Error> {
+        if include_unsaved {
+            return Err(Error::new(ErrorCode::Unsupported, "Rendering unsaved markups is not available yet; save first"));
+        }
         self.control_idle()?;
         self.refresh_operations();
         if self.control.renders.pending.is_some() {
@@ -255,7 +258,7 @@ mod tests {
     }
 
     fn command(page: u32) -> api::Command {
-        api::Command::RenderPage { page, region: None, from_render: None, dpi: Some(72.) }
+        api::Command::RenderPage { page, region: None, from_render: None, dpi: Some(72.), include_unsaved: false }
     }
 
     fn image(geometry: PageGeometry) -> AssistantImage {

@@ -20,6 +20,9 @@ struct Input {
     /// Alternatively zoom into a pixel rectangle on a previous render of this sheet.
     from_render: Option<control::RenderRegion>,
     dpi: Option<f64>,
+    /// Also draw unsaved markups and measurements, to check an edit before saving.
+    #[serde(default)]
+    include_unsaved: bool,
     target: Option<DocumentTarget>,
 }
 
@@ -39,7 +42,7 @@ impl Handler {
                 None=>self.submit(Request {command:Command::Inspect,target:None},end,cancel).await?.state.document.ok_or_else(||Error::new(ErrorCode::Unavailable,"No open PDF"))?,
             };
             let request=|command|Request { command,target:Some(target.clone()) };
-            let submitted=self.submit(request(Command::RenderPage {page:input.page,region:input.region,from_render:input.from_render,dpi:input.dpi}),end,cancel).await?;
+            let submitted=self.submit(request(Command::RenderPage {page:input.page,region:input.region,from_render:input.from_render,dpi:input.dpi,include_unsaved:input.include_unsaved}),end,cancel).await?;
             let rendered=self.wait_operation(submitted,end,cancel).await?;
             let op=rendered.operation.ok_or_else(||Error::new(ErrorCode::Failed,"Missing render operation"))?;
             if op.status==control::OperationStatus::Pending {
