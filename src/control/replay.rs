@@ -1,4 +1,7 @@
 //! Bounded, per-window memory of successful writes. This is not durable deduplication.
+//!
+//! PATH: src/control/replay.rs
+//! CONSUMED BY: the control dispatcher for explicit `once` requests.
 use super::{Command, Error, ErrorCode, Request, Response};
 use std::collections::VecDeque;
 
@@ -40,15 +43,25 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
     if key.is_empty() || key.len() > 128 {
         return Err(invalid("Replay key must contain 1–128 bytes"));
     }
-    if !matches!(
+    let area_write = match &request.command {
+        Command::Markups { request } => request.mutates(),
+        Command::Vectors { request } => request.mutates(),
+        _ => false,
+    };
+    if !area_write && !matches!(
         request.command,
         Command::Save
             | Command::SaveAs { .. }
+            | Command::SavePreset(_)
             | Command::ConfigureTool { .. }
+            | Command::RememberPdfFinding { .. }
             | Command::CreateLayer { .. }
             | Command::RenameLayer { .. }
+            | Command::SetPageScale { .. }
+            | Command::SetUnverifiedPageScale { .. }
             | Command::SetPageLabel { .. }
             | Command::InsertBlankPage { .. }
+            | Command::AddHighlights { .. }
             | Command::AddHighlight { .. }
             | Command::EditNote { .. }
             | Command::Experiment {

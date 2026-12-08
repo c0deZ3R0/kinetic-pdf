@@ -1,3 +1,7 @@
+//! Verify page-bound pins and portable findings survive PDF saves and sheet edits.
+//!
+//! PATH: tests/pins.rs
+//! CONSUMED BY: cargo test --test pins
 mod common;
 
 use common::{build_pdf, next_reply, start_worker};
@@ -7,6 +11,7 @@ use pdf_content::lopdf::Document;
 fn pin(page: usize) -> Pin {
     let mut pin = Pin::new(page, [140.0, 520.0], "Level 2 – entrée".into(), [0.1, 0.4, 0.8]);
     pin.jump_to_position = false;
+    pin.finding = Some(pins::Finding { note: "Verified entrance on the plan".into(), source: pins::Source::VisualInspection });
     pin
 }
 
@@ -22,6 +27,7 @@ fn pins_follow_reordered_rotated_copied_and_deleted_pages() {
     assert_eq!((found[0].page, found[1].page), (0, 2));
     assert_eq!(found[0].position, original.position);
     assert_ne!(found[0].id, found[1].id);
+    assert_eq!(found[1].finding, original.finding);
     assert!(!found[0].jump_to_position);
     arrange::rearrange(&mut doc, &[Sheet::of_page(1)]).unwrap();
     assert!(pins::read(&doc).unwrap().is_empty());

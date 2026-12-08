@@ -1,11 +1,27 @@
 //! Named navigation points, stored on their PDF pages so reordering, copying
-//! and deleting pages carry their pins with them. Markers are a viewer overlay.
+//! and deleting pages carry their pins with them. Optional findings are compact
+//! plain text, not images or an index. Markers are a viewer overlay.
+//!
+//! PATH: src/pins.rs
+//! CONSUMED BY: Session, PDF reader/writer, Pins panel and assistant control.
 
 use std::collections::HashSet;
 use pdf_content::lopdf::{Document, IncrementalDocument, Object, StringFormat};
 use serde::{Deserialize, Serialize};
 
 const KEY: &[u8] = b"KPDFPins";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Finding {
+    pub note: String,
+    pub source: Source,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[cfg_attr(feature = "mcp", schemars(crate = "rmcp::schemars"))]
+pub enum Source { SelectableText, VisualInspection, UserProvided, Inferred }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pin {
@@ -18,11 +34,13 @@ pub struct Pin {
     pub colour: [f32; 3],
     pub layer: markup_model::LayerId,
     pub jump_to_position: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finding: Option<Finding>,
 }
 
 impl Pin {
     pub fn new(page: usize, position: [f32; 2], name: String, colour: [f32; 3]) -> Self {
-        Self { id: markup_model::MarkupId::new().to_nm(), page, position, name, colour, layer: markup_model::LayerId::DEFAULT, jump_to_position: true }
+        Self { id: markup_model::MarkupId::new().to_nm(), page, position, name, colour, layer: markup_model::LayerId::DEFAULT, jump_to_position: true, finding: None }
     }
 }
 

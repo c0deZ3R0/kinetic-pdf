@@ -13,6 +13,9 @@
 //!
 //! Written to a small JSON file beside the page cache, so a tool set up once
 //! is still set up tomorrow.
+//!
+//! PATH: src/app/tools.rs
+//! CONSUMED BY: app Tools panel, saved-tool palette and assistant preset adapter.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -81,6 +84,9 @@ impl ToolKey {
             .chain(TEXT_TOOLS);
         every.into_iter().find(|key| key.stored() == name)
     }
+
+    /// Every storable tool creates a standalone annotation; edit-only actions do not.
+    pub fn supports_placement(self) -> bool { self.is_storable() }
 
     pub fn is_storable(self) -> bool {
         match self {

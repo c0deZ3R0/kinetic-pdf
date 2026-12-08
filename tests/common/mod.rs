@@ -61,6 +61,11 @@ pub fn build_pdf_rotated(rotations: &[i32], highlights: &[Spec]) -> Vec<u8> {
 /// `build_pdf_rotated`, with page `i` given `/CropBox crops[i]` when set: a
 /// visible box that does not start at the user-space origin.
 pub fn build_pdf_cropped(rotations: &[i32], crops: &[Option<[f32; 4]>], highlights: &[Spec]) -> Vec<u8> {
+    build_pdf_with_first_page_content(rotations, crops, highlights, "")
+}
+
+/// Append custom PDF drawing operators to the first page (e.g. labeled witness lines).
+pub fn build_pdf_with_first_page_content(rotations: &[i32], crops: &[Option<[f32; 4]>], highlights: &[Spec], extra: &str) -> Vec<u8> {
     let pages = rotations.len();
     let mut objects: Vec<(usize, String)> = Vec::new();
     let mut next = 4;
@@ -109,9 +114,10 @@ pub fn build_pdf_cropped(rotations: &[i32], crops: &[Option<[f32; 4]>], highligh
             next += 1;
         }
 
-        let content: String = (0..8)
+        let mut content: String = (0..8)
             .map(|i| format!("BT /F1 12 Tf 72 {} Td (Page {} line {} with some words on it) Tj ET\n", line_y(i), p + 1, i + 1))
             .collect();
+        if p == 0 { content.push_str(extra); }
         objects.push((contents_id, format!("<< /Length {} >>\nstream\n{content}endstream", content.len())));
 
         let annots = if annot_refs.is_empty() { String::new() } else { format!(" /Annots [{}]", annot_refs.join(" ")) };

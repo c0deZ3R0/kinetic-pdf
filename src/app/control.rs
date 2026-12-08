@@ -12,8 +12,12 @@ mod demo;
 mod experiment;
 mod operations;
 mod reads;
+mod scale;
 mod render;
+mod findings;
+mod markups;
 mod tools;
+mod vectors;
 mod views;
 use crate::control::{self as api, DocumentRevision, DocumentTarget, Error, ErrorCode};
 use operations::{Pending, Wait};
@@ -30,9 +34,12 @@ pub(super) struct Control {
     next_operation: u64,
     renders: render::Renders,
     demo: Option<crate::demo::Player>,
-    pub(in crate::app) experimental: bool,
+    pub(super) findings_enabled: bool,
     draft: Option<experiment::Draft>,
     next_preview: u64,
+    verified_scale: Option<scale::Proposal>,
+    failed_scale_check: Option<(DocumentTarget, u32, api::page_scale::AxisRatios)>,
+    next_scale: u64,
     replay: api::replay::ReplayCache,
     instance: String,
 }
@@ -41,8 +48,10 @@ impl Control {
     #[cfg(feature = "mcp")]
     pub(in crate::app) fn revoke(&mut self) {
         self.server = None;
-        self.experimental = false;
+        self.findings_enabled = false;
         self.draft = None;
+        self.verified_scale = None;
+        self.failed_scale_check = None;
         self.revoke_renders();
         if let Some(player) = &mut self.demo {
             player.cancel();
@@ -66,9 +75,12 @@ impl Control {
             next_operation: 0,
             renders: Default::default(),
             demo: None,
-            experimental: false,
+            findings_enabled: false,
             draft: None,
             next_preview: 1,
+            verified_scale: None,
+            failed_scale_check: None,
+            next_scale: 1,
             replay: Default::default(),
             #[cfg(feature = "mcp")]
             server: None,
@@ -119,6 +131,7 @@ impl App {
                 self.viewer_rect.width().max(0.0),
                 self.viewer_rect.height().max(0.0),
             ],
+            findings_enabled: self.control.findings_enabled,
             dirty: self.has_unsaved_work(),
             busy: self.lifecycle.status() != Status::Idle,
             view_ready: self.view_is_sharp()
@@ -207,7 +220,47 @@ impl App {
                 ));
             }
         }
+        if let api::Command::Sequence { steps } = request.command {
+            return self.control_sequence(steps, request.target);
+        }
         self.control_dispatch(request)
+    }
+
+    /// Runs steps in order, threading each step's resulting target into the next so a
+    /// caller needs no round trip per edit. Every step passes the usual guards.
+    fn control_sequence(&mut self, steps: Vec<api::Command>, target: Option<DocumentTarget>) -> api::Result {
+        if target.is_none() {
+            return Err(invalid("A document target from inspect is required for this operation"));
+        }
+        if steps.is_empty() || steps.len() > 64 {
+            return Err(invalid("A sequence takes 1 to 64 steps"));
+        }
+        if steps.iter().any(|s| matches!(s, api::Command::Sequence { .. } | api::Command::Once { .. } | api::Command::Open { .. } | api::Command::RunDemo { .. })) {
+            return Err(invalid("sequence, once, open and run_demo cannot be steps of a sequence"));
+        }
+        let (mut results, mut error, mut operation, mut image_png) = (Vec::with_capacity(steps.len()), None, None, None);
+        for command in steps {
+            match self.execute_control(api::Request { command, target: self.control_state().document }) {
+                Ok(response) => {
+                    results.push(response.data);
+                    image_png = response.image_png.or(image_png);
+                    if response.operation.as_ref().is_some_and(|o| o.status == api::OperationStatus::Pending) {
+                        operation = response.operation;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    error = Some(e);
+                    break;
+                }
+            }
+        }
+        Ok(api::Response {
+            state: self.control_state(),
+            data: Some(api::Data::Sequence { completed: results.len(), results, error }),
+            operation,
+            image_png,
+        })
     }
 
     fn control_dispatch(&mut self, request: api::Request) -> api::Result {
@@ -222,6 +275,13 @@ impl App {
         let mut image_png = None;
         match request.command {
             C::Inspect => {}
+            C::Sequence { .. } => unreachable!("sequences are unrolled before dispatch"),
+            C::Markups { request } => data = Some(self.control_markups(request)?),
+            C::Vectors { request } => data = Some(self.control_vectors(request)?),
+            C::RememberPdfFinding { page, point, label, note, source } => {
+                data = Some(self.remember_pdf_finding(page, point, label, note, source)?);
+            }
+            C::ListPdfFindings { page, offset } => data = Some(self.list_pdf_findings(page, offset)?),
             C::Once { .. } => unreachable!("replay wrapper is handled before target validation"),
             C::Experiment { request } => {
                 data = self.control_experiment(request)?;
@@ -396,6 +456,12 @@ impl App {
                 let id = self.control_layer(&id)?;
                 self.doc.as_mut().unwrap().session.set_active_layer(id);
             }
+            C::GetPageScale { page } => data = Some(self.control_get_scale(page)?),
+            C::VerifyPageScale { page, calibration, checks, tolerance_percent } => {
+                data = Some(self.control_verify_scale(page, calibration, checks, tolerance_percent)?);
+            }
+            C::SetPageScale { page, verification_id } => data = Some(self.control_set_scale(page, &verification_id)?),
+            C::SetUnverifiedPageScale { page, horizontal, vertical } => data = Some(self.control_set_printed_scale(page, horizontal, vertical)?),
             C::SetPageLabel { page, label } => {
                 self.control_editable()?;
                 let sheet = self.control_page(page)?;
@@ -433,6 +499,11 @@ impl App {
                     serde_json::from_str(&super::tools::Tools::schema_json())
                         .map_err(|e| Error::new(ErrorCode::Failed, e.to_string()))?,
                 ))
+            }
+            C::SavePreset(spec) => {
+                let preset = crate::experiment::SavedTool { name: spec.name.trim().into(), group: spec.group.trim().into() };
+                let placeable = self.control_configure_tool(spec.name, spec.group, spec.kind.clone(), spec.settings, spec.replace)?;
+                data = Some(api::Data::SavedPreset { preset, kind: spec.kind, placeable });
             }
             C::ConfigureTool {
                 name,
@@ -533,51 +604,11 @@ impl App {
                 self.control_editable()?;
                 self.choose_palette_label(&label).map_err(invalid)?;
             }
-            C::AddHighlight {
-                page,
-                quads,
-                comment,
-                color,
-            } => {
-                self.control_editable()?;
-                let sheet = self.control_page(page)?;
-                if quads.is_empty()
-                    || quads.len() > 2048
-                    || comment.len() > 100000
-                    || color
-                        .iter()
-                        .any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
-                {
-                    return Err(invalid("Invalid highlight geometry, colour or note length"));
-                }
-                let quads: Vec<_> = quads
-                    .into_iter()
-                    .map(checked_rect)
-                    .collect::<std::result::Result<_, _>>()?;
-                let doc = self.doc.as_mut().unwrap();
-                let page = doc.sheet_page(sheet).unwrap();
-                let bounds = doc
-                    .sheet_geometry(sheet)
-                    .ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry has not loaded"))?
-                    .bounds;
-                if quads
-                    .iter()
-                    .any(|q| !bounds.contains(q.left, q.bottom) || !bounds.contains(q.right, q.top))
-                {
-                    return Err(invalid("Highlight is outside page bounds"));
-                }
-                let ids = doc.session.apply(Command::AddHighlights(vec![Highlight {
-                    key: None,
-                    page,
-                    quads,
-                    color,
-                    comment,
-                    author: self.author.clone(),
-                    snippet: String::new(),
-                }]));
-                data = Some(api::Data::Identifiers(
-                    ids.iter().map(u64::to_string).collect(),
-                ));
+            C::AddHighlight { page, quads, comment, color } => {
+                data = Some(self.control_highlights(vec![api::HighlightPlacement { page, quads }], comment, color)?);
+            }
+            C::AddHighlights { placements, comment, color } => {
+                data = Some(self.control_highlights(placements, comment, color)?);
             }
             C::EditNote { id, comment } => {
                 self.control_editable()?;
@@ -605,6 +636,29 @@ impl App {
             operation,
             image_png,
         })
+    }
+
+    /// Validate every placement before handing one command to Session (one undo).
+    fn control_highlights(&mut self, placements: Vec<api::HighlightPlacement>, comment: String, color: [f32; 3]) -> Result<api::Data, Error> {
+        self.control_editable()?;
+        if placements.is_empty() || placements.len() > 128 || placements.iter().map(|p| p.quads.len()).sum::<usize>() > 2048
+            || comment.len().saturating_mul(placements.len()) > 100000 || color.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err(invalid("Invalid highlights: maximum 128 placements, 2048 quads and 100000 total note bytes; RGB must be in [0,1]"));
+        }
+        let doc = self.control_document()?;
+        let mut highlights = Vec::with_capacity(placements.len());
+        for p in placements {
+            if p.quads.is_empty() { return Err(invalid("Each highlight needs visible quads")); }
+            let sheet = self.control_page(p.page)?;
+            let bounds = doc.sheet_geometry(sheet).ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry has not loaded"))?.bounds;
+            let quads = p.quads.into_iter().map(checked_rect).collect::<Result<Vec<_>,_>>()?;
+            if quads.iter().any(|q| !bounds.contains(q.left,q.bottom) || !bounds.contains(q.right,q.top)) {
+                return Err(invalid("Highlight is outside page bounds"));
+            }
+            highlights.push(Highlight { key: None, page: doc.sheet_page(sheet).unwrap(), quads, color, comment: comment.clone(), author: self.author.clone(), snippet: String::new() });
+        }
+        let ids = self.doc.as_mut().unwrap().session.apply(Command::AddHighlights(highlights));
+        Ok(api::Data::Identifiers(ids.iter().map(u64::to_string).collect()))
     }
 
     fn control_document(&self) -> std::result::Result<&Doc, Error> {
@@ -638,6 +692,9 @@ impl App {
     }
     fn control_measurements(&mut self) -> std::result::Result<(), Error> {
         self.control_editable()?;
+        self.control_measurements_ready()
+    }
+    fn control_measurements_ready(&mut self) -> std::result::Result<(), Error> {
         self.want_measurements();
         match &self.control_document()?.measurements {
             MeasureRead::Ready => Ok(()),
@@ -705,19 +762,28 @@ fn checked_path(path: &str, existing: bool) -> std::result::Result<PathBuf, Erro
     Ok(path)
 }
 fn requires_target(command: &api::Command) -> bool {
+    match command {
+        api::Command::Markups { request } => return request.mutates(),
+        api::Command::Vectors { request } => return request.mutates(),
+        _ => {}
+    }
     matches!(
         command,
         api::Command::Experiment {
             request: crate::experiment::Request::Commit { .. }
                 | crate::experiment::Request::Preview { anchor: crate::experiment::Anchor::RenderPixels { .. }, .. }
-        } | api::Command::RenderPage { .. }
+        } | api::Command::RememberPdfFinding { .. } | api::Command::ListPdfFindings { .. } | api::Command::RenderPage { .. }
             | api::Command::Save
             | api::Command::SaveAs { .. }
             | api::Command::CreateLayer { .. }
             | api::Command::RenameLayer { .. }
             | api::Command::SelectLayer { .. }
+            | api::Command::VerifyPageScale { .. }
+            | api::Command::SetPageScale { .. }
+            | api::Command::SetUnverifiedPageScale { .. }
             | api::Command::SetPageLabel { .. }
             | api::Command::InsertBlankPage { .. }
+            | api::Command::AddHighlights { .. }
             | api::Command::AddHighlight { .. }
             | api::Command::EditNote { .. }
             | api::Command::Invoke {
@@ -865,6 +931,32 @@ mod tests {
         assert!(matches!(app.lifecycle.status(), Status::Idle));
         run(&mut app, api::Command::ListPages).unwrap();
         run(&mut app, api::Command::GoToPage { page: 1 }).unwrap();
+    }
+
+    #[test]
+    fn a_sequence_threads_targets_and_stops_at_the_first_error() {
+        let (mut app, _) = app_with_a_document();
+        app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
+        let label = |page, text: &str| api::Command::SetPageLabel { page, label: Some(text.into()) };
+        // Two edits from one starting target: without threading the second would be stale.
+        let done = run(&mut app, api::Command::Sequence { steps: vec![label(1, "A-100"), label(2, "A-101"), api::Command::ListPages] }).unwrap();
+        let Some(api::Data::Sequence { completed, results, error }) = done.data else { panic!("missing sequence") };
+        assert_eq!((completed, results.len()), (3, 3));
+        assert!(error.is_none() && matches!(results[2], Some(api::Data::Pages(_))));
+        assert_eq!(app.doc.as_ref().unwrap().session.page_labels()[1].as_deref(), Some("A-101"));
+        assert_eq!(done.state.document, app.control_state().document);
+        // A failing step keeps earlier steps and skips later ones.
+        let stopped = run(&mut app, api::Command::Sequence { steps: vec![label(1, "B-1"), label(99, "nope"), label(2, "B-2")] }).unwrap();
+        let Some(api::Data::Sequence { completed, error, .. }) = stopped.data else { panic!("missing sequence") };
+        assert_eq!(completed, 1);
+        assert_eq!(error.unwrap().code, ErrorCode::InvalidParameters);
+        let labels = app.doc.as_ref().unwrap().session.page_labels();
+        assert_eq!((labels[0].as_deref(), labels[1].as_deref()), (Some("B-1"), Some("A-101")));
+        // Guards: a target is required, and wrappers cannot nest.
+        let no_target = app.execute_control(api::Request { command: api::Command::Sequence { steps: vec![api::Command::ListPages] }, target: None });
+        assert_eq!(no_target.unwrap_err().code, ErrorCode::InvalidParameters);
+        let nested = run(&mut app, api::Command::Sequence { steps: vec![api::Command::Sequence { steps: vec![api::Command::ListPages] }] });
+        assert_eq!(nested.unwrap_err().code, ErrorCode::InvalidParameters);
     }
 
     #[test]

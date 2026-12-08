@@ -1,4 +1,7 @@
 //! Placing pins, their visible markers, and the navigation panel.
+//!
+//! PATH: src/app/pins.rs
+//! CONSUMED BY: viewer input and the Pins panel, including portable findings.
 
 use super::*;
 use super::tools::ToolKey;
@@ -203,7 +206,8 @@ impl App {
                             let label = ui.add_sized(vec2(width, 22.0), egui::Label::new(RichText::new(&pin.name).color(TEXT)).truncate().sense(Sense::click()));
                             if label.double_clicked() && !locked { self.rename_pin(pin); }
                             else if label.clicked() { self.visit_pin(pin); }
-                            label.clone().on_hover_text(format!("{}\nClick to go to page {}. Double-click to rename.{}", pin.name, sheet + 1, if layers.is_visible(pin.layer) { "" } else { " Layer hidden." }));
+                            let note = pin.finding.as_ref().map(|f| format!("\n{:?}: {}", f.source, f.note)).unwrap_or_default();
+                            label.clone().on_hover_text(format!("{}{note}\nClick to go to page {}. Double-click to rename.{}", pin.name, sheet + 1, if layers.is_visible(pin.layer) { "" } else { " Layer hidden." }));
                             label.context_menu(|ui| {
                                 ui.add_enabled_ui(!locked, |ui| {
                                     if ui.button("Rename").clicked() { self.rename_pin(pin); ui.close(); }

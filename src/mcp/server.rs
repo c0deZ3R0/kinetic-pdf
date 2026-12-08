@@ -1,4 +1,7 @@
 //! Local-only authenticated transport and its lifetime.
+//!
+//! PATH: src/mcp/server.rs
+//! CONSUMED BY: the assistant access settings and MCP transport tests.
 use super::Handler;
 use crate::control::Client;
 use axum::{
@@ -100,9 +103,7 @@ impl Server {
         self.running.load(Ordering::Acquire)
     }
     /// Explicitly copied by the user; never logged or included in tool results.
-    pub fn codex_config(&self) -> String {
-        format!("[mcp_servers.kinetic_pdf]\nurl = {:?}\nhttp_headers = {{ Authorization = \"Bearer {}\" }}\n", self.url, self.token)
-    }
+    pub fn bearer_token(&self) -> &str { &self.token }
 }
 impl Drop for Server {
     fn drop(&mut self) {

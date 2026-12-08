@@ -4,7 +4,8 @@
 //! annotation bounds) land back on the same text when passed to add_highlight,
 //! on a rotated page whose crop box is offset from the origin, and that text
 //! beyond a crop box cutting through a line is never offered as placeable.
-//! Renders arrive as native MCP images and feed experimental pixel anchors.
+//! Renders arrive as native MCP images and feed pixel anchors for markup placement.
+//! Independent checks gate setting a rotated sheet's two scales before Save As and reopen.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
@@ -63,20 +64,10 @@ impl Live {
             }
         }
         let mut painted = Vec::new();
-        let mut events = Vec::new();
-        let pos = (0..12).find_map(|_| {
+        let pos = (0..6).find_map(|_| {
             painted.clear();
-            for s in self.frame_with(std::mem::take(&mut events)).shapes { labels(s.shape, &mut painted); }
-            let found = painted.iter().find(|(text, _)| text == label).map(|(_, pos)| *pos);
-            if found.is_none() {
-                if let Some(&(_, pos)) = painted.iter().find(|(text, _)| text == "Assistant access (MCP)") {
-                    events = vec![egui::Event::PointerMoved(pos), egui::Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0., -250.), phase: egui::TouchPhase::Move,
-                        source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE,
-                    }];
-                }
-            }
-            found
+            for s in self.frame_with(Vec::new()).shapes { labels(s.shape, &mut painted); }
+            painted.iter().find(|(text, _)| text == label).map(|(_, pos)| *pos)
         }).unwrap_or_else(|| panic!("Button not visible: {label}; painted labels: {painted:?}"));
         for pressed in [true, false] {
             self.frame_with(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
@@ -194,7 +185,7 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     let crop = PdfRect { left: 36.0, bottom: 30.0, right: 580.0, top: 750.0 };
     assert_eq!(lines.page_bounds, Some(crop), "crop offsets are reported, not a rotated or origin-based box");
     assert_eq!(lines.text_layer, TextLayer::Selectable);
-    assert_eq!(lines.total, 8);
+    assert_eq!(lines.total, 10); // eight fixture lines plus two dimension labels
     let line = lines.lines.iter().find(|l| l.text == "Page 1 line 3 with some words on it").expect("line 3").clone();
     assert!(line.id.starts_with("p1-l"));
     let bounds = line.bounds.expect("visible line");
@@ -240,6 +231,17 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     assert!(inside(&quad, &narrow) && quad.right == 120.0, "{quad:?}");
     live.highlight(2, straddling[0].quads.clone(), "clipped roundtrip");
 
+    // A single visual read must return the same evidence as separate calls, not
+    // just an image. Inspect the known cropped/rotated text highlight.
+    let inspect = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad}}}));
+    let combined = &inspect["result"];
+    assert_ne!(combined["isError"],true,"{}",combined["structuredContent"]);
+    let context = &combined["structuredContent"];
+    assert_eq!(context["target"],context["render"]["target"]);
+    assert!(context["text"]["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
+    assert!(context["annotations"]["value"]["items"].as_array().unwrap().iter().any(|a| a["comment"] == "clipped roundtrip"));
+    assert_eq!(combined["content"][1]["mimeType"],"image/png");
+
     let elsewhere = live.call(Command::ListAnnotations { page: Some(2), region: None, offset: 0, limit: None }, true);
     let Some(Data::Annotations { items, .. }) = elsewhere.data else {
         panic!("missing annotations")
@@ -256,6 +258,51 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     for _ in 0..3 {
         live.call(Command::Invoke { action: kinetic_pdf::control::Action::Undo }, true);
     }
+}
+
+/// Exercise the public tool names and follow their returned arguments as a host would.
+fn preset_workflow(live: &mut Live) {
+    use serde_json::{json, Value};
+    fn invoke(live: &mut Live, name: &str, arguments: Value) -> Value {
+        live.rpc(json!({"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":name,"arguments":arguments}}))["result"].clone()
+    }
+    let tools = live.rpc(json!({"jsonrpc":"2.0","id":42,"method":"tools/list","params":{}}));
+    for name in ["kinetic_save_preset","kinetic_select_preset_for_user","kinetic_preview_markup","kinetic_commit_markup"] {
+        assert!(tools["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == name));
+    }
+    let active = live.app.control_state().active_tool;
+    let args = json!({"name":" QA Box ","group":" Reviews ","kind":"draw.rectangle","settings":{"style":{"stroke":[1,0,0],"fill_opacity":0,"width":3}}});
+    let save = invoke(live,"kinetic_save_preset",args.clone());
+    let saved = &save["structuredContent"];
+    assert_eq!(saved["preset"],json!({"group":"Reviews","name":"QA Box"}));
+    assert_eq!(saved["can_place"],true);
+    let duplicate = invoke(live,"kinetic_save_preset",args);
+    assert_eq!(duplicate["structuredContent"]["error"]["code"],"needs_confirmation");
+    let next = &saved["example_next_call"];
+    assert!(next["arguments"].get("kind").is_none());
+    let preview = invoke(live,next["name"].as_str().unwrap(),next["arguments"].clone());
+    let proposed = &preview["structuredContent"];
+    assert_eq!(proposed["preview"]["settings"]["style"]["width"].as_f64(),Some(3.));
+    assert_eq!(proposed["preview"]["settings"]["style"]["fill_opacity"].as_f64(),Some(0.));
+    assert_eq!(live.app.control_state().active_tool,active);
+    assert!(!live.app.control_state().dirty);
+    let commit = &proposed["next_call"];
+    let applied = invoke(live,commit["name"].as_str().unwrap(),commit["arguments"].clone());
+    assert_eq!(applied["structuredContent"]["ids"].as_array().unwrap().len(),1);
+    assert!(live.app.control_state().dirty);
+    assert_eq!(invoke(live,commit["name"].as_str().unwrap(),commit["arguments"].clone())["structuredContent"]["error"]["code"],"stale_document");
+    live.call(Command::Invoke {action:Action::Undo},true);
+    assert!(!live.app.control_state().dirty);
+    let pin = invoke(live,"kinetic_save_preset",json!({"name":"Survey point","kind":"pin"}));
+    assert_eq!(pin["structuredContent"]["can_place"],true);
+    let example = &pin["structuredContent"]["example_next_call"];
+    let proposal = invoke(live,example["name"].as_str().unwrap(),example["arguments"].clone());
+    let commit = &proposal["structuredContent"]["next_call"];
+    assert_eq!(invoke(live,commit["name"].as_str().unwrap(),commit["arguments"].clone())["structuredContent"]["committed"],true);
+    live.call(Command::Invoke {action:Action::Undo},true);
+    let selected = invoke(live,"kinetic_select_preset_for_user",json!({"preset":pin["structuredContent"]["preset"]}));
+    assert_eq!(selected["structuredContent"]["selected_for_user"],true);
+    assert!(!live.app.control_state().dirty);
 }
 
 fn image_result(value: &serde_json::Value) -> (u64, RenderRead, Vec<u8>) {
@@ -291,11 +338,16 @@ fn render_and_preview_over_http(live: &mut Live) {
     assert_eq!(before, repeated);
     assert!(!live.app.control_state().dirty, "rendering is read only");
 
-    // Use the real local opt-in; no transport command can toggle it.
+    // Assistant access itself stays a local opt-in; no transport command can toggle it.
     live.call(Command::Invoke { action: Action::CommandPalette }, false);
     live.call(Command::PaletteQuery { query: "Settings".into() }, false);
     live.call(Command::PaletteChoose { label: "Settings…".into() }, true);
-    live.click_label("Allow experimental markup proposals for this window");
+    live.click_label("Assistant access");
+    live.click_label("Enable for this window");
+    live.click_label("Cancel");
+    // The test's separate server still works, but the app's listener was not enabled.
+    live.click_label("Enable for this window");
+    live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
     let preview = live.call(Command::Experiment { request: Experiment::Preview { version: 1, page, kind: "highlight".into(), anchor, saved_tool: None, comment: "Pixel anchor".into() } }, true);
@@ -333,19 +385,16 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         std::env::set_var(key, "0");
     }
     let path = directory.path().join("input.pdf");
-    std::fs::write(&path, common::build_pdf_cropped(&[90, 0], &[Some([36.0, 30.0, 580.0, 750.0]), Some([36.0, 30.0, 120.0, 750.0])], &[])).unwrap();
+    // Actual dimension labels and perpendicular witness ticks on the rotated test sheet.
+    let dimensions = "100 100 m 100 172 l 95 100 m 105 100 l 95 172 m 105 172 l S\n\
+        BT /F1 10 Tf 110 136 Td (A-B 12.7 m) Tj ET\n\
+        200 200 m 272 200 l 200 195 m 200 205 l 272 195 m 272 205 l S\n\
+        BT /F1 10 Tf 200 214 Td (Level 1-2: 1.27 m) Tj ET\n";
+    std::fs::write(&path, common::build_pdf_with_first_page_content(&[90, 0], &[Some([36.0, 30.0, 580.0, 750.0]), Some([36.0, 30.0, 120.0, 750.0])], &[], dimensions)).unwrap();
     let ctx = egui::Context::default();
     let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
     let server = Server::start(app.control_client(), 0).unwrap();
-    let config = server.codex_config();
-    let auth = config
-        .split("Authorization = \"")
-        .nth(1)
-        .unwrap()
-        .split('"')
-        .next()
-        .unwrap()
-        .to_string();
+    let auth = format!("Bearer {}", server.bearer_token());
     let mut live = Live {
         app,
         ctx,
@@ -364,6 +413,19 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     );
     live.wait(opened);
     assert_eq!(live.app.control_state().pages, 2);
+    // Each workflow is one host call: no inspect or poll from the client.
+    let task = |live: &mut Live, name, args| {
+        let reply = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":name,"arguments":args}}));
+        reply["result"]["structuredContent"].clone()
+    };
+    let page = task(&mut live,"kinetic_read_page",serde_json::json!({"page":1,"detail":"lines"}));
+    assert!(page["data"]["value"]["lines"].as_array().is_some_and(|v| !v.is_empty()), "{page}");
+    let hits = task(&mut live,"kinetic_search",serde_json::json!({"query":"line 3","limit":1}));
+    assert!(hits["data"]["value"]["results"][0]["quads"].as_array().is_some_and(|v| !v.is_empty()), "{hits}");
+    let more = task(&mut live,"kinetic_search",serde_json::json!({"query":"line 3","offset":1,"target":hits["target"]}));
+    assert_eq!(more["data"]["value"]["results"][0]["index"],2);
+    let replaced = task(&mut live,"kinetic_search",serde_json::json!({"query":"another query","offset":1,"target":hits["target"]}));
+    assert_eq!(replaced["error"]["code"],"cancelled");
     // The default request shape is unchanged: plain text, no positions.
     let text = live.read(1, TextDetail::Text, None);
     assert!(text.text.contains("Page 1 line 1") && !text.truncated && text.lines.is_empty());
@@ -385,6 +447,18 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     live.call(Command::GoToPage { page: 1 }, true);
     positions_round_trip_into_highlights(&mut live);
     render_and_preview_over_http(&mut live);
+    preset_workflow(&mut live);
+    // An invalid second item leaves the first unapplied. A valid two-sheet edit
+    // returns two IDs and takes just one undo to return to the clean state.
+    let quad = PdfRect { left: 70., bottom: 710., right: 95., top: 730. };
+    let batch = |second| Command::AddHighlights { placements: [1,second].into_iter().map(|page| kinetic_pdf::control::HighlightPlacement {page,quads:vec![quad]}).collect(), color:[1.,1.,0.],comment:String::new() };
+    let invalid = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"kinetic_control","arguments":{"command":batch(99),"target":live.app.control_state().document}}}));
+    assert_eq!(invalid["result"]["structuredContent"]["error"]["code"],"invalid_parameters");
+    assert!(!live.app.control_state().dirty);
+    let Some(Data::Identifiers(ids)) = live.call(batch(2), true).data else { panic!("missing highlight IDs") };
+    assert_eq!(ids.len(),2);
+    live.call(Command::Invoke {action: Action::Undo},true);
+    assert!(!live.app.control_state().dirty);
     live.call(
         Command::AddHighlight {
             page: 1,
@@ -413,7 +487,25 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         },
         true,
     );
+    for note in ["Draft note", "Verified location on the drawing"] {
+        live.call(Command::RememberPdfFinding { page: 1, point: [200.0, 400.0], label: "Legend".into(), note: note.into(), source: kinetic_pdf::pins::Source::VisualInspection }, true);
+    }
     let destination = directory.path().join("output.pdf");
+    use kinetic_pdf::control::page_scale::{Calibration, Dimension};
+    let text = live.read(1, TextDetail::Text, None).text;
+    assert!(text.contains("A-B 12.7 m") && text.contains("Level 1-2: 1.27 m"));
+    let verify = |horizontal| Command::VerifyPageScale { page: 1,
+        calibration: Some(Calibration::Ratios { horizontal, vertical: Some(50.) }), tolerance_percent: None,
+        checks: vec![Dimension { label: "A-B 12.7 m".into(), from: [100., 100.], to: [100., 172.], known_metres: 12.7 },
+                     Dimension { label: "Level 1-2: 1.27 m".into(), from: [200., 200.], to: [272., 200.], known_metres: 1.27 }] };
+    let Some(Data::ScaleVerification(wrong)) = live.call(verify(450.), true).data else { panic!("missing report") };
+    assert!(!wrong.passed && wrong.verification_id.is_none());
+    assert!((wrong.checks[0].error_percent + 10.).abs() < 1e-9);
+    let Some(Data::ScaleVerification(good)) = live.call(verify(500.), true).data else { panic!("missing report") };
+    let set = live.call(Command::SetPageScale { page: 1, verification_id: good.verification_id.unwrap() }, true);
+    assert!(matches!(set.data, Some(Data::PageScale(ref s)) if s.warning.is_none()));
+    let unchecked = live.call(Command::SetUnverifiedPageScale { page: 2, horizontal: 1000., vertical: None }, true);
+    assert!(matches!(unchecked.data, Some(Data::PageScale(ref s)) if s.warning.as_deref().unwrap_or("").contains("not independently verified")));
     let saved = live.call(
         Command::SaveAs {
             path: destination.to_string_lossy().into_owned(),
@@ -437,7 +529,19 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         false,
     );
     live.wait(opened);
+    live.read(1, TextDetail::Lines, None); // obtain the reopened sheet's crop/rotation
+    let Some(Data::PageScale(scale)) = live.call(Command::GetPageScale { page: 1 }, true).data else { panic!("missing scale") };
+    let ratios = scale.ratios.expect("two-axis scale survived Save As and reopening");
+    assert_eq!(scale.rotation_quarters, 1);
+    live.read(2, TextDetail::Lines, None);
+    let Some(Data::PageScale(unchecked)) = live.call(Command::GetPageScale { page: 2 }, true).data else { panic!("missing printed scale") };
+    assert!(unchecked.warning.is_some(), "unverified warning must survive save and reopen");
+    assert!((unchecked.ratios.unwrap().horizontal - 1000.).abs() < 0.001);
+    assert!((ratios.horizontal - 500.).abs() < 0.001 && (ratios.vertical - 50.).abs() < 0.001, "{ratios:?}");
     assert_eq!(live.app.control_state().pages, 3);
+    let Some(Data::PdfFindings { pins, next_offset: None }) = live.call(Command::ListPdfFindings { page: 1, offset: 0 }, true).data else { panic!("missing findings") };
+    assert_eq!(pins.len(), 1, "updates must not add duplicate context");
+    assert_eq!(pins[0].finding.as_ref().unwrap().note, "Verified location on the drawing");
     // Exercise the standalone PowerShell runner against this same live MCP endpoint.
     let script_path = directory.path().join("demo.json");
     std::fs::write(

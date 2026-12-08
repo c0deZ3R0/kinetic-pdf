@@ -242,7 +242,6 @@ mod tests {
         let (mut app, _) = crate::app::tests::app_with_a_document();
         let (tx, rx) = std::sync::mpsc::channel();
         app.tx = tx;
-        app.control.experimental = true;
         let geometry = PageGeometry { rotation: 1, bounds: PdfBox { left: 30.125, bottom: 50.375, right: 430.25, top: 650.0625 } };
         let doc = app.doc.as_mut().unwrap();
         doc.geometry[0] = Some(geometry);

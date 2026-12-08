@@ -56,6 +56,10 @@ only if you choose to install it. That request includes the app's version
 number. As with any website visit, GitHub can see your IP address; its own
 privacy statement applies to that. No other information is sent.
 
+## Assistant findings
+
+The optional local findings cache stores short observations, their evidence source, and optional page coordinates as plaintext under `%LOCALAPPDATA%\kinetic-pdf\assistant-findings`. It is separate from the page image cache. Enabling assistant access does not itself enable findings. Disable the findings checkbox to stop access; close Kinetic and delete the folder to clear it. In contrast, portable findings are visible page pins and become part of the shared PDF when you save it. Neither feature embeds the assistant conversation, model vectors, or page screenshots.
+
 ## Optional assistant access (MCP)
 
 Assistant access starts disabled and must be enabled for each window in

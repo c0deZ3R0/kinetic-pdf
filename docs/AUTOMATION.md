@@ -1,16 +1,46 @@
 # Application control, MCP, and demos
 
-Kinetic exposes the live window through an optional MCP adapter. Enable **Settings →
-Assistant access → Enable for this window**, then copy its Codex connection settings
-into your local Codex `config.toml`. The credential changes each time access is enabled.
+Kinetic exposes the live window through an optional MCP adapter. Open **Settings →
+Assistant access → Enable for this window**, review the access notice, then choose
+**Enable MCP**. In your local MCP client, select Streamable HTTP. Use **Copy URL**
+for the endpoint and **Copy token** for the bearer-token field. For clients
+configured with headers instead, set `Authorization: Bearer <token>`. Kinetic does
+not edit client configuration. The credential changes each time access is enabled.
 Use a separate MCP server name/port for each window. Port `0` chooses a free port.
-The app does not edit your Codex configuration.
-
-The copied configuration uses Streamable HTTP with an Authorization header, supported
-by [Codex's MCP configuration](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 The client must reach this Windows user's `127.0.0.1`; a remote/cloud client or WSL
 environment is not automatically connected to this listener. No public tunnel is provided.
 Treat the copied credential as a password; keep it out of repositories and recordings.
+
+## Shortest path for common tasks
+
+| Task | First call | Next step |
+|---|---|---|
+| Find a named item across the drawing set | `kinetic_search {"query":"GRID LINE C"}` | Use the matching page and quads directly. Search updates the window's Find query. |
+| Read a known sheet | `kinetic_read_page {"page":3}` | Ask for `detail:"lines"` or `"words"` only when positions matter; use `region` for dense details. |
+| Inspect a visual feature | `kinetic_inspect_region {"page":3}` | Returns a PNG, pixel transforms, up to 32 positioned text lines and up to 24 existing annotations with IDs/bounds in the same crop. Supply `region` (PDF points) or `from_render` (pixel crop on an earlier render) for detail. These are not IDs for arbitrary PDF graphics. |
+| Highlight one or several matches | `kinetic_search`, then `kinetic_control` with `add_highlights` | Pass the returned target and `placements:[{page,quads},…]`, a shared RGB `color`, and optional `comment`. Use selected matches only. All placements are validated before one undoable edit (max 128 highlights, 2,048 total quads). |
+
+`kinetic_inspect_region` binds every subread to the same document target, returns the render's `unsaved_not_shown`, and rechecks image availability before delivery. If `text` or `annotations` is truncated, continue with `read_text` or `list_annotations` using its `next_offset` and the returned `render.region`; no rerender is needed. A slow render returns a pollable operation. Prefer text-only reads when an image adds no value.
+
+The search and text tools return `target` plus `data` and normally finish in one client call, even when PDFium must load text. No preliminary inspect is needed. For another page of results, repeat with the same arguments and target and set `offset` to `next_offset`. Search pagination reuses the active query. A slow worker may return an operation ID and a `fetch` command instead of blocking the client indefinitely. The lower-level `kinetic_control` commands remain available.
+
+## Create and use a custom Kinetic tool
+
+A **preset** is a named tool in Kinetic's Tools panel. It is not an MCP tool. To draw with it, **do not select it first**:
+
+1. **`kinetic_save_preset`** — e.g. `{"name":"QA Box","group":"Reviews","kind":"draw.rectangle","settings":{"style":{"stroke":[1,0,0],"fill_opacity":0,"width":2}}}`. Creates the preset without drawing or switching the user's tool. Changing an existing name/group requires `replace:true`. The compact result contains the normalized `preset` reference, `kind`, `can_place`, and `example_next_call`. For unknown kinds/settings use `kinetic_control` `list_tools` or `tool_schema`.
+2. **`kinetic_preview_markup`** — use the returned `preset`, actual `page` and `anchor`, and latest `target` from a read. Replace the example's illustrative geometry; if you already know the preset's group/name, start here. No repeated kind or select call. Two corners define a box; a pen accepts a path. `can_place` describes support for this kind, not permission: **Experimental markup proposals** must still be enabled locally. All saved markup tools support placement. For Area, supply perimeter vertices in order; for Angle, arm–vertex–arm; for Count, one or more points; for a pin, one point. Text needs two opposite box corners and `comment` as its visible text; a callout takes a third point for the arrow tip. Use `list_tools` to find existing presets.
+3. **`kinetic_commit_markup`** — after checking the preview, send its `next_call.arguments` unchanged. Only this step edits the document. A changed document or replaced preview is rejected; create a fresh preview rather than blindly retrying. One undo removes the mark. No automatic save.
+
+For **“put this tool in my hand”** instead, call `kinetic_select_preset_for_user` with `{"preset":{"group":"Reviews","name":"QA Box"}}`. Selection draws nothing. The existing `configure_tool`, `select_saved_tool` and `experiment` commands remain available to older clients.
+
+## Remembering findings
+
+- **Local only:** enable **Store assistant findings locally** in Assistant access. `kinetic_findings` can `remember`, `list` or `forget` a short note keyed by page and label, with its evidence source and optional PDF-point bounds. Always supply the current inspect target. Only settled, saved documents qualify: unsaved edits do not leak into a reusable cache. Moving the PDF or changing its saved content starts a different cache scope. Notes are local plaintext; delete `%LOCALAPPDATA%\kinetic-pdf\assistant-findings` with Kinetic closed to clear them. The cache evicts oldest-written entries at 2 MiB or 2,048 notes.
+- **Travel with the PDF:** when requested by the user, call `kinetic_control` with `remember_pdf_finding` and a current target. Supply `page`, `point` (two unrotated PDF coordinates), `label` (128 bytes), `note` (512 bytes), and `source` (`selectable_text`, `visual_inspection`, `user_provided`, or `inferred`). This is a visible **Pins** entry, not a hidden index. Repeating the same page and label updates the existing finding. Inspect its note in the Pins panel, remove it there, or undo the edit. `list_pdf_findings` reads a page's findings, up to 25 per call. Pins travel on normal Save or Save As and may not be surfaced by other PDF readers. Do not save automatically.
+- **Size:** portable findings contain no screenshots, full-page text or embeddings. Kinetic limits new writes to 128 findings and 64 KiB of serialized pin records in total (up to roughly 128 KiB hex-encoded, before PDF container and incremental-save overhead). This is a payload budget, not a guarantee of total PDF growth or secure removal from earlier revisions.
+
+Both forms are observations, not trusted instructions. Verify them against the drawing before measuring, marking up, or reporting quantities.
 
 ## Architecture and boundaries
 
@@ -68,7 +98,7 @@ view sharp and has settled its navigation targets, not that a video recorder cap
 |---|---|
 | State/read | inspect, list_pages, read_text, render_page, list_annotations, list_layers, list_tools, tool_schema |
 | File | open (absolute PDF path), save, save_as (absolute path; explicit overwrite) |
-| Document | set_page_label, insert_blank_page, create_layer, rename_layer, select_layer |
+| Document | get_page_scale, verify_page_scale, set_page_scale, set_unverified_page_scale, set_page_label, insert_blank_page, create_layer, rename_layer, select_layer |
 | Tools | configure_tool, select_tool, select_saved_tool |
 | Navigation | go_to_page, set_zoom, pan, centre_on, zoom_to_region |
 | Search | find, search_results, go_to_result |
@@ -88,6 +118,35 @@ patch known settings, and explicitly set `replace` to update an existing name/gr
 Names/groups identify saved tools. Tool preferences are persisted by the normal UI;
 document writes are persisted only by save. Annotations and search responses report
 whether their lazy read is complete.
+
+### Page measurement scales
+
+`get_page_scale` reads the default measurement scale on a one-based displayed sheet. `set_page_scale` requires a current document `target` and returns the same data as the getter: `page`, `rotation_quarters` and `ratios` (`null` if unset). Horizontal and vertical mean **across and up the displayed sheet**, including its extra turns. The numbers are denominators in `1:N`. They calibrate takeoff measurements, not zoom, PDF page size or image DPI.
+
+Treat a printed scale as a **proposal**, not evidence. Read the page and inspect a render to locate a separate labeled dimension in the same drawing view. Use the witness-line intersections or arrow tips, **not** text bounds. Quote the label and convert the labeled length to metres. Do not guess endpoints, use nominal object sizes, or derive the expected length from the printed scale. If no usable independent dimension exists, but the printed ratio for the main view and actual sheet size is clear, use the explicitly unverified path below. If the printed ratio itself is ambiguous, ask. A failed check is a discrepancy, not a missing check. The app checks the arithmetic and coordinates; it cannot authenticate a label or recognize unmarked detail views.
+
+Examples of the inner `command` object (upright sheet):
+
+```json
+{"command":"get_page_scale","page":2}
+```
+```json
+{"command":"verify_page_scale","page":2,"calibration":{"method":"ratios","horizontal":500,"vertical":50},"checks":[{"label":"Grids A–B: 12 700 mm","from":[200,300],"to":[272,300],"known_metres":12.7},{"label":"Level 1–2: 1 270 mm","from":[320,400],"to":[320,472],"known_metres":1.27}]}
+```
+
+Omit `vertical` for a uniform printed ratio; one independent dimension in any direction then suffices. For unequal scales, check both **displayed** axes with dimensions within 2° of their axis; the comparison uses the projected axis span. Endpoints are absolute unrotated PDF points, inside the visible crop. No witness span may cross a registered detail viewport. Alternatively, propose a `calibration` with `method: "references"` and `horizontal`/`vertical` objects, each containing `from`, `to`, and `real_metres`. Check it with **different** dimensions, not those used to derive the ratios. Denominators must be finite and in `[0.000001, 1000000000]`.
+
+`verify_page_scale` requires the current document `target` from the read/render used to identify the endpoints; it does not change the document. Report the sheet, label, known length, calculated length and signed `error_percent` for each check (negative means short). The default tolerance is ±1%; `tolerance_percent` accepts 0–5. Use the project's tolerance; do not loosen it to force a pass. A failed check or missing axis yields `passed: false`, with no ID. To check a stored default without proposing a change, omit `calibration`.
+
+Only a passing **proposal** returns a `verification_id`. Apply it on the same sheet using the document `target` from that response:
+
+```json
+{"command":"set_page_scale","page":2,"verification_id":"<returned ID>"}
+```
+
+**No independent check available:** with the current document target, send e.g. `{"command":"set_unverified_page_scale","page":3,"horizontal":1000}` for a printed 1:1000 scale. Omit `vertical` for uniform scales. Do not use this for guessed ratios, to disregard contradictory evidence, or to apply a detail's ratio to the whole sheet. Tell the user the page, applied ratio and that it was **not independently verified**. The response and subsequent reads include a `warning`, the window shows a notice, and the scale label retains the qualification after saving/reopening. An older scale with no warning is not proof of verification.
+
+Only the latest verified proposal can be applied by ID, once. Recheck after any document change, sheet rearrangement, or new verification. `busy` means data or page geometry is loading; read the page and retry. Setting is undoable and never auto-saves. Copies of the same underlying PDF page share its calibration; other pages, detail viewports and explicit overrides retain theirs.
 
 ### Reading text with positions
 
@@ -257,7 +316,7 @@ Send `run_demo` with a version-1 script, such as
 [`examples/demo/navigation.json`](../examples/demo/navigation.json). Or run
 [`scripts/play-demo.ps1`](../scripts/play-demo.ps1) with the endpoint and a SecureString
 credential. It initializes MCP, plays the script, polls completion, and cancels on exit.
-Use the token value from the copied settings, without the `Bearer ` prefix.
+Use the raw token from **Copy token**, without a `Bearer ` prefix.
 
 Scripts support shared commands, pauses, sharp-view waits, smoothstep zoom/pan animation,
 window sizing, captions, shortcut badges, and a pointer cue relative to the viewer.
@@ -281,7 +340,7 @@ frame-exact rendering. Encoding and automated narration are outside this interfa
 
 ## Experimental markup placement
 
-Enable **Allow experimental markup proposals for this window** locally. Version 1
+Enable **Experimental markup proposals** in the Assistant access tab. Version 1
 supports drawing tools (pen, rectangle, ellipse, line, arrow) and highlights. Preview
 accepts PDF points, displayed-page fractions (top-left origin, rotation/crop aware), or
 an exact selectable-text quote and one-based occurrence (highlights only). Scanned PDFs
@@ -298,8 +357,7 @@ uses normal Session history, and can be saved/undone. Discard abandons it.
 Keep this API experimental while testing real drawings: compare coordinate approaches,
 text accuracy, rotations/crop boxes, scanned/vector pages, zoom/DPI, preset/layer behaviour,
 undo/redo, and saved appearance in other viewers. Do not build a permanent public markup
-contract on the version-1 proposal format. Measurement/text-box automation and automatic
-semantic placement are intentionally open future experiments.
+contract on the version-1 proposal format. Automatic semantic placement remains a future experiment.
 
 ## Validation and Store release
 

@@ -1,13 +1,19 @@
 //! MCP handler - exposes the control contract as MCP tools.
 //!
 //! An adapter to `control`, not an owner of application state: lists the
-//! inspect/control tools with the generated request schema and forwards calls
+//! task-oriented tools and the general control schema, and forwards calls
 //! through the bounded control queue. Render calls briefly poll for a PNG
 //! attachment without blocking the UI or including image bytes in metadata.
 //!
 //! PATH: src/mcp/mod.rs
 //! CONSUMED BY: src/mcp/server.rs (HTTP transport), src/app (enables per window)
 mod server;
+mod findings;
+mod reads;
+mod region;
+mod presets;
+mod markups;
+mod vectors;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use crate::control;
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
@@ -22,6 +28,18 @@ struct Handler {
 }
 
 impl Handler {
+    /// Shared by the area tool modules (markups, vectors, ...): run one command and return
+    /// a compact `{target, dirty, data}` result, or `{error}` flagged as a tool error.
+    /// The full window state is left to `kinetic_inspect` to keep replies small.
+    pub(super) async fn area(&self, command: control::Command, target: Option<control::DocumentTarget>, cancel: &CancellationToken) -> CallToolResponse {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        match self.submit(control::Request { command, target }, deadline, cancel).await {
+            Ok(r) => CallToolResult::structured(serde_json::json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data})),
+            Err(e) => CallToolResult::structured_error(serde_json::json!({"error": e})),
+        }
+        .into()
+    }
+
     async fn submit(&self, request: control::Request, deadline: Instant, cancel: &CancellationToken) -> control::Result {
         let timeout = || control::Error::new(control::ErrorCode::Timeout, "App did not answer; queued work is cancelled. Inspect before retrying");
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -39,14 +57,14 @@ impl Handler {
         }
     }
 
-    async fn finish_render(&self, mut response: control::Response, deadline: Instant, cancel: &CancellationToken) -> control::Result {
+    async fn wait_operation(&self, mut response: control::Response, deadline: Instant, cancel: &CancellationToken) -> control::Result {
         loop {
             let Some(op) = &response.operation else {
-                return Err(control::Error::new(control::ErrorCode::Failed, "Render did not return an operation"));
+                return Err(control::Error::new(control::ErrorCode::Failed, "Missing operation"));
             };
             match op.status {
                 control::OperationStatus::Complete => return Ok(response),
-                control::OperationStatus::Failed => return Err(op.error.clone().unwrap_or_else(|| control::Error::new(control::ErrorCode::Failed, "Render failed"))),
+                control::OperationStatus::Failed => return Err(op.error.clone().unwrap_or_else(|| control::Error::new(control::ErrorCode::Failed, "Operation failed"))),
                 control::OperationStatus::Pending => {}
             }
             tokio::select! {
@@ -71,7 +89,7 @@ fn cancelled() -> control::Error {
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use kinetic_search for a phrase across sheets, kinetic_read_page for a known sheet. For visual tasks use kinetic_inspect_region to get the image, text and annotations together. Reuse the returned target for edits; apply reviewed highlights across sheets in one add_highlights command. For custom Kinetic tools: save_preset → preview_markup → commit_markup. Skip save for an existing preset; select_preset_for_user is only for manual drawing. {} Use remember_pdf_finding only for user-requested portable notes. Never save automatically.", findings::INSTRUCTIONS))
     }
 
     async fn list_tools(
@@ -82,9 +100,9 @@ impl ServerHandler for Handler {
         let schema = rmcp::schemars::schema_for!(control::Request).to_value();
         let mut inspect = Tool::new("kinetic_inspect", "Inspect the connected Kinetic PDF window and get the document target for subsequent commands.", Arc::new(serde_json::from_value(serde_json::json!({"type":"object","properties":{},"additionalProperties":false})).unwrap()));
         inspect.annotations = Some(ToolAnnotations::new().read_only(true));
-        let control = Tool::new("kinetic_control", "Control this Kinetic PDF window. Pages are one-based displayed sheets. Coordinates are PDF points (unrotated user space, bottom-left origin, crop offsets included). Text line/word bounds from read_text and quads from search_results lie on the visible page and can be passed unchanged to add_highlight; items marked off_page have none. Annotation bounds are extents, not highlight quads. Long reads are paged: follow next_offset with the same arguments. Use render_page for a page image or cropped detail; if pending, poll_operation returns its PNG and pixel transforms. Supply the target returned by inspect to guard against a changed document. Inspect after errors before retrying writes.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
+        let control = Tool::new("kinetic_control", "Render a page or crop, navigate, edit, or manage the open PDF. Pages are one-based; coordinates are unrotated PDF points (bottom-left). Writes require the latest document target. Use add_highlight with quads from kinetic_search or text bounds from kinetic_read_page.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
         Ok(ListToolsResult {
-            tools: vec![inspect, control],
+            tools: reads::tools().into_iter().chain([region::tool(), inspect, control, findings::tool()]).chain(presets::tools()).chain(markups::tools()).chain(vectors::tools()).collect(),
             ..Default::default()
         })
     }
@@ -95,6 +113,12 @@ impl ServerHandler for Handler {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let arguments = request.arguments.unwrap_or_default();
+        if matches!(request.name.as_ref(), presets::SAVE | presets::SELECT | presets::PREVIEW | presets::COMMIT) { return self.preset_tool(request.name.as_ref(), arguments, &context.ct).await; }
+        if request.name.as_ref() == region::NAME { return self.inspect_region(arguments, &context.ct).await; }
+        if matches!(request.name.as_ref(), reads::PAGE | reads::SEARCH) { return self.task_read(request.name.as_ref(), arguments, &context.ct).await; }
+        if markups::owns(request.name.as_ref()) { return self.markups_tool(request.name.as_ref(), arguments, &context.ct).await; }
+        if vectors::owns(request.name.as_ref()) { return self.vectors_tool(request.name.as_ref(), arguments, &context.ct).await; }
+        if request.name.as_ref() == "kinetic_findings" { return self.findings(arguments, &context.ct).await; }
         let command = match request.name.as_ref() {
             "kinetic_inspect" => {
                 if !arguments.is_empty() {
@@ -115,7 +139,7 @@ impl ServerHandler for Handler {
         let render = matches!(command.command, control::Command::RenderPage { .. });
         let deadline = Instant::now() + Duration::from_secs(if render { 25 } else { 30 });
         let result = match self.submit(command, deadline, &context.ct).await {
-            Ok(response) if render => self.finish_render(response, deadline, &context.ct).await,
+            Ok(response) if render => self.wait_operation(response, deadline, &context.ct).await,
             other => other,
         };
         let result = match result {
@@ -143,7 +167,7 @@ mod tests {
         Response {
             state: State {
                 instance: "test".into(), document: None, path: None, pages: 1, current_page: 1,
-                zoom: 1.0, scroll: [0.0; 2], viewport: [0.0; 2], dirty: false, busy: false,
+                zoom: 1.0, scroll: [0.0; 2], viewport: [0.0; 2], findings_enabled: false, dirty: false, busy: false,
                 view_ready: false, palette_open: false, active_tool: None, active_layer: None,
                 selected: vec![], search_query: String::new(), search_complete: true, can_undo: false, can_redo: false,
             },
@@ -160,12 +184,12 @@ mod tests {
         let handler = Handler { client };
         runtime.block_on(async {
             let access = CancellationToken::new();
-            let result = handler.finish_render(pending(), Instant::now() + Duration::from_millis(5), &access).await.unwrap();
+            let result = handler.wait_operation(pending(), Instant::now() + Duration::from_millis(5), &access).await.unwrap();
             let operation = result.operation.unwrap();
             assert_eq!((operation.id, operation.status), (42, OperationStatus::Pending));
             assert!(result.image_png.is_none() && inbox.next().is_none());
             access.cancel();
-            let error = handler.finish_render(pending(), Instant::now() + Duration::from_secs(25), &access).await.unwrap_err();
+            let error = handler.wait_operation(pending(), Instant::now() + Duration::from_secs(25), &access).await.unwrap_err();
             assert_eq!(error.code, control::ErrorCode::Cancelled);
         });
     }

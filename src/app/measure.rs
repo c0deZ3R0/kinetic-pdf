@@ -1,4 +1,6 @@
-//! The measurement tools: length, polylength and area.
+//! Measurement placement and rendering, shared with assistant markup proposals.
+//! PATH: src/app/measure.rs
+//! CONSUMED BY: the viewer and app/control/experiment.
 //!
 //! Each is placed by clicking, snapping to the drawing as it goes (see
 //! `scale.rs` and the model's `snap`), and shows what it measures while it's
@@ -137,7 +139,7 @@ impl MeasureTool {
 }
 
 /// Points a measurement of this kind needs before it measures anything.
-fn least_points(kind: MarkupKind) -> usize {
+pub(super) fn least_points(kind: MarkupKind) -> usize {
     match kind {
         MarkupKind::Area | MarkupKind::Volume => 3,
         MarkupKind::Angle => 3,
@@ -147,7 +149,7 @@ fn least_points(kind: MarkupKind) -> usize {
 }
 
 /// Points that finish a measurement of this kind, if a fixed number does.
-fn finished_at(kind: MarkupKind) -> Option<usize> {
+pub(super) fn finished_at(kind: MarkupKind) -> Option<usize> {
     match kind {
         MarkupKind::Length | MarkupKind::Radius | MarkupKind::Diameter => Some(2),
         MarkupKind::Angle => Some(3),
@@ -156,7 +158,7 @@ fn finished_at(kind: MarkupKind) -> Option<usize> {
 }
 
 /// The geometry a kind takes from points placed in user space.
-fn geometry_of(kind: MarkupKind, points: &[(f32, f32)]) -> Geometry {
+pub(super) fn geometry_of(kind: MarkupKind, points: &[(f32, f32)]) -> Geometry {
     let pts: Vec<Pt> = points.iter().map(|&(x, y)| Pt::new(f64::from(x), f64::from(y))).collect();
     match kind {
         MarkupKind::Length => Geometry::Line { a: pts.first().copied().unwrap_or_default(), b: pts.last().copied().unwrap_or_default() },

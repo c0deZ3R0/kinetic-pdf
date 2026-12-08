@@ -1,4 +1,4 @@
-//! Resolves an experimental proposal without editing, including render anchors.
+//! Resolves a markup proposal without editing, including render anchors.
 //!
 //! PATH: src/app/control/experiment.rs
 //! CONSUMED BY: live control; commit uses normal Session history.
@@ -11,6 +11,7 @@ pub(super) struct Draft {
     target: DocumentTarget,
     placement: experiment::Placement,
     settings: ToolSettings,
+    shape: Option<markup_model::Markup>,
     comment: String,
     file_page: usize,
     sheet: usize,
@@ -47,7 +48,6 @@ mod tests {
     }
     fn setup() -> App {
         let (mut app, _) = app_with_a_document();
-        app.control.experimental = true;
         app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
         app.tools = super::super::super::tools::Tools::default();
         app.doc.as_mut().unwrap().geometry[0] = Some(PageGeometry {
@@ -61,6 +61,32 @@ mod tests {
         });
         app
     }
+    #[test]
+    fn standalone_tools_commit_native_objects() {
+        for (kind,n) in [("measure.area",3),("measure.angle",3),("measure.count",1),("measure.polylength",3),
+            ("measure.radius",2),("measure.diameter",2),("measure.length",2),("text.box",2),("text.callout",3),("pin",1)] {
+            let mut app = setup();
+            let p = preview(&mut app,kind,Anchor::PageFractions { points: vec![[0.2,0.2],[0.4,0.4],[0.6,0.2]][..n].to_vec() });
+            run(&mut app,experiment::Request::Commit {preview:p.id}).unwrap();
+            let session = &app.doc.as_ref().unwrap().session;
+            if kind == "pin" { assert_eq!(session.pins()[0].name,"Demo note"); } else {
+                let m = session.measures().iter().next().unwrap().0;
+                assert_eq!(ToolKey::of_markup(m).unwrap().stored(),kind);
+                if let Some(t) = &m.extras.text { assert_eq!(t.text(),"Demo note"); }
+            }
+        }
+    }
+
+    #[test]
+    fn self_crossing_area_is_rejected_at_preview() {
+        let mut app = setup();
+        let bow_tie = vec![[0.2, 0.2], [0.6, 0.6], [0.6, 0.2], [0.2, 0.6]];
+        let error = run(&mut app, experiment::Request::Preview { version: 1, page: 1, kind: "measure.area".into(),
+            anchor: Anchor::PageFractions { points: bow_tie }, saved_tool: None, comment: String::new() }).unwrap_err();
+        assert!(error.message.contains("crosses"));
+        assert!(app.control.draft.is_none());
+    }
+
     #[test]
     fn preview_paints_on_the_requested_duplicate_with_its_rotation() {
         for rotation in 0..4 {
@@ -336,16 +362,8 @@ mod tests {
         }
     }
     #[test]
-    fn proposals_require_opt_in_and_a_current_target_and_can_be_discarded() {
+    fn proposals_require_a_current_target_and_can_be_discarded() {
         let mut app = setup();
-        app.control.experimental = false;
-        assert_eq!(
-            run(&mut app, experiment::Request::Discard)
-                .unwrap_err()
-                .code,
-            ErrorCode::Unavailable
-        );
-        app.control.experimental = true;
         let proposal = preview(
             &mut app,
             "draw.rectangle",
@@ -441,12 +459,6 @@ impl App {
         &mut self,
         request: experiment::Request,
     ) -> std::result::Result<Option<api::Data>, Error> {
-        if !self.control.experimental {
-            return Err(Error::new(
-                ErrorCode::Unavailable,
-                "Enable experimental markup access in this window's Settings first",
-            ));
-        }
         match request {
             experiment::Request::Discard => {
                 self.control.draft = None;
@@ -464,12 +476,21 @@ impl App {
                     return Err(invalid("Unsupported experiment version or note length"));
                 }
                 self.control_measurements()?;
-                let key =
-                    ToolKey::from_stored(&kind).ok_or_else(|| invalid("Unknown markup kind"))?;
-                if !matches!(key, ToolKey::Draw(_) | ToolKey::Highlight) {
+                let saved = saved_tool.as_ref().map(|tool| {
+                    (0..self.tools.saved_count()).filter_map(|i| self.tools.saved_tool(i))
+                        .find(|t| t.name == tool.name && t.group == tool.group)
+                        .ok_or_else(|| Error::new(ErrorCode::NotFound, "Saved preset not found; check its group and name"))
+                }).transpose()?;
+                let kind = match saved.as_ref() {
+                    Some(t) if kind.is_empty() => t.key.clone(),
+                    Some(t) if t.key != kind => return Err(invalid("Saved tool kind does not match the proposal")),
+                    _ => kind,
+                };
+                let key = ToolKey::from_stored(&kind).ok_or_else(|| invalid("Unknown markup kind"))?;
+                if !key.supports_placement() {
                     return Err(Error::new(
                         ErrorCode::Unsupported,
-                        "This experiment supports drawing tools and highlights",
+                        "This tool does not create a standalone markup",
                     ));
                 }
                 let sheet = self.control_page(page)?;
@@ -486,6 +507,8 @@ impl App {
                 let file_page = doc.sheet_page(sheet).unwrap();
                 let text = doc.selectable_text(file_page);
                 let mut placement = experiment::resolve(&anchor, geometry, text.as_deref())?;
+                let settings = saved.map_or_else(|| self.tools.settings(key), |t| t.settings.clone());
+                let mut shape = None;
                 if key == ToolKey::Highlight {
                     if placement.quads.is_empty() {
                         if placement.points.len() != 2 {
@@ -507,6 +530,33 @@ impl App {
                             "Text anchors currently propose highlights only",
                         ));
                     }
+                    let points = &placement.points;
+                    if let ToolKey::Measure(tool) = key {
+                        use super::super::measure::{finished_at, geometry_of, least_points};
+                        let kind = tool.kind().ok_or_else(|| invalid("Not a measurement placement tool"))?;
+                        if points.len() < least_points(kind) || finished_at(kind).is_some_and(|n| points.len() != n) || points.windows(2).any(|p| p[0] == p[1]) {
+                            return Err(invalid("Wrong number of vertices or repeated adjacent measurement points"));
+                        }
+                        let geom = geometry_of(kind, &points.iter().map(|p| (p[0],p[1])).collect::<Vec<_>>());
+                        if let markup_model::Geometry::Polygon {pts,..} = &geom {
+                            // Same rule Kinetic uses before trusting an area; reject before commit, not after.
+                            if !markup_model::geom::is_simple(pts) { return Err(invalid("Area outline crosses, touches or doubles back on itself; remove the stray vertices and preview again")); }
+                        }
+                        shape = Some(markup_model::Markup::new(file_page as u32, kind, geom));
+                    } else if let ToolKey::Text { arrow } = key {
+                        if points.len() != if arrow {3} else {2} || comment.trim().is_empty() { return Err(invalid("Text needs a comment as its body, two opposite box corners and, for a callout, an arrow tip")); }
+                        let (x,y) = geometry.to_view(points[0][0],points[0][1]);
+                        let (u,v) = geometry.to_view(points[1][0],points[1][1]);
+                        if x == u || y == v { return Err(invalid("Text box has no extent")); }
+                        let pts = [(x.min(u),y.max(v)),(x.max(u),y.max(v)),(x.max(u),y.min(v)),(x.min(u),y.min(v))].map(|(a,b)| { let (a,b) = geometry.from_view(a,b); markup_model::Pt::new(a.into(),b.into()) }).to_vec();
+                        let mut m = markup_model::Markup::new(file_page as u32,markup_model::MarkupKind::Text,markup_model::Geometry::Polygon { pts, holes:vec![] });
+                        let mut text = markup_model::TextBox::plain(&comment,&settings.text.format,settings.text.align);
+                        text.callout = points.get(2).map(|p| markup_model::Pt::new(p[0].into(),p[1].into()));
+                        m.extras.text = Some(text);
+                        shape = Some(m);
+                    } else if key == ToolKey::Pin {
+                        if points.len() != 1 { return Err(invalid("A pin needs one point")); }
+                    } else {
                     if placement.points.len() < 2
                         || (!matches!(key, ToolKey::Draw(MarkupKind::Pen))
                             && placement.points.len() != 2)
@@ -530,22 +580,11 @@ impl App {
                     {
                         return Err(invalid("Box needs positive width and height"));
                     }
-                }
-                let settings = match saved_tool {
-                    Some(tool) => {
-                        let saved = (0..self.tools.saved_count())
-                            .filter_map(|i| self.tools.saved_tool(i))
-                            .find(|t| t.name == tool.name && t.group == tool.group)
-                            .ok_or_else(|| {
-                                Error::new(ErrorCode::NotFound, "Saved tool not found")
-                            })?;
-                        if saved.key != kind {
-                            return Err(invalid("Saved tool kind does not match the proposal"));
-                        }
-                        saved.settings.clone()
+                    let ToolKey::Draw(draw) = key else { return Err(invalid("Unsupported tool")); };
+                    let (kind,geom) = super::super::markups::shape_of_points(draw,points).ok_or_else(|| invalid("Shape could not be constructed"))?;
+                    shape = Some(markup_model::Markup::new(file_page as u32,kind,geom));
                     }
-                    None => self.tools.settings(key),
-                };
+                }
                 let id = format!("{}-{}", self.control.instance, self.control.next_preview);
                 self.control.next_preview += 1;
                 let preview = Preview {
@@ -571,6 +610,7 @@ impl App {
                     target: self.control_state().document.unwrap(),
                     preview: preview.clone(),
                     placement,
+                    shape,
                     settings,
                     comment,
                     file_page,
@@ -628,33 +668,38 @@ impl App {
                         ids.into_iter().map(|id| id.to_string()).collect(),
                     )))
                 } else {
-                    let Some(ToolKey::Draw(kind)) = ToolKey::from_stored(&draft.preview.kind)
-                    else {
-                        unreachable!()
-                    };
-                    let (kind, geometry) =
-                        super::super::markups::shape_of_points(kind, &draft.placement.points)
-                            .ok_or_else(|| invalid("Shape could not be constructed"))?;
-                    let mut shape =
-                        markup_model::Markup::new(draft.file_page as u32, kind, geometry);
-                    draft.settings.apply(&mut shape);
-                    shape.meta.label = draft.comment;
-                    shape.meta.author = self.author.clone();
-                    shape.meta.created_ms = Some(chrono::Utc::now().timestamp_millis());
-                    shape.meta.modified_ms = shape.meta.created_ms;
                     let mut layers = doc.session.layers().clone();
-                    shape.layer = crate::layering::target_for_new(
+                    let layer = crate::layering::target_for_new(
                         &mut layers,
                         doc.session.active_layer(),
                         &draft.settings.defaults.layer,
                         draft.settings.defaults.layer_colour,
                     );
-                    if layers.is_locked(shape.layer) || !layers.is_visible(shape.layer) {
+                    if layers.is_locked(layer) || !layers.is_visible(layer) {
                         return Err(Error::new(
                             ErrorCode::Unavailable,
                             "Tool's layer is locked or hidden",
                         ));
                     }
+                    if draft.preview.kind == "pin" {
+                        let mut pins = doc.session.pins().to_vec();
+                        let mut name = draft.comment;
+                        if name.is_empty() { name = draft.settings.defaults.name.clone(); }
+                        if name.is_empty() { let n = (1..).find(|n| !pins.iter().any(|p| p.name == format!("Pin {n}"))).unwrap(); name = format!("Pin {n}"); }
+                        let mut pin = crate::pins::Pin::new(draft.file_page,draft.placement.points[0],name,draft.settings.style.stroke);
+                        pin.layer = layer;
+                        let id = pin.id.clone();
+                        pins.push(pin);
+                        doc.session.apply(Command::Batch(vec![Command::SetLayers(layers),Command::SetPins(pins)]));
+                        return Ok(Some(api::Data::Identifiers(vec![id])));
+                    }
+                    let mut shape = draft.shape.ok_or_else(|| invalid("Missing proposed shape"))?;
+                    draft.settings.apply(&mut shape);
+                    if !draft.comment.is_empty() && shape.kind != markup_model::MarkupKind::Text { shape.meta.label = draft.comment; }
+                    shape.meta.author = self.author.clone();
+                    shape.meta.created_ms = Some(chrono::Utc::now().timestamp_millis());
+                    shape.meta.modified_ms = shape.meta.created_ms;
+                    shape.layer = layer;
                     let id = shape.id.to_nm();
                     doc.session.apply(Command::Batch(vec![
                         Command::SetLayers(layers),
@@ -670,9 +715,7 @@ impl App {
         let Some(draft) = &self.control.draft else {
             return;
         };
-        if !self.control.experimental
-            || self.control_state().document.as_ref() != Some(&draft.target)
-        {
+        if self.control_state().document.as_ref() != Some(&draft.target) {
             return;
         }
         let Some(doc) = &self.doc else {
@@ -715,6 +758,9 @@ impl App {
                 stroke,
                 egui::StrokeKind::Middle,
             );
+        } else if draft.preview.kind == "measure.area" { painter.add(egui::Shape::closed_line(points, stroke));
+        } else if matches!(draft.preview.kind.as_str(), "pin" | "measure.count") { for p in points { painter.circle_stroke(p,4.,stroke); }
+        } else if draft.preview.kind.starts_with("text.") { let rect = Rect::from_two_pos(points[0],points[1]); painter.rect_stroke(rect,0.,stroke,egui::StrokeKind::Middle); if let Some(tip) = points.get(2) { painter.line_segment([rect.clamp(*tip),*tip],stroke); }
         } else if points.len() >= 2 {
             painter.add(egui::Shape::line(points, stroke));
         }

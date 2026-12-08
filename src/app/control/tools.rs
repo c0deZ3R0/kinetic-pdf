@@ -1,4 +1,7 @@
 //! Adapter to the existing saved-tool configuration, without a second settings model.
+//!
+//! PATH: src/app/control/tools.rs
+//! CONSUMED BY: control dispatch and the MCP preset workflow.
 use super::super::tools::{ToolKey, ToolSettings};
 use super::*;
 
@@ -43,7 +46,7 @@ impl App {
         kind: String,
         patch: Option<serde_json::Value>,
         replace: bool,
-    ) -> std::result::Result<(), Error> {
+    ) -> std::result::Result<bool, Error> {
         checked_name(&name)?;
         if group.len() > 256 {
             return Err(invalid("Tool group is too long"));
@@ -77,7 +80,7 @@ impl App {
         check_fields(&value, &known, "settings")?;
         validate_settings(&settings)?;
         self.tools.save_tool(&name, &group, key, settings);
-        Ok(())
+        Ok(key.supports_placement())
     }
 
     pub(super) fn control_select_tool(&mut self, kind: &str) -> std::result::Result<(), Error> {
