@@ -2,10 +2,10 @@
 //!
 //! Plain request and reply data for one area: everything drawn over a page (measurements,
 //! shapes, text boxes, highlights and drawings held the older way). Listing with quantities and totals,
-//! bulk placement (one undo step, with `validate_only`), bulk edits and geometry
+//! bulk placement and replacement (one undo step, with `validate_only`), bulk edits and geometry
 //! changes, deletion, selection and copying for the user, the Quantities table and its CSV
 //! export, and a single-shape preview, commit and discard. Areas can be placed
-//! straight from a drawing's vector shapes. Coordinates are PDF
+//! straight from vector outlines and counts from repeated symbol matches. Coordinates are PDF
 //! points in unrotated user space, bottom-left origin, crop offsets included.
 //! Every list and batch is bounded by the limits below. No app state lives here.
 //!
@@ -79,6 +79,9 @@ pub enum Request {
         #[serde(default)]
         validate_only: bool,
     },
+    /// Replace up to 500 existing ids with a placement batch as one undo step.
+    /// Returns the totals of the removed items and of the new items, also on a valid dry run.
+    Replace { ids: Vec<String>, items: Vec<Placement>, #[serde(default)] validate_only: bool },
     /// Change up to 200 items by id as one undoable edit. All or nothing, as `place`.
     Edit {
         items: Vec<Edit>,
@@ -135,28 +138,27 @@ impl Request {
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::Place { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
+            Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
             Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
 
-    /// Writes, plus anything anchored on a render id: those ids are bound to the
-    /// document they were rendered from, so the caller must name it.
     /// Whether answering needs a page's vector shapes, which are read in the
     /// background the first time: the app answers `busy` until then.
     pub fn reads_vectors(&self) -> bool {
         match self {
-            Request::Place { items, .. } => items.iter().any(|item| matches!(item.anchor, Anchor::VectorShapes { .. })),
+            Request::Place { items, .. } | Request::Replace { items, .. } => items.iter().any(|item| matches!(item.anchor, Anchor::VectorShapes { .. } | Anchor::VectorMatches { .. })),
             _ => false,
         }
     }
 
+    /// Writes and render-pixel anchors need a target.
     pub fn requires_target(&self) -> bool {
         let render_anchor = |item: &Placement| matches!(item.anchor, Anchor::RenderPixels { .. });
         match self {
             Request::Preview { item } => render_anchor(item),
-            Request::Place { items, .. } => self.mutates() || items.iter().any(render_anchor),
+            Request::Place { items, .. } | Request::Replace { items, .. } => self.mutates() || items.iter().any(render_anchor),
             _ => self.mutates(),
         }
     }
@@ -201,7 +203,13 @@ pub enum Anchor {
         /// or merge every id into one outline.
         #[serde(default)]
         options: super::vectors::OutlineOptions,
+        /// Append a one-based polygon number to the description of each resulting area.
+        #[serde(default)]
+        numbered: bool,
     },
+    /// Count the centres found by vectors `matches` without sending points back.
+    /// Omit percent for all sizes or use one reported percent variant. Place/replace only.
+    VectorMatches { example: super::vectors::Example, #[serde(default)] options: super::vectors::MatchOptions, percent: Option<u32> },
 }
 
 impl Anchor {
@@ -213,7 +221,7 @@ impl Anchor {
             Anchor::RenderPixels { points, .. } => points.len(),
             Anchor::Text { .. } => 0,
             Anchor::Quads { quads } => quads.len() * 2,
-            Anchor::VectorShapes { .. } => 0,
+            Anchor::VectorShapes { .. } | Anchor::VectorMatches { .. } => 0,
         }
     }
 }
@@ -223,8 +231,9 @@ impl Anchor {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
-    /// Built-in tool kind from `list_tools`, such as `measure.area`, `draw.rectangle`,
-    /// `text.box`, `highlight` or `pin`; uses the user's current settings for it.
+    /// Built-in tool kind from workspace `list_tools`, such as `measure.area`, `draw.rectangle`,
+    /// `text.box`, `highlight` or `pin`; keeps current style, layer and measurement settings,
+    /// but starts with blank name, description, status and item code.
     /// Supply `kind`, `preset`, or both when they agree.
     #[serde(default)]
     pub kind: Option<String>,
@@ -430,6 +439,15 @@ pub struct Total {
     pub count: u64,
 }
 
+/// Quantities of the replaced or proposed measurements. Plan area in PDF square
+/// points remains comparable even without a page scale.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ReplacementTotal {
+    pub plan_area_pt2: f64,
+    #[serde(flatten)]
+    pub measured: Total,
+}
+
 /// One row of the Quantities table.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Row {
@@ -474,6 +492,9 @@ pub struct Traced {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ids: Vec<String>,
     pub polygons: usize,
+    /// Source shape ids per output polygon, in the same order as ids.
+    #[serde(default)]
+    pub sources: Vec<Vec<String>>,
     /// Square PDF points, as `kinetic_read_vectors` `outlines` reports them.
     pub area_pt2: f64,
     /// Square metres as Kinetic measures them with the page's scale; absent
@@ -488,6 +509,9 @@ pub struct Preview {
     pub id: String,
     pub page: u32,
     pub kind: String,
+    /// Effective name (blank when unnamed).
+    #[serde(default)]
+    pub name: String,
     /// Resolved points, PDF points.
     pub points: Vec<[f32; 2]>,
     /// Resolved highlight bands, PDF points.
@@ -513,9 +537,13 @@ pub enum Reply {
     /// per polygon; `traced` says which ids each such item made.
     Placed {
         ids: Vec<String>,
+        /// Effective Name column per id (pin name for a pin, blank for highlights).
+        #[serde(default)]
+        names: Vec<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         traced: Vec<Traced>,
     },
+    Replaced { removed: Vec<String>, ids: Vec<String>, names: Vec<String>, traced: Vec<Traced>, old: ReplacementTotal, new: ReplacementTotal, validate_only: bool },
     Edited { ids: Vec<String> },
     Reshaped { ids: Vec<String> },
     Deleted { ids: Vec<String> },
@@ -572,8 +600,8 @@ mod tests {
 
     #[test]
     fn replies_leave_out_what_an_item_does_not_have() {
-        let reply = Reply::Placed { ids: vec!["KPDF-1".into()], traced: Vec::new() };
-        assert_eq!(serde_json::to_value(reply).unwrap(), serde_json::json!({"result": "placed", "ids": ["KPDF-1"]}));
+        let reply = Reply::Placed { ids: vec!["KPDF-1".into()], names: vec![String::new()], traced: Vec::new() };
+        assert_eq!(serde_json::to_value(reply).unwrap(), serde_json::json!({"result": "placed", "ids": ["KPDF-1"], "names": [""]}));
         let quantities = Quantities { area_m2: Some(2.0), ..Quantities::default() };
         assert_eq!(serde_json::to_value(quantities).unwrap(), serde_json::json!({"area_m2": 2.0}));
     }

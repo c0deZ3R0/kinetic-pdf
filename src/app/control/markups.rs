@@ -4,7 +4,7 @@
 //! commands and guards as the UI: edits need an editable document, refuse items on
 //! hidden or locked layers, keep undo (one step per batch) and never touch PDFium.
 //! Placement, preview and commit share one core (`place`); `place` also traces
-//! areas from vector shapes (`trace`). Ids are measurement ids (`KPDF-...`), or
+//! areas from vector shapes (`trace`), counts matching symbols, and stages replacements before removing anything. Ids are measurement ids (`KPDF-...`), or
 //! numbers for highlights and drawings held the older way (`older`).
 //!
 //! PATH: src/app/control/markups.rs
@@ -104,6 +104,23 @@ pub(super) fn batch_failure(verb: &str, count: usize, failures: Vec<Failure>) ->
     Error::new(code, message)
 }
 
+fn replacement_total<'a>(session: &crate::session::Session, shapes: impl Iterator<Item = &'a markup_model::Markup>) -> contract::ReplacementTotal {
+    let mut plan_area_pt2 = 0.0;
+    let mut total = markup_model::Totals::default();
+    for shape in shapes.filter(|s| s.kind.is_measurement()) {
+        let scale = session.scales().resolve(shape.page, shape.geometry.first_point(), shape.scale_ref);
+        let quantity = markup_model::quantities(shape, scale.map(|(s, _)| s));
+        if quantity.is_ok() && shape.kind == markup_model::MarkupKind::Area {
+            if let markup_model::Geometry::Polygon { pts, holes } = &shape.geometry {
+                let area = markup_model::geom::signed_area;
+                plan_area_pt2 += area(pts).abs() - holes.iter().map(|h| area(h).abs()).sum::<f64>();
+            }
+        }
+        total.add(&quantity);
+    }
+    contract::ReplacementTotal { measured: list::total(String::new(), total), plan_area_pt2 }
+}
+
 impl App {
     pub(super) fn control_markups(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
         use contract::Request as R;
@@ -113,6 +130,7 @@ impl App {
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
             R::Place { items, validate_only } => self.place_markups(items, validate_only)?,
+            R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(ids), validate_only)?,
             R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
             R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
             R::Delete { ids } => self.delete_markups(ids)?,
@@ -130,12 +148,34 @@ impl App {
     /// Places every item as one undo step, or none of them. Also places pins for
     /// the pins area, so both share one placement core.
     pub(super) fn place_markups(&mut self, items: Vec<contract::Placement>, validate_only: bool) -> Result<Reply, Error> {
+        self.place_or_replace(items, None, validate_only)
+    }
+
+    /// Point-based items, including counts whose points come from a server-side vector search.
+    fn plan_point_item(&mut self, item: &contract::Placement, vertices: &mut usize, match_work: &mut usize) -> Result<place::Planned, Error> {
+        let contract::Anchor::VectorMatches { example, options, percent } = &item.anchor else {
+            return self.plan_placement(item);
+        };
+        let (_, kind, _) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        if kind != "measure.count" {
+            return Err(invalid("Use vector_matches with measure.count or a count preset"));
+        }
+        let points = self.matched_centres(item.page, example, options, *percent, match_work)?;
+        *vertices += points.len();
+        if *vertices > contract::MAX_VERTICES {
+            return Err(invalid("Too many matched vertices; split the count by size variant"));
+        }
+        self.plan_placement(&contract::Placement { anchor: contract::Anchor::PdfPoints { points }, ..item.clone() })
+    }
+
+    fn place_or_replace(&mut self, items: Vec<contract::Placement>, replace: Option<Vec<String>>, validate_only: bool) -> Result<Reply, Error> {
         check_batch(items.len(), contract::MAX_BATCH)?;
         let vertices: usize = items.iter().map(|item| item.anchor.vertex_count()).sum();
         if vertices > contract::MAX_VERTICES {
             return Err(invalid(format!("A batch may have at most {} vertices; split it", contract::MAX_VERTICES)));
         }
         self.control_measurements()?;
+        let removals = replace.as_ref().map(|ids| self.removals(ids)).transpose()?;
         let outlines = self.trace_items(&items)?;
         let traced_vertices: usize = outlines.iter().flatten().flatten().map(trace::Outlines::vertices).sum();
         if vertices + traced_vertices > contract::MAX_VERTICES {
@@ -145,9 +185,11 @@ impl App {
         let mut planned = Vec::new();
         let mut positions = Vec::new();
         let mut traced = Vec::new();
+        let mut resolved_vertices = vertices + traced_vertices;
+        let mut match_work = super::vectors::MATCH_WORK;
         for ((index, item), outlines) in items.iter().enumerate().zip(outlines) {
             let plans = match outlines {
-                None => self.plan_placement(item).map(|plan| vec![plan]),
+                None => self.plan_point_item(item, &mut resolved_vertices, &mut match_work).map(|plan| vec![plan]),
                 Some(Ok(outlines)) => self.plan_traced(index, item, &outlines).map(|(plans, summary)| {
                     traced.push(summary);
                     plans
@@ -159,9 +201,16 @@ impl App {
                     positions.extend(std::iter::repeat_n(index, plans.len()));
                     planned.extend(plans);
                 }
+                Err(error) if error.code == ErrorCode::Busy && matches!(item.anchor, contract::Anchor::VectorMatches { .. }) => return Err(error),
                 Err(error) => failures.push((index, error)),
             }
         }
+        let totals = removals.as_ref().map(|removal| {
+            let session = &self.doc.as_ref().unwrap().session;
+            let old = removal.commands.iter().filter_map(|cmd| match cmd { Command::RemoveMeasure(id) => session.measures().get(*id), _ => None });
+            let new = planned.iter().filter_map(|plan| match &plan.object { place::Object::Shape(shape) => Some(shape.as_ref()), _ => None });
+            (replacement_total(session, old), replacement_total(session, new))
+        });
         let staged = match self.stage_placements(planned) {
             Ok(staged) => Some(staged),
             Err(errors) => {
@@ -170,18 +219,27 @@ impl App {
             }
         };
         failures.sort_by_key(|(index, _)| *index);
-        if validate_only {
+        if validate_only && (replace.is_none() || !failures.is_empty()) {
             return Ok(checks_traced(items.len(), &failures, traced));
         }
-        let Some(staged) = staged.filter(|_| failures.is_empty()) else {
+        let Some(mut staged) = staged.filter(|_| failures.is_empty()) else {
             return Err(batch_failure("placed", items.len(), failures));
         };
-        let ids = self.apply_staged(staged);
+        let names = std::mem::take(&mut staged.names);
+        let removed = if let Some(mut removal) = removals {
+            removal.commands.push(staged.command);
+            staged.command = Command::Batch(removal.commands);
+            Some(removal.ids)
+        } else { None };
+        let ids = if validate_only { Vec::new() } else { self.apply_staged(staged) };
         for summary in &mut traced {
             let made = positions.iter().zip(&ids).filter(|(at, _)| **at == summary.index);
             summary.ids = made.map(|(_, id)| id.clone()).collect();
         }
-        Ok(Reply::Placed { ids, traced })
+        if let (Some(removed), Some((old, new))) = (removed, totals) {
+            return Ok(Reply::Replaced { removed, ids, names, traced, old, new, validate_only });
+        }
+        Ok(Reply::Placed { ids, names, traced })
     }
 
     /// The row an id names: a measurement, or a highlight or imported drawing.

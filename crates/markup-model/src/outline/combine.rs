@@ -8,7 +8,7 @@
 //! first resolved by its own fill rule; then the cutters of each part are
 //! taken from it and the parts unioned. What comes out passes the same checks
 //! as `clean`: simple outer rings, holes inside them, no slivers, and valid as
-//! an area markup.
+//! an area markup. Source indices per output polygon track the parts still visible there.
 //!
 //! `i_overlay` is named only here.
 //!
@@ -56,6 +56,8 @@ pub struct Part<'a> {
 pub struct Combined {
     /// What shows: the parts, less their cutters, unioned.
     pub cleaned: Cleaned,
+    /// Part indices contributing positive visible area to each resulting polygon.
+    pub sources: Vec<Vec<usize>>,
     /// The area of the parts unioned, before anything was taken away.
     pub before: f64,
     /// The area the cutters took away.
@@ -74,6 +76,7 @@ pub fn combine(parts: &[Part], options: CleanOptions) -> Result<Combined, CleanE
     }
     let mut whole: Contours = Vec::new();
     let mut showing: Contours = Vec::new();
+    let mut visible_parts = Vec::with_capacity(parts.len());
     for part in parts {
         let shape = resolved(&part.shape, options)?;
         let mut cutters: Contours = Vec::new();
@@ -82,7 +85,9 @@ pub fn combine(parts: &[Part], options: CleanOptions) -> Result<Combined, CleanE
         }
         let left = overlay(&shape, &cutters, OverlayRule::Difference, OverlayFill::NonZero)?;
         whole.extend(shape);
-        showing.extend(left.into_iter().flatten());
+        let contours: Contours = left.into_iter().flatten().collect();
+        showing.extend(contours.iter().cloned());
+        visible_parts.push(contours);
     }
     let before = area_of(&overlay(&whole, &Vec::new(), OverlayRule::Subject, OverlayFill::NonZero)?);
     let result = overlay(&showing, &Vec::new(), OverlayRule::Subject, OverlayFill::NonZero)?;
@@ -92,8 +97,30 @@ pub fn combine(parts: &[Part], options: CleanOptions) -> Result<Combined, CleanE
         return Err(if before > options.min_area { CleanError::Covered } else { CleanError::Empty });
     }
     let area: f64 = polygons.iter().map(Polygon::area).sum();
+    let sources = contributors(&polygons, &visible_parts)?;
     let cleaned = Cleaned { polygons, area, repairs };
-    Ok(Combined { cleaned, before, subtracted: (before - area).max(0.0) })
+    Ok(Combined { cleaned, sources, before, subtracted: (before - area).max(0.0) })
+}
+
+/// Intersect the finished polygons (holes included) with the visible remainder of
+/// each source. A shared edge, or a part wholly removed by cutters, is not a source.
+fn contributors(polygons: &[Polygon], parts: &[Contours]) -> Result<Vec<Vec<usize>>, CleanError> {
+    if parts.len() == 1 {
+        return Ok(vec![vec![0]; polygons.len()]);
+    }
+    let mut budget = MOST_COMBINED_POINTS * 32;
+    polygons.iter().map(|polygon| {
+        let contours: Contours = std::iter::once(&polygon.outer).chain(&polygon.holes).map(|ring| ring.iter().map(|p| [p.x,p.y]).collect()).collect();
+        let mut sources = Vec::new();
+        for (i, part) in parts.iter().enumerate().filter(|(_, part)| !part.is_empty()) {
+            let points = polygon.points() + part.iter().map(Vec::len).sum::<usize>();
+            budget = budget.checked_sub(points).ok_or(CleanError::TooManyPoints)?;
+            if area_of(&overlay(part, &contours, OverlayRule::Intersect, OverlayFill::NonZero)?) > 0.0 {
+                sources.push(i);
+            }
+        }
+        Ok(sources)
+    }).collect()
 }
 
 /// `region` resolved by its fill rule into outer rings, anticlockwise, and
@@ -261,6 +288,21 @@ mod tests {
         let result = run(&parts).unwrap();
         let [polygon] = &result.cleaned.polygons[..] else { panic!("{:?}", result.cleaned) };
         assert_eq!((polygon.outer.len(), result.cleaned.area, result.subtracted), (4, 200.0, 0.0));
+        assert_eq!(result.sources, [vec![0, 1]]);
+    }
+
+    #[test]
+    fn an_island_in_a_cutout_has_only_the_island_as_its_source() {
+        let outer = [rect(0.0, 0.0, 30.0, 30.0)];
+        let hole = [rect(5.0, 5.0, 25.0, 25.0)];
+        let island = [rect(10.0, 10.0, 15.0, 15.0)];
+        let parts = [Part { shape: fill(&outer), cutters: vec![fill(&hole)] }, Part { shape: fill(&island), cutters: vec![] },
+            Part { shape: fill(&hole), cutters: vec![fill(&outer)] }];
+        let result = run(&parts).unwrap();
+        assert_eq!(result.sources.len(), 2);
+        for (poly, sources) in result.cleaned.polygons.iter().zip(result.sources) {
+            assert_eq!(sources, if poly.holes.is_empty() { vec![1] } else { vec![0] });
+        }
     }
 
     #[test]

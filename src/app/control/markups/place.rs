@@ -49,15 +49,16 @@ pub(super) struct Planned {
 pub(super) struct Staged {
     pub(super) command: Command,
     pub(super) ids: Vec<Option<String>>,
+    pub(super) names: Vec<String>,
 }
 
 impl App {
     /// The tool, its stored kind and the settings a placement uses: a saved
-    /// preset's, or the user's current settings for a built-in kind.
+    /// preset's, or the current style and placement settings without stale identity.
     pub(super) fn placement_tool(&self, kind: Option<&str>, preset: Option<&PresetRef>) -> Result<(ToolKey, String, ToolSettings), Error> {
         let saved = preset.map(|preset| self.saved_preset(preset)).transpose()?;
         let kind = match (kind, saved) {
-            (None, None) => return Err(invalid("Give a tool kind (from list_tools) or a saved preset")),
+            (None, None) => return Err(invalid("Give a tool kind (from workspace list_tools) or a saved preset")),
             (Some(kind), Some(saved)) if saved.key != kind => {
                 return Err(invalid(format!("The preset draws {}, not {kind}; drop kind or use a matching preset", saved.key)));
             }
@@ -68,7 +69,16 @@ impl App {
         if !key.supports_placement() {
             return Err(Error::new(ErrorCode::Unsupported, "This tool does not create a standalone markup"));
         }
-        let settings = saved.map_or_else(|| self.tools.settings(key), |saved| saved.settings.clone());
+        let settings = saved.map_or_else(|| {
+            // Identity belongs to the explicitly requested preset, not to the
+            // last thing the user measured. Keep the current style and layer.
+            let mut settings = self.tools.settings(key);
+            settings.defaults.name.clear();
+            settings.defaults.description.clear();
+            settings.defaults.item_code.clear();
+            settings.defaults.status.clear();
+            settings
+        }, |saved| saved.settings.clone());
         Ok((key, kind, settings))
     }
 
@@ -159,6 +169,7 @@ impl App {
         let mut shapes = Vec::new();
         let mut highlights = Vec::new();
         let mut ids = Vec::with_capacity(planned.len());
+        let mut names = Vec::with_capacity(planned.len());
         let mut errors = Vec::new();
         for (index, item) in planned.into_iter().enumerate() {
             match item.object {
@@ -173,6 +184,7 @@ impl App {
                         snippet: String::new(),
                     });
                     ids.push(None);
+                    names.push(String::new());
                 }
                 Object::Pin { point } => {
                     let layer = match usable_layer(&mut layers, active, &item.settings) {
@@ -185,6 +197,7 @@ impl App {
                     let name = pin_name(&pins, &item.label, &item.settings);
                     let mut pin = crate::pins::Pin::new(item.file_page, point, name, item.settings.style.stroke);
                     pin.layer = layer;
+                    names.push(pin.name.clone());
                     ids.push(Some(pin.id.clone()));
                     pins.push(pin);
                     pins_added = true;
@@ -200,6 +213,7 @@ impl App {
                     shape.meta.author = author.clone();
                     shape.meta.created_ms = Some(now);
                     shape.meta.modified_ms = Some(now);
+                    names.push(shape.meta.name.clone());
                     ids.push(Some(shape.id.to_nm()));
                     shapes.push(Command::AddMeasure(shape));
                 }
@@ -219,7 +233,7 @@ impl App {
         if pins_added {
             commands.push(Command::SetPins(pins));
         }
-        Ok(Staged { command: Command::Batch(commands), ids })
+        Ok(Staged { command: Command::Batch(commands), ids, names })
     }
 
     /// Applies a staged batch as one undo step and gives every item's id in order.
@@ -369,7 +383,7 @@ fn usable_layer(layers: &mut markup_model::LayerStack, active: markup_model::Lay
 }
 
 /// A pin's name: its label, else what the Pins tool would call it.
-fn pin_name(pins: &[crate::pins::Pin], label: &str, settings: &ToolSettings) -> String {
+pub(super) fn pin_name(pins: &[crate::pins::Pin], label: &str, settings: &ToolSettings) -> String {
     if !label.is_empty() {
         return label.to_owned();
     }

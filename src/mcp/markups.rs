@@ -1,10 +1,10 @@
 //! MCP tools for the markups area: `kinetic_read_markups` (read-only) and `kinetic_markups`.
 //!
 //! `kinetic_read_markups` lists markups with quantities and reads the Quantities
-//! table; `kinetic_markups` places, edits, reshapes, deletes and selects them,
+//! table; `kinetic_markups` places, replaces, edits, reshapes, deletes and selects them,
 //! previews and commits single shapes, and exports the table as CSV. Maps
 //! `{target, request}` onto `control::Command::Markups` through `area::Split`;
-//! placing from vector shapes waits while the page's vectors are read.
+//! placement from vector outlines or symbol matches waits while the page's vectors are read.
 //!
 //! PATH: src/mcp/markups.rs
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
@@ -19,7 +19,7 @@ const SPLIT: Split = Split {
     ),
     write: (
         "kinetic_markups",
-        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Pass the latest target. Never saves the PDF.",
+        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Pass the latest target. Never saves the PDF.",
     ),
     reads: &["list", "quantities"],
 };
@@ -52,7 +52,7 @@ mod tests {
         let writes = operations(&write);
         assert!(writes.contains(&"place".to_owned()) && writes.contains(&"commit".to_owned()));
         assert!(!writes.contains(&"list".to_owned()));
-        assert_eq!(writes.len() + 2, 12, "every operation is on exactly one tool");
+        assert_eq!(writes.len() + 2, 13, "every operation is on exactly one tool");
         let delete = serde_json::json!({"request": {"operation": "delete", "ids": ["1"]}});
         refuses_write_on_read_tool::<control::markups::Request>(&SPLIT, delete);
     }

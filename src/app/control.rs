@@ -33,7 +33,9 @@ pub(super) struct Control {
     #[cfg(feature = "mcp")]
     pub(super) server: Option<crate::mcp::Server>,
     #[cfg(feature = "mcp")]
-    pub(super) port: u16,
+    pub(super) broker_error: Option<String>,
+    #[cfg(feature = "mcp")]
+    pub(super) connection_profile: crate::mcp::ConnectionProfile,
     pub(super) client: api::Client,
     inbox: api::Inbox,
     operations: Vec<Pending>,
@@ -91,17 +93,29 @@ impl Control {
             #[cfg(feature = "mcp")]
             server: None,
             #[cfg(feature = "mcp")]
-            port: 47831,
+            broker_error: None,
+            #[cfg(feature = "mcp")]
+            connection_profile: Default::default(),
         }
     }
 }
 
 impl App {
+    /// Isolate Settings reads as well as the listener in headless integration tests.
+    #[cfg(all(windows, feature = "mcp"))]
+    #[doc(hidden)]
+    pub fn use_assistant_test_profile(&mut self, test: &crate::mcp::TestConnection) {
+        self.control.connection_profile = test.profile();
+    }
     #[cfg(feature = "mcp")]
     pub(super) fn start_mcp(&mut self) {
-        match crate::mcp::Server::start(self.control_client(), self.control.port) {
+        self.control.broker_error = None;
+        match self.control.connection_profile.enable(self.control_client(), self.control.instance.clone()) {
             Ok(server) => self.control.server = Some(server),
-            Err(error) => self.toast(format!("Could not enable MCP: {error}")),
+            Err(error) => {
+                self.control.broker_error = Some(error.clone());
+                self.toast(format!("Could not enable MCP: {error}"));
+            }
         }
     }
     pub fn control_client(&self) -> api::Client {

@@ -194,6 +194,7 @@ pub(super) struct Copying {
 }
 
 /// The virtual key code of V.
+#[cfg(not(test))]
 const VK_V: i32 = 0x56;
 
 impl App {
@@ -212,7 +213,11 @@ impl App {
         // paste of text, and only when there is text to paste. So the key is
         // read as the window's thread last saw it, and taken as pressed the
         // frame it goes down with Ctrl held.
+        #[cfg(not(test))]
         let v_down = clipboard::key_is_down(VK_V);
+        // Headless frames receive key events directly, without egui-winit or a Win32 window.
+        #[cfg(test)]
+        let v_down = ctx.input(|i| i.key_down(Key::V));
         let pressed = v_down && !self.copying.v_down;
         self.copying.v_down = v_down;
         let typing = ctx.memory(|m| m.focused().is_some());
@@ -379,7 +384,7 @@ impl App {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 mod clipboard {
     use windows_sys::Win32::Foundation::{GlobalFree, HWND};
     use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
@@ -485,7 +490,8 @@ mod clipboard {
     }
 }
 
-#[cfg(not(windows))]
+// Unit tests must not replace the user's clipboard or read a clip from another window.
+#[cfg(any(not(windows), test))]
 mod clipboard {
     pub(super) fn write(_: &[u8]) -> bool {
         false
@@ -495,6 +501,7 @@ mod clipboard {
         None
     }
 
+    #[cfg(not(test))]
     pub(super) fn key_is_down(_: i32) -> bool {
         false
     }

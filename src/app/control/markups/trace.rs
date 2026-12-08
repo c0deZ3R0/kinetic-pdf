@@ -4,7 +4,8 @@
 //! the vectors area's `outlines`, so a placed area is exactly the polygon that
 //! read reports, subtraction and union included. Each polygon becomes one area
 //! measurement with its holes as cutouts, planned like any other placement
-//! (`styled`, the shared validity check) so batches stay one undo step. A shape
+//! (`styled`, the shared validity check) so batches stay one undo step. Each polygon
+//! keeps its contributing source ids and can receive its own numbered label. A shape
 //! whose outline has an error fails its item with that error. Only the area tool
 //! takes a traced outline: drawings have no closed-outline tool and highlights
 //! cover text.
@@ -21,6 +22,7 @@ use markup_model::outline::Polygon;
 /// One item's outlines, in PDF points on its page.
 pub(super) struct Outlines {
     pub(super) polygons: Vec<Polygon>,
+    sources: Vec<Vec<String>>,
     /// Their area in square points, as the vectors area reports it.
     pub(super) area_pt2: f64,
 }
@@ -42,7 +44,7 @@ impl App {
         let mut traced = Vec::with_capacity(items.len());
         let mut reading = None;
         for item in items {
-            let Anchor::VectorShapes { ids, options } = &item.anchor else {
+            let Anchor::VectorShapes { ids, options, .. } = &item.anchor else {
                 traced.push(None);
                 continue;
             };
@@ -68,11 +70,15 @@ impl App {
         }
         let mut polygons = Vec::new();
         let mut area_pt2 = 0.0;
+        let mut sources = Vec::new();
         // One outline per id in order, or one for them all with `union`.
         for (at, outline) in self.vector_outlines(page, ids, options)?.into_iter().enumerate() {
             match outline.cleaned {
                 Ok(cleaned) => {
                     area_pt2 += cleaned.area;
+                    for i in 0..cleaned.polygons.len() {
+                        sources.push(if options.union { outline.sources[i].iter().map(|&source| ids[source].clone()).collect() } else { vec![ids[at].clone()] });
+                    }
                     polygons.extend(cleaned.polygons);
                 }
                 Err(why) => {
@@ -82,7 +88,7 @@ impl App {
                 }
             }
         }
-        Ok(Outlines { polygons, area_pt2 })
+        Ok(Outlines { polygons, sources, area_pt2 })
     }
 
     /// One area per polygon of `outlines`, with the item's tool and label, and
@@ -105,10 +111,15 @@ impl App {
         let file_page = doc.sheet_page(sheet).unwrap();
         let mut planned = Vec::with_capacity(outlines.polygons.len());
         let mut area_m2 = Some(0.0);
-        for polygon in &outlines.polygons {
+        for (i,polygon) in outlines.polygons.iter().enumerate() {
+            let label = if matches!(item.anchor, Anchor::VectorShapes { numbered: true, .. }) {
+                let base = if item.label.is_empty() { &settings.defaults.description } else { &item.label };
+                format!("{base} {}", i + 1).trim_start().to_owned()
+            } else { item.label.clone() };
+            check_label(&label)?;
             check_on_page(polygon, geometry)?;
             let ring = markup_model::Geometry::Polygon { pts: polygon.outer.clone(), holes: polygon.holes.clone() };
-            let shape = styled(markup_model::Markup::new(file_page as u32, markup_model::MarkupKind::Area, ring), &settings, &item.label)?;
+            let shape = styled(markup_model::Markup::new(file_page as u32, markup_model::MarkupKind::Area, ring), &settings, &label)?;
             let measured = measured_area(&doc.session, &shape);
             area_m2 = area_m2.zip(measured).map(|(sum, area)| sum + area);
             planned.push(Planned {
@@ -117,13 +128,13 @@ impl App {
                 file_page,
                 kind: kind.clone(),
                 settings: settings.clone(),
-                label: item.label.clone(),
+                label,
                 points: Vec::new(),
                 quads: Vec::new(),
                 object: Object::Shape(Box::new(shape)),
             });
         }
-        let traced = Traced { index, ids: Vec::new(), polygons: planned.len(), area_pt2: outlines.area_pt2, area_m2 };
+        let traced = Traced { index, sources: outlines.sources.clone(), ids: Vec::new(), polygons: planned.len(), area_pt2: outlines.area_pt2, area_m2 };
         Ok((planned, traced))
     }
 }
@@ -169,7 +180,14 @@ mod tests {
     const PLAN: &str = "1 0 0 rg 100 100 200 100 re f \
         0 0 1 rg 150 120 30 40 re f \
         0 g 2 w 100 300 m 300 300 l S \
-        1 0 0 rg 20 400 100 50 re f";
+        1 0 0 rg 20 400 100 50 re f 310 310 12 12 re f \
+        q 1 0 0 1 110 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q \
+        q 0 1 -1 0 140 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q \
+        q -2 0 0 2 180 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q \
+        q -1 0 0 -1 210 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q \
+        q 0 -1 1 0 240 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q \
+        q 1 0 0 1 270 510 cm 0 0 m 6 0 l 5 3 l S 1 8 m 2 9 l S Q \
+        q 1 0 0 RG 1 0 0 1 300 510 cm 0 0 m 6 0 l 5 3 l S 1 4 m 2 5 l S Q";
 
     fn plan_pdf() -> Vec<u8> {
         let mut doc = Document::with_version("1.7");
@@ -220,7 +238,7 @@ mod tests {
 
     /// Shape ids by painting order.
     fn shape_ids(app: &mut App) -> Vec<String> {
-        let list = vectors::Request::List { page: 1, filter: Filter { off_page: true, ..Filter::default() }, offset: 0, limit: None };
+        let list = vectors::Request::List { page: 1, fields: None, filter: Filter { off_page: true, ..Filter::default() }, offset: 0, limit: None };
         let Ok(api::Data::Vectors(vectors::Reply::Shapes { mut shapes, .. })) = run(app, api::Command::Vectors { request: list }) else { panic!("no shapes") };
         shapes.sort_by_key(|shape| shape.order);
         shapes.into_iter().map(|shape| shape.id).collect()
@@ -234,7 +252,7 @@ mod tests {
 
     fn area(ids: &[String], kind: &str, subtract_above: bool) -> Placement {
         let options = OutlineOptions { subtract_above, ..OutlineOptions::default() };
-        let anchor = Anchor::VectorShapes { ids: ids.to_vec(), options };
+        let anchor = Anchor::VectorShapes { ids: ids.to_vec(), options, numbered: false };
         Placement { kind: Some(kind.into()), preset: None, page: 1, anchor, label: "Paving".into(), colour: None }
     }
 
@@ -269,7 +287,7 @@ mod tests {
         let bbox = markup_model::Rect::from_corners(markup_model::Pt::new(0.0, 0.0), markup_model::Pt::new(600.0, 800.0));
         scales.set_viewport(Viewport { id: ViewportId::new(), page: 0, name: String::new(), scale, whole_page: true, bbox });
         session.apply(Command::SetScales(scales));
-        let Reply::Placed { ids: placed, traced } = place(&mut app, vec![area(paving, "measure.area", true), area(driveway, "measure.area", false)], false).unwrap() else { panic!() };
+        let Reply::Placed { ids: placed, traced, .. } = place(&mut app, vec![area(paving, "measure.area", true), area(driveway, "measure.area", false)], false).unwrap() else { panic!() };
         let metres_per_point = 0.0254 / 72.0 * 100.0;
         let expected = showing * metres_per_point * metres_per_point;
         assert!((traced[0].area_m2.unwrap() - expected).abs() < 1e-9);
@@ -288,10 +306,62 @@ mod tests {
     }
 
     #[test]
+    fn labelled_union_reports_the_actual_sources_per_polygon() {
+        let mut app = app_with_the_plan();
+        let ids = shape_ids(&mut app);
+        let mut item = area(&[], "measure.area", false);
+        item.anchor = Anchor::VectorShapes { ids: vec![ids[0].clone(),ids[1].clone(),ids[4].clone()], options: OutlineOptions { union: true, ..Default::default() }, numbered: true };
+        let Reply::Placed { ids: placed, traced, .. } = place(&mut app, vec![item], false).unwrap() else { panic!() };
+        let sources = &traced[0].sources;
+        assert!(sources.contains(&ids[0..2].to_vec()) && sources.contains(&vec![ids[4].clone()]));
+        for (i,id) in placed.iter().enumerate() {
+            let m = app.doc.as_ref().unwrap().session.measures().get(markup_model::MarkupId::from_nm(id).unwrap()).unwrap();
+            assert_eq!(m.meta.label, format!("Paving {}", i+1));
+        }
+    }
+
+    #[test]
+    fn symbol_search_groups_rotations_and_size_variants_and_places_their_count() {
+        let mut app = app_with_the_plan();
+        let ids = shape_ids(&mut app);
+        let example = vectors::Example::Ids { ids: ids[5..7].to_vec() };
+        let opts = vectors::MatchOptions { mirror: true, tolerance_pt: Some(0.05) };
+        let search = |app: &mut App, example, options| {
+            let request = vectors::Request::Matches { page: 1, example, options, limit: Some(1), offset: 0 };
+            let api::Data::Vectors(vectors::Reply::Matches { paging, variants, matches, .. }) = run(app, api::Command::Vectors { request }).unwrap() else { panic!() };
+            assert_eq!(matches.len(), 1);
+            (paging.total, variants.into_iter().map(|v| (v.percent,v.count)).collect::<Vec<_>>())
+        };
+        assert_eq!(search(&mut app, example.clone(), Default::default()), (4, vec![(100,4)]));
+        let region = vectors::Example::Region { region: api::PdfRect { left:109.0,bottom:509.0,right:117.0,top:516.0 } };
+        assert_eq!(search(&mut app, region, opts.clone()), (5, vec![(100,4),(200,1)]));
+        let mut count = area(&[], "measure.count", false);
+        count.anchor = Anchor::VectorMatches { example: example.clone(), options: opts.clone(), percent: None };
+        let before = app.control_state().document;
+        for (kind, variant, tolerance) in [("measure.area", None, 0.1), ("measure.count", Some(51), 0.1), ("measure.count", None, 5.5)] {
+            let anchor = Anchor::VectorMatches { example: example.clone(), options: vectors::MatchOptions { tolerance_pt: Some(tolerance), mirror: true }, percent: variant };
+            let bad = Placement { kind: Some(kind.into()), anchor, ..count.clone() };
+            assert!(checked(place(&mut app, vec![bad.clone()], true).unwrap())[0].error.is_some());
+            assert!(place(&mut app, vec![bad], false).is_err());
+        }
+        assert_eq!(app.control_state().document, before);
+        let subset = Placement { anchor: Anchor::VectorMatches { example, options: opts, percent: Some(200) }, ..count.clone() };
+        let Reply::Placed { ids, .. } = place(&mut app, vec![count,subset], false).unwrap() else { panic!() };
+        let row = app.doc.as_ref().unwrap().session.measures().measured(markup_model::MarkupId::from_nm(&ids[0]).unwrap()).unwrap();
+        assert_eq!(row.result.as_ref().unwrap().count, Some(5));
+        let subset = app.doc.as_ref().unwrap().session.measures().measured(markup_model::MarkupId::from_nm(&ids[1]).unwrap()).unwrap();
+        assert_eq!(subset.result.as_ref().unwrap().count, Some(1));
+        assert!(app.doc.as_mut().unwrap().session.undo());
+        assert!(app.doc.as_ref().unwrap().session.measures().is_empty());
+    }
+
+    #[test]
     fn errored_outlines_other_tools_and_shapes_off_the_page_fail_their_item() {
         let mut app = app_with_the_plan();
         let ids = shape_ids(&mut app);
         let (paving, kerb, off_page) = (&ids[0..1], &ids[2..3], &ids[3..4]);
+        let repeated = area(&[ids[0].clone(), ids[0].clone()], "measure.area", false);
+        assert!(place(&mut app, vec![repeated], false).unwrap_err().message.contains("twice"));
         let items = vec![
             area(paving, "measure.area", false),
             area(kerb, "measure.area", false),

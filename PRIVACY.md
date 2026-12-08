@@ -63,8 +63,9 @@ The optional local findings cache stores short observations, their evidence sour
 ## Optional assistant access (MCP)
 
 Assistant access starts disabled and must be enabled for each window in
-Settings. It creates an authenticated listener on your PC
-(`127.0.0.1`). A client with the session credential can read PDF text, page
+Settings. Enabled windows share one authenticated loopback listener on your PC
+(`127.0.0.1`). Clients can list only enabled windows and their document paths.
+With the user's connection credential a client can read PDF text, page
 images, the page's drawn shapes, annotations, document paths, layer names, tool
 settings, preferences and recent file paths, and application state, and can
 control navigation, tools, document edits and saving. Kinetic PDF
@@ -72,12 +73,21 @@ sends that information to the connected local client, not directly to an AI
 provider. The client may send it to its provider; that client/provider's
 privacy policy and settings govern its use. Only connect a client you trust.
 
-The connection credential is generated in memory and copied to the clipboard
-only when you choose to copy connection settings. Kinetic PDF does not log or
-save it. Your clipboard or client configuration may retain the copy. Disabling
-access or closing the window revokes the credential and prevents queued work
-from starting. An operation already started may finish. Enabling access again
-generates a new credential. A connected client can add, change and remove
+The random connection credential persists in this Windows user's Credential Manager
+on this PC, not a settings file. Kinetic does not log it. Copying the token puts it
+on the clipboard; clipboard history and client config may retain copies. Full-trust
+software running as you may read your credentials. Disable or close a window to stop
+its queued calls. Already-started operations may finish; other enabled windows remain
+reachable. Disable the last window and the listener closes. Rotate or revoke in
+Settings to invalidate the credential for every window and client.
+
+The endpoint uses plain HTTP on loopback. While Kinetic is closed, another local
+program, even under another account, could hold the port and capture the bearer from
+a reconnecting client. Stop reconnecting clients on an unexpected port conflict;
+rotate if in doubt and do not send the new token until Kinetic owns the port again.
+A credential alone cannot enable any window.
+
+A connected client can add, change and remove
 markups, measurements, pins and layers, rearrange pages, and erase, cut or clip
 parts of a page's own drawing (an erase is written into the page when the file
 is saved). It can also change your unit and author preferences and saved tool

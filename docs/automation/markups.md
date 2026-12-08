@@ -5,7 +5,7 @@ highlights, and drawings held the older way. Both take
 `{"target": …, "request": {"operation": …}}`.
 
 - **`kinetic_read_markups`** (read-only): `list` and `quantities`.
-- **`kinetic_markups`** (writes): `place`, `edit`, `reshape`, `delete`, `select`, `copy`,
+- **`kinetic_markups`** (writes): `place`, `replace`, `edit`, `reshape`, `delete`, `select`, `copy`,
   `export_csv`, `preview`, `commit`, `discard`.
 
 The same requests run through `kinetic_control` as `{"command": "markups", "request": …}`.
@@ -72,11 +72,14 @@ Rows are grouped and ordered as the user's panel shows them, including notes and
      "anchor": {"space": "pdf_points", "points": [[410,300],[420,310]]}}]}}}
 ```
 
-Each item names a built-in `kind` from `list_tools`, a saved `preset`, or both when they
-agree. Anchors: `pdf_points`, `page_fractions` (top-left origin of the sheet as displayed),
+Each item names a built-in `kind` from workspace `tools`, a saved `preset`, or both when they
+agree. A built-in keeps the current style and layer but starts with blank Name, Description,
+item code and status; it never borrows those from the user's last item. A named preset keeps
+its identity. `label` sets Description, not Name. Preview reports `name`, and commit/place
+report `names` in id order (blank for highlights). Anchors: `pdf_points`, `page_fractions` (top-left origin of the sheet as displayed),
 `render_pixels` (from `render_page`, needs the target), `text` (a quote, highlights
 only), `quads` (highlight bands, such as search `quads` or text line `bounds`) or
-`vector_shapes` (below). Points per kind: rectangle and ellipse take opposite corners; line, arrow, length,
+`vector_shapes` or `vector_matches` (below). Points per kind: rectangle and ellipse take opposite corners; line, arrow, length,
 radius (centre first) and diameter take two ends; an area takes 3 or more vertices that
 do not cross; an angle takes arm, vertex, arm; a count takes each mark; pen and polylength
 take the path; a text box takes two corners (a callout adds the arrow tip) and its words
@@ -90,10 +93,30 @@ the new ids in request order.
              "anchor": {"space": "quads", "quads": [{"left": 70, "bottom": 715, "right": 300, "top": 735}]}}]}}}
 ```
 
+### Replace or split without losing the original on failure
+
+Use `operation: "replace"` with `ids` to remove and `items` exactly as for `place`. A
+valid `validate_only: true` reply gives `old` and `new` totals including `plan_area_pt2`
+(net area before scale), calibrated quantities and excluded counts. No new ids are allocated
+to the session. Repeat with the latest target and without `validate_only` to apply one undo
+step. If an old id is missing, locked or repeated, or a placement fails, nothing changes.
+
+### Count matching symbols
+
+Give `measure.count` or a count preset an anchor like
+`{"space":"vector_matches","example":{"ids":["<example id>"]},"options":{"mirror":true}}`.
+This reruns the same [matches search](vectors.md#find-repeated-symbols-matches) inside
+Kinetic. Omit `percent` to count every size or use a reported variant (e.g. `100`).
+
 ### Areas from a drawing's coloured fills
 
+Set `numbered: true` on the `vector_shapes` anchor to append a one-based suffix to each
+polygon's label. `traced[].sources` lists the contributing shape ids per polygon, even when
+union or subtraction changes the number of polygons. It aligns with `traced[].ids` on placement.
+
 Place areas straight from the shapes `kinetic_read_vectors` found, without copying
-coordinates:
+coordinates. Name each source id once per item: a repeated id is refused rather than
+placing the same area twice.
 
 ```json
 {"name": "kinetic_markups", "arguments": {"target": {…}, "request": {

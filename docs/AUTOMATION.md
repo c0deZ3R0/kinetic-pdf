@@ -8,19 +8,32 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 
 1. In the window to share, open **Settings → Assistant access → Enable for this window**,
    read the access notice, and choose **Enable MCP**.
-2. In the MCP client, add a **Streamable HTTP** server. Use **Copy URL** for the endpoint
-   and **Copy token** for the bearer token. If the client only takes headers, send
-   `Authorization: Bearer <token>`. Kinetic does not edit client configuration.
-3. Give each window its own server name. Port `0` picks a free port.
+2. Add **one Streamable HTTP server** to your local client. Settings offers **Copy URL**,
+   **Copy token**, and setup snippets for Codex CLI, Claude Code (PowerShell) and Pi.
+   Set `KINETIC_MCP_TOKEN` privately for the client before using a snippet. Clients
+   that take headers use `Authorization: Bearer <token>`. Kinetic does not modify client configs.
+3. Enable another window only when you want to share it. Call `kinetic_list_windows`
+   with `{}` for the enabled document paths, pages, dirty state and IDs. With one
+   window, no selector is needed; with several, pass the chosen `window_id` at the
+   top level of each tool's arguments. Reuse the document target returned by that window.
 
-- **Address:** the listener is on this Windows user's `127.0.0.1` only. Remote and cloud
-  clients, and WSL, are not connected automatically, and there is no public tunnel.
-- **Credential:** a new token is made each time access is enabled. Treat it as a password;
-  keep it out of repositories and recordings.
-- **Ending access:** access ends when the user disables it or closes the window.
+- **Address:** one stable `127.0.0.1` URL per Windows user on this PC. Nothing listens
+  until a window is enabled. There is no public tunnel or cloud connector. Only one
+  interactive logon session serves the endpoint at a time.
+- **Credential:** stored in Windows Credential Manager, not settings. Rotate or revoke
+  it for all clients from Settings, including in an unshared window. Keep copies out
+  of repositories and recordings. Rotation changes the bearer, not the URL.
+- **Ending access:** disabling a window cancels queued calls there, not elsewhere.
+  When the serving window closes, another enabled window takes over. Reconnect to
+  the same URL and inspect before retrying: a write interrupted in transit may have run.
+  Closing the last enabled window releases the port. Every window starts with access off.
 
 ## Safety
 
+- **Plain HTTP on loopback:** on a shared PC another account's program could hold the port
+  while Kinetic is closed and capture the bearer from a reconnecting client. If the port
+  is unexpectedly occupied, stop reconnecting clients and rotate before reconnecting.
+  Rotation does not make it safe to send the replacement while the other program holds the port.
 - **What a client can do:** the access notice lists it. A client can open and create PDFs;
   read text, page images, drawn shapes, annotations and recent files; navigate; change
   markups, measurements, pins, layers, page scales, sheet order, and the page's own drawing
@@ -47,7 +60,7 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
     2 MiB per request;
   - the app queue holds 32 requests and starts at most eight per frame;
   - a request dropped, expired or revoked while queued never runs.
-- **Revoking access** cancels queued work, a playing demo, markup previews and render
+- **Disabling this window** cancels queued work, a playing demo, markup previews and render
   anchors. Work already started, such as a save, finishes normally; revoking is not a rollback.
 - **Building without it:** the `mcp` Cargo feature is on by default; build with
   `--no-default-features` to leave it out.

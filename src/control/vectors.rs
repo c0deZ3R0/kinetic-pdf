@@ -2,7 +2,7 @@
 //! tracing and takeoff without exporting the PDF.
 //!
 //! Plain request and reply data: listing shapes with colours and quantities, a
-//! summary by colour, and cleaned outlines for chosen shapes, optionally less
+//! summary by colour, repeated symbols by example, and cleaned outlines for chosen shapes, optionally less
 //! the fills painted over them or unioned (`OutlineOptions`). Read only. Shapes
 //! are the page's own content as painted -- not text, images or annotations --
 //! in painting order. Coordinates are PDF points in unrotated user space,
@@ -46,7 +46,22 @@ pub enum Request {
         page: u32,
         #[serde(default)]
         filter: Filter,
+        /// Return only these shape fields. Omit for the full shape.
+        #[serde(default)]
+        fields: Option<Vec<ShapeField>>,
         /// Zero-based shape offset; use `next_offset` from the previous reply.
+        #[serde(default)]
+        offset: u32,
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Find repeated symbols, reporting centres in pages (default 100, maximum 500)
+    /// and counts for all matching size variants, not just the example's size.
+    Matches {
+        page: u32,
+        example: Example,
+        #[serde(default)]
+        options: MatchOptions,
         #[serde(default)]
         offset: u32,
         #[serde(default)]
@@ -88,6 +103,57 @@ pub enum Request {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Range {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeField { Id, Order, Fill, Stroke, Bounds, AreaPt2, AreaM2, LengthPt, LengthM, Rings, Clipped, OffPage }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(untagged, deny_unknown_fields)]
+pub enum Example {
+    /// One or two example shapes on this page, from the same revision.
+    Ids { ids: Vec<String> },
+    /// A box fully containing the symbol's paths (1–8), but no other paths.
+    Region { region: PdfRect },
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct MatchOptions {
+    /// Largest difference in position, in PDF points (default 0.25; maximum 5).
+    pub tolerance_pt: Option<f64>,
+    /// Also look for reflected copies, in addition to the four right-angle rotations.
+    #[serde(default)]
+    pub mirror: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Variant {
+    /// Size relative to the template (rounded to the nearest percent).
+    pub percent: u32,
+    /// Actual scale range inside this percent bin, so even sub-percent differences remain visible.
+    pub min_scale: f64,
+    pub max_scale: f64,
+    pub count: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Symbol {
+    pub centre: [f32; 2],
+    pub scale: f64,
+    pub percent: u32,
+}
+
 impl Request {
     /// Every operation only reads.
     pub fn mutates(&self) -> bool {
@@ -116,6 +182,15 @@ pub struct Filter {
     /// Only fills painting at least this many square points.
     #[serde(default)]
     pub min_area_pt2: Option<f64>,
+    /// Inclusive bounds width range in PDF points (min and max independently optional).
+    #[serde(default)]
+    pub width_pt: Range,
+    /// Inclusive bounds height range in PDF points.
+    #[serde(default)]
+    pub height_pt: Range,
+    /// Inclusive stroke length range in PDF points; excludes unstroked paths when set.
+    #[serde(default)]
+    pub length_pt: Range,
     /// Include shapes wholly outside the visible page (crop box). Off by default.
     #[serde(default)]
     pub off_page: bool,
@@ -348,6 +423,8 @@ pub struct PageFacts {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    Matches { facts: PageFacts, paging: Paging, variants: Vec<Variant>, matches: Vec<Symbol> },
+    Projected { facts: PageFacts, paging: Paging, shapes: Vec<serde_json::Value> },
     Shapes { facts: PageFacts, paging: Paging, shapes: Vec<Shape> },
     Summary { facts: PageFacts, paging: Paging, groups: Vec<ColourGroup> },
     Outlines { facts: PageFacts, outlines: Vec<Outline>, #[serde(default, skip_serializing_if = "Option::is_none")] next_offset: Option<usize> },

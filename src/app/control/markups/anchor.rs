@@ -38,6 +38,7 @@ pub(super) fn resolve(anchor: &Anchor, geometry: PageGeometry, chars: Option<&[T
         Anchor::Text { quote, occurrence } => from_quote(quote, *occurrence, chars)?,
         Anchor::Quads { quads } => from_quads(quads)?,
         Anchor::RenderPixels { .. } => return Err(invalid("Resolve render pixels against their render before placing")),
+        Anchor::VectorMatches { .. } => return Err(invalid("Use vector_matches with count place or replace, not preview or reshape")),
         Anchor::VectorShapes { .. } => {
             return Err(Error::new(ErrorCode::Unsupported, "Vector shapes only anchor new areas in place (check them with validate_only); preview and reshape take points"));
         }

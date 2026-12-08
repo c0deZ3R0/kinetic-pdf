@@ -46,6 +46,28 @@ The same colour at different opacities is reported as separate rows, because
 they often mean different things. The default page size is 50 groups; the
 maximum is 200.
 
+## Find repeated symbols: `matches`
+
+```json
+{"request":{"operation":"matches","page":1,"example":{"ids":["<first path id>","<second path id>"]},"options":{"mirror":true}}}
+```
+
+Use one or two example ids, or `example.region` around 1–8 whole paths. Matches are
+unclipped paths on the visible page, with the same paints and subpath topology. Their
+vertices and relative offsets must agree after a uniform scale, translation and quarter
+turn. `mirror` permits reflections. The vertex tolerance defaults to 0.25 PDF points
+(maximum 5). The template itself is included. Distinct sets of path ids count separately.
+
+`paging.total` counts all matches. `variants` counts each size relative to the example
+(100 = same size, rounded to the nearest percent), with the actual `min_scale` and
+`max_scale` within each bin. `matches` returns centres, exact scale ratios and variant
+percents in pages of 100 (maximum 500). Compare variants **before** counting: a resized
+copy may or may not be the same object. An overly broad pattern (over 50,000 matches,
+200 size groups, or the comparison budget) fails instead of giving a partial count.
+This is path matching, not image recognition: different tessellation or subpath order,
+text, and raster symbols aren't matched. `facts.truncated` or `not_read` signals incomplete
+page extraction. See [count matching symbols](markups.md#count-matching-symbols).
+
 ## List shapes: `list`
 
 ```json
@@ -54,7 +76,12 @@ maximum is 200.
              "exclude": [{"left": 480, "bottom": 680, "right": 560, "top": 740}]}}}
 ```
 
-Each shape has:
+`filter.width_pt`, `height_pt` and `length_pt` take inclusive `{ "min": …, "max": … }`
+ranges; either end is optional. Width and height are unrotated bounds; `length_pt`
+requires a stroke. To return only the needed fields, add e.g. `"fields":["id","bounds"]`
+to the list request. A projected reply has `result: "projected"` and the usual paging.
+
+Without `fields`, each shape has:
 
 - an `id`;
 - its painting `order`;

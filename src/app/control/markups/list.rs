@@ -333,17 +333,18 @@ fn group_totals<'a>(rows: impl Iterator<Item = (String, &'a Measured)>) -> Vec<T
         };
         groups[at].1.add(&measured.result);
     }
-    groups
-        .into_iter()
-        .map(|(group, t)| Total {
-            group,
-            included: t.included,
-            excluded: t.excluded,
-            length_m: t.length_m,
-            area_m2: t.area_m2,
-            perimeter_m: t.perimeter_m,
-            volume_m3: t.volume_m3,
-            count: t.count,
-        })
-        .collect()
+    groups.into_iter().map(|(group, t)| total(group, t)).collect()
+}
+
+pub(super) fn total(group: String, t: Totals) -> Total {
+    Total {
+        group,
+        included: t.included,
+        excluded: t.excluded,
+        length_m: t.length_m,
+        area_m2: t.area_m2,
+        perimeter_m: t.perimeter_m,
+        volume_m3: t.volume_m3,
+        count: t.count,
+    }
 }

@@ -1,7 +1,7 @@
 //! MCP handler - exposes the control contract as MCP tools.
 //!
 //! An adapter to `control`, not an owner of application state: it lists the
-//! task tools, each area's read and write pair (`area`) and the general
+//! enabled windows, task tools, each area's read and write pair (`area`) and the general
 //! `kinetic_control` schema, and forwards every call through the bounded control
 //! queue. Slow work (renders, text, opening a file) is waited for here, up to a
 //! deadline, so a client usually gets one answer instead of an id to poll; image
@@ -10,6 +10,13 @@
 //! PATH: src/mcp/mod.rs
 //! CONSUMED BY: src/mcp/server.rs (HTTP transport), src/app (enables per window)
 mod area;
+#[cfg(windows)]
+mod broker;
+#[cfg(not(windows))]
+#[path = "broker/unsupported.rs"]
+mod unsupported;
+#[cfg(not(windows))]
+pub use unsupported::*;
 mod content;
 mod findings;
 mod layers;
@@ -18,6 +25,7 @@ mod pins;
 mod presets;
 mod reads;
 mod region;
+#[cfg(windows)]
 mod server;
 mod sheets;
 mod vectors;
@@ -25,7 +33,10 @@ mod workspace;
 use base64::{prelude::BASE64_STANDARD, Engine};
 use crate::control;
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
-pub use server::Server;
+#[cfg(windows)]
+pub use broker::{Action as CredentialAction, ConnectionProfile, Server, TestConnection};
+#[cfg(windows)]
+use broker::routing::RouterHandler;
 use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -56,7 +67,7 @@ fn instructions() -> String {
         Each area has a read-only kinetic_read_ tool for its reads. \
         For custom Kinetic tools: save_preset, then preview_markup and commit_markup; select_preset_for_user is only for the user to draw.";
     let findings = "Use kinetic_pins remember only for findings the user asks to keep in the PDF. Never save automatically.";
-    format!("{tools} {} {findings}", findings::INSTRUCTIONS)
+    format!("Use kinetic_list_windows to choose an enabled window; pass window_id when there is more than one. {tools} {} {findings}", findings::INSTRUCTIONS)
 }
 
 fn object_schema(value: serde_json::Value) -> Arc<JsonObject> {
@@ -90,6 +101,8 @@ fn all_tools() -> Vec<Tool> {
     tools.extend(pins::tools());
     tools.extend(content::tools());
     tools.extend(workspace::tools());
+    #[cfg(windows)]
+    broker::routing::add_window_tools(&mut tools);
     tools
 }
 
@@ -166,6 +179,8 @@ impl Handler {
             return Err(cancelled());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
+        #[cfg(windows)]
+        let remaining = broker::queue_budget(remaining);
         if remaining.is_zero() {
             return Err(timed_out());
         }
@@ -236,19 +251,8 @@ impl Handler {
     }
 }
 
-impl ServerHandler for Handler {
-    fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(instructions())
-    }
-
-    async fn list_tools(&self, _: Option<PaginatedRequestParams>, _: RequestContext<RoleServer>) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult { tools: all_tools(), ..Default::default() })
-    }
-
-    async fn call_tool(&self, request: CallToolRequestParams, context: RequestContext<RoleServer>) -> Result<CallToolResponse, ErrorData> {
-        let arguments = request.arguments.unwrap_or_default();
-        let name = request.name.as_ref();
-        let cancel = &context.ct;
+impl Handler {
+    async fn dispatch(&self, name: &str, arguments: JsonObject, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
         match name {
             INSPECT => self.inspect(arguments, cancel).await,
             CONTROL => self.control(arguments, cancel).await,

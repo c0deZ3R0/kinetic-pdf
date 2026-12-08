@@ -11,6 +11,12 @@
 use super::*;
 use crate::control::markups::MAX_IDS;
 
+/// Checked removal commands and the canonical ids they remove, in request order.
+pub(super) struct Removals {
+    pub(super) commands: Vec<Command>,
+    pub(super) ids: Vec<String>,
+}
+
 impl App {
     /// Rows for ids, each named once, in the order given.
     fn rows_of(&self, ids: &[String]) -> Result<Vec<RowId>, Error> {
@@ -28,11 +34,10 @@ impl App {
         Ok(rows)
     }
 
-    pub(super) fn delete_markups(&mut self, ids: Vec<String>) -> Result<Reply, Error> {
-        self.control_editable()?;
-        let rows = self.rows_of(&ids)?;
+    pub(super) fn removals(&self, ids: &[String]) -> Result<Removals, Error> {
+        let rows = self.rows_of(ids)?;
         let mut commands = Vec::with_capacity(rows.len());
-        for (row, id) in rows.iter().zip(&ids) {
+        for (row, id) in rows.iter().zip(ids) {
             let command = match *row {
                 RowId::Measure(measure) => {
                     self.editable_measure(id)?;
@@ -42,9 +47,14 @@ impl App {
             };
             commands.push(command);
         }
-        let doc = self.doc.as_mut().unwrap();
-        doc.session.apply(Command::Batch(commands));
-        Ok(Reply::Deleted { ids: rows.into_iter().map(row_name).collect() })
+        Ok(Removals { commands, ids: rows.into_iter().map(row_name).collect() })
+    }
+
+    pub(super) fn delete_markups(&mut self, ids: Vec<String>) -> Result<Reply, Error> {
+        self.control_editable()?;
+        let removal = self.removals(&ids)?;
+        self.doc.as_mut().unwrap().session.apply(Command::Batch(removal.commands));
+        Ok(Reply::Deleted { ids: removal.ids })
     }
 
     pub(super) fn select_markups(&mut self, ids: Vec<String>, reveal: bool) -> Result<Reply, Error> {

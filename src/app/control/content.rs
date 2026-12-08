@@ -168,6 +168,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    mod ui;
     use super::*;
     use crate::app::tests::app_with_a_document;
     use gpu_lines::lopdf::{dictionary, Document, Object, Stream};
@@ -268,7 +269,7 @@ mod tests {
         let target = s.app.control_state().document;
         let render = api::Command::RenderPage { page: 1, region: None, from_render: None, dpi: Some(72.0), include_unsaved: true };
         assert_eq!(s.app.execute_control(api::Request { command: render, target }).unwrap_err().code, ErrorCode::Unavailable);
-        let list = api::vectors::Request::List { page: 1, filter: Default::default(), offset: 0, limit: None };
+        let list = api::vectors::Request::List { fields: None, page: 1, filter: Default::default(), offset: 0, limit: None };
         let vectors = s.app.execute_control(api::Request { command: api::Command::Vectors { request: list }, target: None });
         assert_eq!(vectors.unwrap_err().code, ErrorCode::Unavailable);
         let image = Request::Clip { page: 1, region: square(), place_at: None, image: true };

@@ -181,6 +181,8 @@ pub struct Subtraction {
 pub struct ShapeOutline {
     /// The shapes outlined, by painting order.
     pub orders: Vec<usize>,
+    /// Indices into `orders` by output polygon, for combined outlines. A lone shape is its own source.
+    pub sources: Vec<Vec<usize>>,
     /// The area painted as drawn, before cleaning: the shapes' sum.
     pub painted_area: Option<f64>,
     pub cleaned: Result<Cleaned, CleanError>,
@@ -203,14 +205,14 @@ pub fn outlines(page: &PageVectors, orders: &[usize], combine: Option<&Combine>)
 }
 
 fn outline_alone(shape: &Shape) -> ShapeOutline {
-    ShapeOutline { orders: vec![shape.order], painted_area: shape.painted_area(), cleaned: shape.outline(), subtraction: None }
+    ShapeOutline { orders: vec![shape.order], sources: Vec::new(), painted_area: shape.painted_area(), cleaned: shape.outline(), subtraction: None }
 }
 
 /// `shapes` unioned, each less the fills `combine` takes from it.
 fn combined(page: &PageVectors, shapes: &[&Shape], combine: &Combine) -> ShapeOutline {
     let orders: Vec<usize> = shapes.iter().map(|s| s.order).collect();
     let painted: Option<f64> = shapes.iter().map(|s| s.painted_area()).sum();
-    let failed = |why| ShapeOutline { orders: orders.clone(), painted_area: painted, cleaned: Err(why), subtraction: None };
+    let failed = |why| ShapeOutline { orders: orders.clone(), sources: Vec::new(), painted_area: painted, cleaned: Err(why), subtraction: None };
     let cutters: Vec<Vec<&Shape>> = shapes.iter().map(|shape| cutters_of(page, shape, &orders, combine)).collect();
     let mut by: Vec<usize> = cutters.iter().flatten().map(|s| s.order).collect();
     by.sort_unstable();
@@ -229,7 +231,7 @@ fn combined(page: &PageVectors, shapes: &[&Shape], combine: &Combine) -> ShapeOu
     match outline::combine(&parts, CleanOptions::default()) {
         Ok(done) => {
             let subtraction = Subtraction { before: done.before, subtracted: done.subtracted, by };
-            ShapeOutline { orders, painted_area: painted, cleaned: Ok(done.cleaned), subtraction: Some(subtraction) }
+            ShapeOutline { orders, sources: done.sources, painted_area: painted, cleaned: Ok(done.cleaned), subtraction: Some(subtraction) }
         }
         Err(why) => failed(why),
     }

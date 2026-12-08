@@ -35,6 +35,11 @@ impl App {
             id,
             page: planned.page,
             kind: planned.kind.clone(),
+            name: match &planned.object {
+                place::Object::Pin { .. } => place::pin_name(self.control_document()?.session.pins(), &planned.label, &planned.settings),
+                place::Object::Shape(shape) => shape.meta.name.clone(),
+                place::Object::Highlight { .. } => String::new(),
+            },
             points: planned.points.clone(),
             quads: planned.quads.iter().map(rect).collect(),
             settings,
@@ -63,8 +68,9 @@ impl App {
         }
         let staged = self.stage_placements(vec![draft.planned.clone()]).map_err(|mut errors| errors.remove(0).1)?;
         self.control.draft = None;
+        let names = staged.names.clone();
         let ids = self.apply_staged(staged);
-        Ok(Reply::Placed { ids, traced: Vec::new() })
+        Ok(Reply::Placed { ids, names, traced: Vec::new() })
     }
 
     pub(super) fn discard_markup(&mut self) -> Reply {

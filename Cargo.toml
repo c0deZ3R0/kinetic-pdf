@@ -35,7 +35,7 @@ required-features = ["bench"]
 
 [dependencies]
 rmcp = { version = "3.5.1", default-features = false, features = ["server", "transport-streamable-http-server"], optional = true }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync"], optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "io-util", "macros"], optional = true }
 tokio-util = { version = "0.7", optional = true }
 axum = { version = "0.8", optional = true }
 base64 = { version = "0.23", optional = true }
@@ -76,7 +76,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg"] }
 # Process memory (to keep open pages within a budget) and free memory (to
 # decide how many render helpers to start), and the double-click time the
 # quantities table pairs clicks by. Already in the build through winit.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Recovery", "Win32_Graphics_Dwm", "Win32_System_Performance", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_System_LibraryLoader", "Win32_System_JobObjects"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Recovery", "Win32_Graphics_Dwm", "Win32_System_Performance", "Win32_Graphics_Gdi", "Win32_Graphics_Printing", "Win32_Storage_Xps", "Win32_Security_Cryptography", "Win32_Security_Credentials", "Win32_System_LibraryLoader", "Win32_System_JobObjects", "Win32_System_Pipes", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 # The Store build asks the Store whether a newer package is out, and has it
 # install one (src/update/store.rs). The same version as the windows-core
 # already in the build through winit.

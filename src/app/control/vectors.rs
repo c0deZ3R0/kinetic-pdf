@@ -1,4 +1,4 @@
-//! Vector reads - lists, colour summaries and outlines (cleaned, or unioned
+//! Vector reads - lists, symbol matches, colour summaries and outlines (cleaned, or unioned
 //! and less the fills painted over them) of the shapes a page's drawing
 //! paints, run on the UI thread from the revision's cache.
 //!
@@ -11,6 +11,8 @@
 //! PATH: src/app/control/vectors.rs
 //! CONSUMED BY: src/app/control.rs dispatch; `vector_outlines` (a stable
 //! signature) for placing areas from shape ids in markup placement
+mod symbols;
+pub(super) use symbols::MATCH_WORK;
 use super::*;
 use crate::control::{text, vectors as contract};
 use crate::vectors::{self as engine, IdError, Lookup, PageVectors, Shape, ShapeOutline};
@@ -42,6 +44,9 @@ struct Selection {
     paint: PaintFilter,
     colour: Option<Colour>,
     min_area: Option<f64>,
+    width: contract::Range,
+    height: contract::Range,
+    length: contract::Range,
     off_page: bool,
 }
 
@@ -59,6 +64,19 @@ impl Colour {
     }
 }
 
+impl contract::Range {
+    fn checked(self, name: &str) -> std::result::Result<Self, Error> {
+        if [self.min, self.max].into_iter().flatten().any(|x| !x.is_finite() || x < 0.0) || self.min.zip(self.max).is_some_and(|(a,b)| a > b) {
+            return Err(invalid(format!("{name} needs nonnegative finite endpoints and min <= max")));
+        }
+        Ok(self)
+    }
+
+    fn contains(self, x: f64) -> bool {
+        self.min.is_none_or(|min| x >= min) && self.max.is_none_or(|max| x <= max)
+    }
+}
+
 impl Selection {
     fn new(filter: Filter) -> std::result::Result<Selection, Error> {
         if filter.exclude.len() > contract::MAX_EXCLUDED {
@@ -70,7 +88,10 @@ impl Selection {
         if filter.min_area_pt2.is_some_and(|area| !area.is_finite() || area < 0.0) {
             return Err(invalid("min_area_pt2 must be a finite number of square points, 0 or more"));
         }
-        Ok(Selection { region, exclude, paint: filter.paint, colour, min_area: filter.min_area_pt2, off_page: filter.off_page })
+        Ok(Selection {
+            region, exclude, paint: filter.paint, colour, min_area: filter.min_area_pt2, off_page: filter.off_page,
+            width: filter.width_pt.checked("width_pt")?, height: filter.height_pt.checked("height_pt")?, length: filter.length_pt.checked("length_pt")?,
+        })
     }
 
     /// The paints of `shape` this selection looks at: its fill, its stroke or both.
@@ -103,6 +124,12 @@ impl Selection {
             return false;
         }
         if self.exclude.iter().any(|rect| rect.contains_rect(&shape.bounds)) {
+            return false;
+        }
+        if !self.width.contains(shape.bounds.width()) || !self.height.contains(shape.bounds.height()) {
+            return false;
+        }
+        if (self.length.min.is_some() || self.length.max.is_some()) && shape.stroke_length(1.0, 1.0).is_none_or(|len| !self.length.contains(len)) {
             return false;
         }
         if let Some(least) = self.min_area {
@@ -237,6 +264,9 @@ fn shape_orders(sheet: &Sheet, ids: &[String]) -> std::result::Result<Vec<usize>
         if sheet.vectors.shape(order).is_none() {
             return Err(Error::new(ErrorCode::NotFound, format!("No shape {id} on this page; list its vectors again")));
         }
+        if orders.contains(&order) {
+            return Err(invalid(format!("Shape {id} is listed twice; name each source once")));
+        }
         orders.push(order);
     }
     Ok(orders)
@@ -283,7 +313,8 @@ impl Group {
 impl App {
     pub(super) fn control_vectors(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
         let reply = match request {
-            contract::Request::List { page, filter, offset, limit } => self.list_vectors(page, filter, offset, limit)?,
+            contract::Request::List { page, filter, fields, offset, limit } => self.list_vectors(page, filter, fields, offset, limit)?,
+            contract::Request::Matches { page, example, options, offset, limit } => self.list_matches(page, &example, &options, offset, limit)?,
             contract::Request::Summary { page, filter, offset, limit } => self.summarise_vectors(page, filter, offset, limit)?,
             contract::Request::Outlines { page, ids, options, offset, max_points } => self.outline_vectors(page, ids, &options, offset, max_points)?,
         };
@@ -322,20 +353,35 @@ impl App {
         Some((scale.metres_per_point_x, scale.metres_per_point_y))
     }
 
-    fn list_vectors(&mut self, page: u32, filter: Filter, offset: u32, limit: Option<u32>) -> std::result::Result<contract::Reply, Error> {
+    fn list_vectors(&mut self, page: u32, filter: Filter, fields: Option<Vec<contract::ShapeField>>, offset: u32, limit: Option<u32>) -> std::result::Result<contract::Reply, Error> {
         let limit = checked_limit(limit, contract::DEFAULT_SHAPES, contract::MAX_SHAPES)?;
+        if fields.as_ref().is_some_and(|fields| fields.is_empty() || fields.len() > 12) {
+            return Err(invalid("Give 1–12 shape fields or omit fields for full shapes"));
+        }
         let selection = Selection::new(filter)?;
         let sheet = self.vector_sheet(page)?;
         let visible = sheet.vectors.visible;
         let matching: Vec<&Shape> = sheet.vectors.shapes.iter().filter(|shape| selection.selects(shape, &visible)).collect();
         let offset = (offset as usize).min(matching.len());
-        let shown: Vec<contract::Shape> = matching.iter().skip(offset).take(limit).map(|shape| self.describe(&sheet, shape)).collect();
+        let shown: Vec<contract::Shape> = matching.iter().skip(offset).take(limit).map(|shape| self.describe(&sheet, shape, fields.as_deref())).collect();
         let paging = paging("vectors list", offset, shown.len(), matching.len());
+        if let Some(fields) = fields {
+            let keys: Vec<_> = fields.into_iter().map(|field| serde_json::to_value(field).expect("field name")).collect();
+            let shapes = shown.into_iter().map(|shape| {
+                let mut value = serde_json::to_value(shape).expect("vector shape");
+                value.as_object_mut().expect("shape object").retain(|key, _| keys.iter().any(|field| field.as_str() == Some(key)));
+                value
+            }).collect();
+            return Ok(contract::Reply::Projected { facts: page_facts(&sheet), paging, shapes });
+        }
         Ok(contract::Reply::Shapes { facts: page_facts(&sheet), paging, shapes: shown })
     }
 
-    fn describe(&self, sheet: &Sheet, shape: &Shape) -> contract::Shape {
-        let scale = self.vector_scale(sheet, shape.bounds.center());
+    fn describe(&self, sheet: &Sheet, shape: &Shape, fields: Option<&[contract::ShapeField]>) -> contract::Shape {
+        use contract::ShapeField::*;
+        // An id/bounds lookup shouldn't have to walk every vertex to measure a stroke.
+        let wants = |field| fields.is_none_or(|fields| fields.contains(&field));
+        let scale = if wants(AreaM2) || wants(LengthM) { self.vector_scale(sheet, shape.bounds.center()) } else { None };
         let area = shape.painted_area();
         let fill = shape.path.fill.as_ref().map(|fill| contract::Fill {
             colour: fill.colour.map(engine::hex),
@@ -355,8 +401,8 @@ impl App {
             bounds: pdf_rect(&shape.bounds),
             area_pt2: area,
             area_m2: area.zip(scale).map(|(area, (sx, sy))| area * sx * sy),
-            length_pt: shape.stroke_length(1.0, 1.0),
-            length_m: scale.and_then(|(sx, sy)| shape.stroke_length(sx, sy)),
+            length_pt: if wants(LengthPt) { shape.stroke_length(1.0, 1.0) } else { None },
+            length_m: if wants(LengthM) { scale.and_then(|(sx, sy)| shape.stroke_length(sx, sy)) } else { None },
             rings: shape.path.subpaths.len(),
             clipped: shape.clipped(),
             off_page: shape.off_page(&sheet.vectors.visible),
@@ -562,7 +608,7 @@ mod tests {
     }
 
     fn list(app: &mut App, filter: Filter) -> (api::Paging, Vec<contract::Shape>) {
-        match read(app, V::List { page: 1, filter, offset: 0, limit: None }).unwrap() {
+        match read(app, V::List { fields: None, page: 1, filter, offset: 0, limit: None }).unwrap() {
             contract::Reply::Shapes { paging, shapes, .. } => (paging, shapes),
             other => panic!("{other:?}"),
         }
@@ -588,6 +634,20 @@ mod tests {
 
     fn red(opacity: Option<f32>) -> Option<ColourFilter> {
         Some(ColourFilter { hex: "#ff0000".into(), tolerance: None, opacity })
+    }
+
+    #[test]
+    fn size_and_stroke_length_ranges_project_only_the_requested_fields() {
+        let mut app = app_with_the_plan();
+        let request = serde_json::json!({"operation":"list","page":1,"fields":["id","length_pt"],"filter":{"width_pt":{"min":200,"max":200},"height_pt":{"max":0},"length_pt":{"min":199,"max":201}}});
+        let contract::Reply::Projected { shapes, .. } = read(&mut app,serde_json::from_value(request.clone()).unwrap()).unwrap() else { panic!() };
+        assert_eq!(shapes.len(),1);
+        assert_eq!(shapes[0].as_object().unwrap().len(),2);
+        assert_eq!(shapes[0]["length_pt"],200.0);
+        assert!(shapes[0]["id"].is_string());
+        let mut bad = request;
+        bad["filter"]["width_pt"]["max"] = 1.into();
+        assert_eq!(read(&mut app,serde_json::from_value(bad).unwrap()).unwrap_err().code,ErrorCode::InvalidParameters);
     }
 
     #[test]
@@ -621,13 +681,13 @@ mod tests {
         assert_eq!(orders(&mut app, Filter { min_area_pt2: Some(1000.0), ..Filter::default() }), [0, 3, 5, 7]);
         assert_eq!(orders(&mut app, Filter { paint: PaintFilter::Strokes, ..Filter::default() }), [4]);
         let bad = Filter { colour: Some(ColourFilter { hex: "red".into(), tolerance: None, opacity: None }), ..Filter::default() };
-        assert_eq!(read(&mut app, V::List { page: 1, filter: bad, offset: 0, limit: None }).unwrap_err().code, ErrorCode::InvalidParameters);
-        let (paging, shapes) = match read(&mut app, V::List { page: 1, filter: Filter::default(), offset: 2, limit: Some(2) }).unwrap() {
+        assert_eq!(read(&mut app, V::List { fields: None, page: 1, filter: bad, offset: 0, limit: None }).unwrap_err().code, ErrorCode::InvalidParameters);
+        let (paging, shapes) = match read(&mut app, V::List { fields: None, page: 1, filter: Filter::default(), offset: 2, limit: Some(2) }).unwrap() {
             contract::Reply::Shapes { paging, shapes, .. } => (paging, shapes),
             other => panic!("{other:?}"),
         };
         assert_eq!((shapes.len(), paging.next_offset), (2, Some(4)));
-        assert_eq!(read(&mut app, V::List { page: 1, filter: Filter::default(), offset: 0, limit: Some(501) }).unwrap_err().code, ErrorCode::InvalidParameters);
+        assert_eq!(read(&mut app, V::List { fields: None, page: 1, filter: Filter::default(), offset: 0, limit: Some(501) }).unwrap_err().code, ErrorCode::InvalidParameters);
     }
 
     #[test]
@@ -743,19 +803,19 @@ mod tests {
         let mut app = app_with_the_plan();
         let first = app.execute_control(api::Request { command: api::Command::Vectors { request: V::Summary { page: 1, filter: Filter::default(), offset: 0, limit: None } }, target: None });
         assert_eq!(first.unwrap_err().code, ErrorCode::Busy, "the first read starts the page off the UI thread");
-        assert_eq!(read(&mut app, V::List { page: 9, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::InvalidParameters);
-        assert_eq!(read(&mut app, V::List { page: 2, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::Failed, "the snapshot has one page");
+        assert_eq!(read(&mut app, V::List { fields: None, page: 9, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::InvalidParameters);
+        assert_eq!(read(&mut app, V::List { fields: None, page: 2, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::Failed, "the snapshot has one page");
         app.doc.as_mut().unwrap().measurements = MeasureRead::Reading;
-        let loading = app.execute_control(api::Request { command: api::Command::Vectors { request: V::List { page: 1, filter: Filter::default(), offset: 0, limit: None } }, target: None });
+        let loading = app.execute_control(api::Request { command: api::Command::Vectors { request: V::List { fields: None, page: 1, filter: Filter::default(), offset: 0, limit: None } }, target: None });
         assert_eq!(loading.unwrap_err().code, ErrorCode::Busy, "scales are needed for metres");
         app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
         let erasure = Erasure { page: 0, layer: None, region: vec![[90.0, 90.0], [140.0, 90.0], [140.0, 140.0]] };
         app.doc.as_mut().unwrap().session.apply(Command::Erase(erasure));
-        assert_eq!(read(&mut app, V::List { page: 1, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::Unavailable);
+        assert_eq!(read(&mut app, V::List { fields: None, page: 1, filter: Filter::default(), offset: 0, limit: None }).unwrap_err().code, ErrorCode::Unavailable);
         app.sheets_mut(|a| {
             a.insert_blank(3, [300.0, 400.0]);
         });
-        let blank = read(&mut app, V::List { page: 4, filter: Filter::default(), offset: 0, limit: None }).unwrap();
+        let blank = read(&mut app, V::List { fields: None, page: 4, filter: Filter::default(), offset: 0, limit: None }).unwrap();
         assert!(matches!(blank, contract::Reply::Shapes { ref shapes, .. } if shapes.is_empty()), "{blank:?}");
     }
 
@@ -781,7 +841,7 @@ mod tests {
             println!("{name}: {:?}", started.elapsed());
             reply
         };
-        let list_all = |limit| V::List { page, filter: Filter::default(), offset: 0, limit: Some(limit) };
+        let list_all = |limit| V::List { fields: None, page, filter: Filter::default(), offset: 0, limit: Some(limit) };
         timed(&mut app, "first read (extraction) and a list of 100", list_all(100));
         let contract::Reply::Summary { groups, .. } = timed(&mut app, "summary", V::Summary { page, filter: Filter::default(), offset: 0, limit: Some(200) }) else { panic!() };
         timed(&mut app, "list of 500", list_all(500));
@@ -792,7 +852,7 @@ mod tests {
         for group in [largest, *most_shapes] {
             let colour = Some(ColourFilter { hex: group.colour.clone().unwrap(), tolerance: Some(2), opacity: Some(group.opacity) });
             let filter = Filter { colour, paint: PaintFilter::Fills, ..Filter::default() };
-            let contract::Reply::Shapes { shapes, .. } = read(&mut app, V::List { page, filter, offset: 0, limit: Some(64) }).unwrap() else { panic!() };
+            let contract::Reply::Shapes { shapes, .. } = read(&mut app, V::List { fields: None, page, filter, offset: 0, limit: Some(64) }).unwrap() else { panic!() };
             let ids: Vec<String> = shapes.iter().map(|s| s.id.clone()).collect();
             for union in [false, true] {
                 let options = OutlineOptions { subtract_above: true, union, ..OutlineOptions::default() };

@@ -7,7 +7,7 @@
 //! Renders arrive as native MCP images and feed pixel anchors for markup placement.
 //! Independent checks gate setting a rotated sheet's two scales before Save As and reopen.
 //! Takeoff runs from the sheet's own fills (vectors, with what is painted on top
-//! taken away) to placed areas, their totals and a render showing them unsaved,
+//! taken away) to placed areas, replacement with a matched count, undo, totals and an unsaved render,
 //! with one write each for layers, sheets and pins, a copy pasted elsewhere, and
 //! workspace preferences and presets; an erase, a cut put down elsewhere and a
 //! clip image, the erase checked again after saving and reopening. Every MCP
@@ -15,7 +15,7 @@
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
-#![cfg(feature = "mcp")]
+#![cfg(all(windows, feature = "mcp"))]
 mod common;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eframe::{egui, App as _};
@@ -435,8 +435,19 @@ fn takeoff_and_structure_over_http(live: &mut Live) {
     let would = items[0].traced.clone().unwrap();
     assert_eq!((would.area_pt2, would.polygons), (showing, 1));
     let placed = tool(live, "kinetic_markups", json!({"operation": "place", "items": [item]}));
-    let Data::Markups(MarkupsReply::Placed { ids, traced }) = area_data(&placed) else { panic!("{placed}") };
+    let Data::Markups(MarkupsReply::Placed { ids, traced, .. }) = area_data(&placed) else { panic!("{placed}") };
     assert_eq!(traced[0].ids, ids);
+    assert_eq!(traced[0].sources, [paving.clone()]);
+    let example = json!({"ids": paving});
+    let found = tool(live, "kinetic_read_vectors", json!({"operation":"matches", "page":1, "example":example}));
+    let Data::Vectors(vectors::Reply::Matches { paging, variants, .. }) = area_data(&found) else { panic!("{found}") };
+    assert_eq!((paging.total, variants[0].percent), (1, 100));
+    let count = json!({"kind":"measure.count", "page":1, "anchor":{"space":"vector_matches", "example":example, "percent":100}});
+    let replaced = tool(live, "kinetic_markups", json!({"operation":"replace", "ids":ids, "items":[item, count]}));
+    let Data::Markups(MarkupsReply::Replaced { old, new, names, .. }) = area_data(&replaced) else { panic!("{replaced}") };
+    assert_eq!((old.plan_area_pt2, new.plan_area_pt2, new.measured.count), (showing, showing, 1));
+    assert_eq!(names, ["", ""]);
+    live.call(Command::Invoke { action: Action::Undo }, true);
     let area_m2 = traced[0].area_m2.expect("page 1 has a verified scale");
     assert_eq!(Some(area_m2), would.area_m2, "checking reports what placing makes");
     let listed = tool(live, "kinetic_read_markups", json!({"operation": "list", "page": 1, "totals": "kind"}));
@@ -574,9 +585,11 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         q 1 0 0 rg 400 100 120 80 re f 0 0 1 rg 430 120 30 30 re f Q\n";
     std::fs::write(&path, common::build_pdf_with_first_page_content(&[90, 0], &[Some([36.0, 30.0, 580.0, 750.0]), Some([36.0, 30.0, 120.0, 750.0])], &[], dimensions)).unwrap();
     let ctx = egui::Context::default();
-    let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
-    let server = Server::start(app.control_client(), 0).unwrap();
-    let auth = format!("Bearer {}", server.bearer_token());
+    let mut app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
+    let profile = kinetic_pdf::mcp::TestConnection::new().unwrap();
+    app.use_assistant_test_profile(&profile);
+    let server = profile.enable(app.control_client(), app.control_state().instance).unwrap();
+    let auth = format!("Bearer {}", profile.bearer().unwrap().as_str());
     let mut live = Live {
         app,
         ctx,
@@ -588,6 +601,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     };
     let initialized = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"roundtrip-test","version":"1"}}}));
     assert!(initialized["result"]["protocolVersion"].is_string());
+    let windows = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_list_windows","arguments":{}}}));
+    assert_eq!(windows["result"]["structuredContent"]["windows"][0]["window_id"], live.app.control_state().instance);
     let opened = live.call(
         Command::Open {
             path: path.to_string_lossy().into_owned(),

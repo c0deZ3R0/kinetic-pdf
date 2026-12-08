@@ -111,6 +111,51 @@ fn lock_active_layer(app: &mut App) {
  * ------------------------------------------------------------------ */
 
 #[test]
+fn builtins_never_inherit_the_last_identity_in_preview_commit_or_place() {
+    let mut app = setup();
+    let key = ToolKey::from_stored("measure.area").unwrap();
+    let mut settings = app.tools.settings(key);
+    settings.defaults.name = "Previous job".into();
+    settings.defaults.description = "Previous label".into();
+    settings.style.width = 3.0;
+    app.tools.set(key,settings);
+    let anchor = square(60.0,70.0,10.0);
+    let draft = preview(&mut app,"measure.area",anchor.clone());
+    assert_eq!(draft.name, "");
+    let Reply::Placed { names, .. } = commit(&mut app,&draft.id).unwrap() else { panic!() };
+    assert_eq!(names, [""]);
+    let r = Request::Place { items: vec![item("measure.area",1,anchor)], validate_only: false };
+    let Reply::Placed { names, ids, .. } = run(&mut app,r).unwrap() else { panic!() };
+    let shape = measure(&app,&ids[0]);
+    assert_eq!((names, shape.meta.name, shape.meta.label,shape.style.width), (vec![String::new()],String::new(),String::new(),3.0));
+    assert_eq!(app.tools.settings(key).defaults.name, "Previous job");
+}
+
+#[test]
+fn replacement_validates_totals_and_restores_the_original_ids_in_one_undo() {
+    let mut app = setup();
+    let ids = place(&mut app,vec![item("measure.area",1,square(60.0,70.0,20.0))]);
+    let split = |x| item("measure.area",1,points(&[[x,70.0],[x+10.0,70.0],[x+10.0,90.0],[x,90.0]]));
+    let replace = |ids: Vec<String>, validate_only| Request::Replace { ids, items:vec![split(60.0),split(70.0)], validate_only };
+    let before = app.control_state().document;
+    let Reply::Replaced { ids: trial, old, new, .. } = run(&mut app,replace(ids.clone(),true)).unwrap() else { panic!() };
+    assert!(trial.is_empty());
+    assert_eq!((old.plan_area_pt2,new.plan_area_pt2),(400.0,400.0));
+    assert_eq!(app.control_state().document,before);
+    assert!(run(&mut app,replace(vec![ids[0].clone();2],false)).is_err());
+    assert!(run(&mut app,Request::Replace { ids: ids.clone(), items:vec![item("measure.area",1,points(&[]))],validate_only:false }).is_err());
+    assert_eq!(app.control_state().document,before);
+    let Reply::Replaced { removed, ids: made, .. } = run(&mut app,replace(ids.clone(),false)).unwrap() else { panic!() };
+    assert_eq!(removed,ids);
+    assert_eq!((made.len(),measures(&app)),(2,2));
+    undo(&mut app);
+    assert_eq!(measure(&app,&ids[0]).id.to_nm(),ids[0]);
+    assert_eq!(measures(&app),1);
+    lock_active_layer(&mut app);
+    assert!(run(&mut app,replace(ids,false)).is_err());
+}
+
+#[test]
 fn a_mixed_batch_is_placed_as_one_undo_step_with_ids_in_order() {
     let mut app = setup();
     let slab = save_preset(&mut app, "Slab", "measure.area", serde_json::json!({"defaults": {"layer": "Pavement"}}));
