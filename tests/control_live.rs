@@ -2,7 +2,8 @@
 //!
 //! Also checks that positions returned by reads (text lines, search quads,
 //! annotation bounds) land back on the same text when passed to add_highlight,
-//! on a rotated page whose crop box is offset from the origin.
+//! on a rotated page whose crop box is offset from the origin, and that text
+//! beyond a crop box cutting through a line is never offered as placeable.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
@@ -115,15 +116,24 @@ impl Live {
         };
         read
     }
-    fn highlight(&mut self, quads: Vec<PdfRect>, comment: &str) -> String {
-        let added = self.call(Command::AddHighlight { page: 1, quads, comment: comment.into(), color: [0.2, 0.8, 1.0] }, true);
+    fn highlight(&mut self, page: u32, quads: Vec<PdfRect>, comment: &str) -> String {
+        let added = self.call(Command::AddHighlight { page, quads, comment: comment.into(), color: [0.2, 0.8, 1.0] }, true);
         let Some(Data::Identifiers(ids)) = added.data else {
             panic!("missing highlight id")
         };
         ids[0].clone()
     }
+    fn search(&mut self, query: &str) -> Vec<kinetic_pdf::control::SearchResult> {
+        let search = self.call(Command::Find { query: query.into() }, true);
+        self.wait(search);
+        let Some(Data::Search { results, complete, paging }) = self.call(Command::SearchResults { offset: 0, limit: None }, true).data else {
+            panic!("missing search")
+        };
+        assert!(complete && !paging.truncated);
+        results
+    }
     fn bounds_of(&mut self, id: &str) -> PdfRect {
-        let listed = self.call(Command::ListAnnotations { page: Some(1), region: None }, true);
+        let listed = self.call(Command::ListAnnotations { page: Some(1), region: None, offset: 0, limit: None }, true);
         let Some(Data::Annotations { items, .. }) = listed.data else {
             panic!("missing annotations")
         };
@@ -136,66 +146,75 @@ fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
 }
 
 /// Positions from read_text and search results go straight back into
-/// add_highlight and cover exactly the text they came from.
+/// add_highlight and cover exactly the text they came from; text outside the
+/// crop box is readable but never offered as a place to highlight.
 fn positions_round_trip_into_highlights(live: &mut Live) {
     live.call(Command::GoToPage { page: 1 }, true);
-    // Geometry arrives with the page's annotations; wait until the read reports it.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let lines = loop {
-        let read = live.read(1, TextDetail::Lines, None);
-        if read.page_bounds.is_some() {
-            break read;
-        }
-        assert!(Instant::now() < deadline, "page geometry never loaded");
-    };
+    // Geometry is read with the text, so the first positioned read has it.
+    let lines = live.read(1, TextDetail::Lines, None);
     let crop = PdfRect { left: 36.0, bottom: 30.0, right: 580.0, top: 750.0 };
     assert_eq!(lines.page_bounds, Some(crop), "crop offsets are reported, not a rotated or origin-based box");
     assert_eq!(lines.text_layer, TextLayer::Selectable);
     assert_eq!(lines.total, 8);
     let line = lines.lines.iter().find(|l| l.text == "Page 1 line 3 with some words on it").expect("line 3").clone();
     assert!(line.id.starts_with("p1-l"));
+    let bounds = line.bounds.expect("visible line");
     // Text is laid out along user-space x even though the page displays turned 90 degrees.
-    assert!(line.bounds.right - line.bounds.left > 150.0 && line.bounds.top - line.bounds.bottom < 20.0);
-    assert!(line.bounds.bottom < 680.0 && line.bounds.top > 680.0, "{:?}", line.bounds);
-    assert!(inside(&line.bounds, &crop));
+    assert!(bounds.right - bounds.left > 150.0 && bounds.top - bounds.bottom < 20.0);
+    assert!(bounds.bottom < 680.0 && bounds.top > 680.0, "{bounds:?}");
+    assert!(inside(&bounds, &crop));
 
-    let words = live.read(1, TextDetail::Words, Some(line.bounds));
+    let words = live.read(1, TextDetail::Words, Some(bounds));
     assert_eq!(words.lines.len(), 1, "{:?}", words.lines);
     assert_eq!(words.lines[0].id, line.id, "ids do not depend on the region");
     let words: Vec<_> = words.lines[0].words.as_ref().unwrap().iter().map(|w| w.text.as_str()).collect();
     assert_eq!(words, ["Page", "1", "line", "3", "with", "some", "words", "on", "it"]);
 
-    let id = live.highlight(vec![line.bounds], "line roundtrip");
-    let bounds = live.bounds_of(&id);
-    assert_eq!(bounds, line.bounds);
+    let id = live.highlight(1, vec![bounds], "line roundtrip");
+    assert_eq!(live.bounds_of(&id), bounds);
     assert_eq!(live.read(1, TextDetail::Text, Some(bounds)).text, line.text);
 
-    let search = live.call(Command::Find { query: "line 3".into() }, true);
-    live.wait(search);
-    let Some(Data::Search { results, .. }) = live.call(Command::SearchResults, true).data else {
-        panic!("missing search")
-    };
-    let hit = results.into_iter().find(|r| r.page == Some(1)).expect("hit on page 1");
+    let results = live.search("line 3");
+    let hit = results.iter().find(|r| r.page == Some(1)).expect("hit on page 1");
     assert_eq!(hit.quads.len(), 1);
-    let id = live.highlight(hit.quads.clone(), "search roundtrip");
-    let bounds = live.bounds_of(&id);
-    assert_eq!(bounds, hit.quads[0]);
-    assert!(inside(&bounds, &line.bounds));
-    assert_eq!(live.read(1, TextDetail::Text, Some(bounds)).text, "line 3");
+    let id = live.highlight(1, hit.quads.clone(), "search roundtrip");
+    let found = live.bounds_of(&id);
+    assert_eq!(found, hit.quads[0]);
+    assert!(inside(&found, &bounds));
+    assert_eq!(live.read(1, TextDetail::Text, Some(found)).text, "line 3");
 
-    let elsewhere = live.call(Command::ListAnnotations { page: Some(2), region: None }, true);
+    // Page 2's crop ends at x=120, part way through "line".
+    let narrow = PdfRect { left: 36.0, bottom: 30.0, right: 120.0, top: 750.0 };
+    let cut = live.read(2, TextDetail::Words, None);
+    assert_eq!(cut.page_bounds, Some(narrow));
+    let cut_line = cut.lines.iter().find(|l| l.text.starts_with("Page 2 line 3")).unwrap();
+    assert!(cut_line.bounds.is_some_and(|b| inside(&b, &narrow) && b.right == 120.0));
+    let words = cut_line.words.as_ref().unwrap();
+    assert!(words.iter().filter(|w| ["with", "some", "words"].contains(&w.text.as_str())).all(|w| w.off_page && w.bounds.is_none()));
+    let off = live.search("some words");
+    assert_eq!(off.len(), 16);
+    assert!(off.iter().filter(|r| r.page == Some(2)).all(|r| r.off_page && r.quads.is_empty()), "matches beyond the crop are not placeable");
+    assert!(off.iter().filter(|r| r.page == Some(1)).all(|r| !r.off_page && r.quads.len() == 1));
+    let straddling = live.search("2 line 3");
+    assert_eq!(straddling.len(), 1);
+    let quad = straddling[0].quads[0];
+    assert!(inside(&quad, &narrow) && quad.right == 120.0, "{quad:?}");
+    live.highlight(2, straddling[0].quads.clone(), "clipped roundtrip");
+
+    let elsewhere = live.call(Command::ListAnnotations { page: Some(2), region: None, offset: 0, limit: None }, true);
     let Some(Data::Annotations { items, .. }) = elsewhere.data else {
         panic!("missing annotations")
     };
-    assert!(items.is_empty(), "page filter excludes page 1 highlights");
+    let comments: Vec<_> = items.iter().map(|a| (a.comment.as_str(), a.page)).collect();
+    assert_eq!(comments, [("clipped roundtrip", Some(2))], "page filter excludes page 1 highlights");
     let far = PdfRect { left: 400.0, bottom: 40.0, right: 500.0, top: 100.0 };
-    let filtered = live.call(Command::ListAnnotations { page: Some(1), region: Some(far) }, true);
+    let filtered = live.call(Command::ListAnnotations { page: Some(1), region: Some(far), offset: 0, limit: None }, true);
     let Some(Data::Annotations { items, .. }) = filtered.data else {
         panic!("missing annotations")
     };
     assert!(items.is_empty(), "region filter excludes highlights elsewhere on the page");
     // Leave history as it was so the rest of the roundtrip is unchanged.
-    for _ in 0..2 {
+    for _ in 0..3 {
         live.call(Command::Invoke { action: kinetic_pdf::control::Action::Undo }, true);
     }
 }
@@ -217,7 +236,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         std::env::set_var(key, "0");
     }
     let path = directory.path().join("input.pdf");
-    std::fs::write(&path, common::build_pdf_cropped(&[90, 0], Some([36.0, 30.0, 580.0, 750.0]), &[])).unwrap();
+    std::fs::write(&path, common::build_pdf_cropped(&[90, 0], &[Some([36.0, 30.0, 580.0, 750.0]), Some([36.0, 30.0, 120.0, 750.0])], &[])).unwrap();
     let ctx = egui::Context::default();
     let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
     let server = Server::start(app.control_client(), 0).unwrap();
@@ -258,8 +277,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         true,
     );
     live.wait(search);
-    let results = live.call(Command::SearchResults, true);
-    let Some(Data::Search { results, complete }) = results.data else {
+    let results = live.call(Command::SearchResults { offset: 0, limit: None }, true);
+    let Some(Data::Search { results, complete, .. }) = results.data else {
         panic!("missing search")
     };
     assert!(complete);

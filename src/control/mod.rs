@@ -2,8 +2,9 @@
 //!
 //! Request/response types for MCP and replay scripts. The app remains the sole
 //! owner of document and presentation state. Every coordinate is PDF points in
-//! unrotated user space, bottom-left origin, crop offsets included; reads return
-//! boxes in the same form write commands accept.
+//! unrotated user space, bottom-left origin, crop offsets included. Text and
+//! search boxes from reads are accepted by write commands; annotation bounds are
+//! extents only. Positioned reads are paged (see `text`).
 //!
 //! PATH: src/control/mod.rs
 //! CONSUMED BY: src/mcp (schema, transport), src/app/control (execution), src/demo
@@ -86,7 +87,8 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// Lists highlights, markups and measurements with their bounds.
+    /// Lists highlights, markups and measurements with their geometry extents,
+    /// in pages of at most 200 items (and a response size budget).
     ListAnnotations {
         /// One-based displayed page; omit for every page.
         #[serde(default)]
@@ -94,6 +96,12 @@ pub enum Command {
         /// Requires `page`: only annotations whose bounds overlap it (PDF points).
         #[serde(default)]
         region: Option<PdfRect>,
+        /// Zero-based item offset; use `next_offset` from the previous response.
+        #[serde(default)]
+        offset: u32,
+        /// Maximum items (default 200, max 1000).
+        #[serde(default)]
+        limit: Option<u32>,
     },
     ListLayers,
     CreateLayer {
@@ -154,7 +162,15 @@ pub enum Command {
     Find {
         query: String,
     },
-    SearchResults,
+    /// Results of the last find, in pages of at most 100 (and a response size budget).
+    SearchResults {
+        /// Zero-based result offset; use `next_offset` from the previous response.
+        #[serde(default)]
+        offset: u32,
+        /// Maximum results (default 100, max 1000).
+        #[serde(default)]
+        limit: Option<u32>,
+    },
     GoToResult {
         result: u32,
     },
@@ -257,11 +273,16 @@ pub struct Tool {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Annotation {
     pub id: String,
-    pub page: usize,
+    /// One-based displayed page: the requested page when filtered by page,
+    /// otherwise the first sheet showing it; `None` when no sheet shows it.
+    pub page: Option<usize>,
     pub kind: String,
     pub comment: String,
     pub can_reshape: bool,
-    /// The area it covers; absent for an entry with no geometry.
+    /// Extent of its geometry (highlight bands, shape box, measurement points),
+    /// rounded outward; strokes, markers and labels are not included. May have
+    /// zero width or height and may lie off the visible page, so it is a
+    /// location, not a highlight quad. Absent for an entry with no geometry.
     #[serde(default)]
     pub bounds: Option<PdfRect>,
 }
@@ -272,9 +293,25 @@ pub struct SearchResult {
     pub matched: String,
     pub before: String,
     pub after: String,
-    /// One band per line of the match, ready to pass to `add_highlight`.
+    /// The visible part of each line of the match, ready to pass to
+    /// `add_highlight` with `page`. Empty when the match is off the visible page.
     #[serde(default)]
     pub quads: Vec<PdfRect>,
+    /// Wholly outside the visible page (crop box): nothing to highlight.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub off_page: bool,
+}
+
+/// Where a paged response stands. `next_offset` is present only when truncated.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct Paging {
+    pub total: usize,
+    pub offset: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_offset: Option<usize>,
+    pub truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -292,10 +329,14 @@ pub enum Data {
     Annotations {
         items: Vec<Annotation>,
         complete: bool,
+        #[serde(flatten, default)]
+        paging: Paging,
     },
     Search {
         results: Vec<SearchResult>,
         complete: bool,
+        #[serde(flatten, default)]
+        paging: Paging,
     },
     Identifiers(Vec<String>),
     Demo(Option<crate::demo::Progress>),

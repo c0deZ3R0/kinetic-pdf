@@ -9,6 +9,10 @@
 //! front of this one sends page renders to the helpers and everything else
 //! here. This thread draws pages itself only if no helper could start.
 //!
+//! Whenever a page is loaded for its text (display, control reads, search), its
+//! highlights and geometry are read from the same load and sent first, so the
+//! UI never holds text positions without the page's visible box.
+//!
 //! PATH: src/worker.rs
 //! CONSUMED BY: app and protocol integration tests.
 //! Native signature/form hints keep pending inputs locked; PDFium-free field
@@ -815,6 +819,13 @@ fn run(
                 // Page work queues; see `next_job`.
                 Request::ExtractText { generation, page } => {
                     if let Some(l) = loaded.as_mut().filter(|l| l.generation == generation) {
+                        // Positions need the page's visible box as well as its
+                        // text: read its highlights and geometry first, from
+                        // the load the text needs anyway, so they arrive first.
+                        let cached = l.text_cache.contains_key(&page);
+                        if let Some((notes, geometry)) = l.scan_page(page, !cached) {
+                            send(highlights_reply(generation, page, notes, geometry, l.unscanned == 0));
+                        }
                         let chars = l.text(page).as_ref().clone();
                         send(Reply::Text { generation, page, chars });
                     }
@@ -1125,8 +1136,19 @@ fn search_step(job: &mut SearchJob, l: &mut Loaded<'_>, send: &impl Fn(Reply)) -
     let total = l.scanned.len();
     let started = Instant::now();
     let mut hits = Vec::new();
+    let mut found = PageNotes::default();
+    let mut geometry = Vec::new();
 
     while job.next_page < total && job.found < MAX_SEARCH_HITS && started.elapsed() < Duration::from_millis(30) {
+        // A page loaded for its text is scanned in the same load, so every
+        // hit's page geometry reaches the UI before the hit does.
+        if !l.text_cache.contains_key(&job.next_page) {
+            if let Some((notes, page_geometry)) = l.scan_page(job.next_page, true) {
+                found.highlights.extend(notes.highlights);
+                found.markups.extend(notes.markups);
+                geometry.extend(page_geometry.map(|g| (job.next_page, g)));
+            }
+        }
         {
             // From the cache after the first search, so a repeat search never
             // loads a page.
@@ -1144,6 +1166,9 @@ fn search_step(job: &mut SearchJob, l: &mut Loaded<'_>, send: &impl Fn(Reply)) -
         job.next_page += 1;
     }
 
+    if !found.highlights.is_empty() || !found.markups.is_empty() || !geometry.is_empty() {
+        send(Reply::Highlights { generation: l.generation, highlights: found.highlights, markups: found.markups, geometry, done: l.unscanned == 0 });
+    }
     let done = job.next_page >= total || job.found >= MAX_SEARCH_HITS;
     send(Reply::Search { generation: job.generation, id: job.id, searched: job.next_page, hits, done });
     done

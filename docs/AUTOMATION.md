@@ -91,10 +91,22 @@ whether their lazy read is complete.
 
 ### Reading text with positions
 
-Every box a read returns is a `PdfRect` in the same space the write commands accept
-(PDF points, unrotated user space, bottom-left origin, crop offsets included), rounded
-outward to 0.01 pt and clamped to the visible page once its geometry has loaded. Pass
-it straight back; do not convert it for the page's rotation.
+All boxes are `PdfRect`s in the space the write commands accept (PDF points, unrotated
+user space, bottom-left origin, crop offsets included). Never convert them for the
+page's rotation or a sheet's turns. Two kinds of box are returned:
+
+- **Placeable:** text line/word `bounds` and search-result `quads`. Each covers the
+  visible part of its text, lies inside the exact visible page, has positive size,
+  and is rounded outward to 0.01 pt only where that stays inside. `add_highlight`
+  accepts these unchanged (with the same page). Text partly outside the visible
+  page gets a box for its visible part only, which need not cover the whole string.
+- **Extents:** annotation `bounds` say where an annotation's geometry is (highlight
+  bands, a shape's box, a measurement's points, without strokes, markers or labels),
+  rounded outward. They may have zero width or height (a horizontal measurement)
+  and may lie off the page. They are locations, not highlight quads.
+
+Text wholly outside the visible page (crop box) is still returned so it can be read,
+marked `off_page: true` and with no `bounds`; such search results have empty `quads`.
 
 `read_text` takes `page` and these optional fields (omitting them keeps the old request):
 
@@ -106,39 +118,70 @@ it straight back; do not convert it for the page's rotation.
 | `limit` | `text`: default 20,000 characters, max 100,000. `lines`: default 200 lines; `words`: default 100 lines; max 1,000. |
 
 The response (`data.kind: "text"`) carries `text_layer` (`selectable` or `none`),
-`page_bounds` (the visible crop box, once known), `total` (characters or lines after the
-region filter), `offset` and `truncated`. When truncated it also has `next_offset` and
-a `note` saying to repeat the request with that offset. A page with no selectable text
-reports `text_layer: "none"`, omits `text`, and explains in `note` that it may be
-scanned or drawn as outlines; no OCR is performed. Blank pages inserted this session
-say so in the same way.
+`page_bounds` (the exact visible box: crop box within the media box), `total`
+(characters or lines after the region filter), `offset` and `truncated`. When
+truncated it also has `next_offset` and a `note`: repeat the request with the same
+page, detail and region and that offset. Offsets are valid only for the same document
+target. A page with no selectable text reports `text_layer: "none"`, omits `text`, and
+explains in `note` that it may be scanned or drawn as outlines; no OCR is performed.
+Blank pages inserted this session say so in the same way.
+
+Positioned reads (`lines`, `words` or a `region`) need the page's visible box. The
+worker reads it with the page's text, so the pending operation that loads text also
+loads it; `busy` means retry shortly.
+
+**Response budget.** Besides `limit`, a positioned response (`lines`/`words`, search
+results, annotations) stops at about 64 KiB of serialized items or 1,000 boxes,
+whichever comes first, and is then truncated with `next_offset`. Every page returns
+at least one item, so following `next_offset` always progresses. A run longer than 500
+glyphs continues as a new line, which bounds a single line. Grouping runs on the UI
+thread per request: about 3–4 ms for a synthetic 160,000-character page and 8–9 ms for
+400,000 characters in a release build. Very dense pages can therefore cost a frame per
+read; a cached index or background grouping is a possible follow-up.
 
 Line ids are `p{page}-l{n}`, numbered over the whole page in PDFium's text order, so
-they do not change with `region`, `detail` or paging. They are stable only for the same
-document target; re-read after any edit, undo or arrangement change. Nothing accepts a
-line id as input yet; use its `bounds` as a highlight quad.
+they do not change with `region`, `detail` or paging. A duplicated sheet has the same
+lines and boxes under its own page number. Ids are stable only for the same document
+target; re-read after any edit, undo or arrangement change. Nothing accepts a line id
+as input yet; use its `bounds` as a highlight quad.
 
-Grouping is deliberately simple, with no paragraph, column or table analysis. Lines
-follow PDFium's text order and split at its line breaks, at gaps wider than 1.5 glyph
-sizes, and where consecutive glyphs share neither a row nor a column. Words split at
-whitespace. Consequences: on rotated pages lines may arrive bottom-to-top or in another
-order than they read on screen; a label PDFium stores as separate runs can come back as
-several lines; tightly kerned labels a short distance apart can join; text at an
-angle gets an axis-aligned box that covers more than its glyphs. Erased text is
-excluded. Text outside the crop box is included, with bounds outside `page_bounds`.
+Lines are **approximate runs**, not layout analysis: no paragraphs, columns, table
+cells or title-block fields. They follow PDFium's text order and split at its line
+breaks, at gaps wider than 1.5 times the smaller glyph's size, and where a glyph leaves
+the run's direction: a run going across ends when a glyph leaves its row, a run going
+down when it leaves its column, and any glyph sharing neither starts a new run. Words
+split at whitespace. Consequences: on rotated pages lines may arrive bottom-to-top or
+in another order than they read on screen; a label PDFium stores as separate runs can
+come back as several lines; close labels can join; text at an angle gets an
+axis-aligned box covering more than its glyphs. Search finds matches with its own
+banding, so a match's quads need not line up with line boundaries. For precision, use
+word boxes or search quads rather than whole lines. Erased text is excluded.
 
-`search_results` gives each hit `quads` (one band per line of the match), and
-`list_annotations` gives each item `bounds`. So "find this label and highlight it" is
-`find`, `search_results`, then `add_highlight` with the hit's page and quads.
-`list_annotations` also accepts an optional one-based `page`, and a `region` (which
-requires `page`) keeping items whose bounds overlap it.
+`search_results` takes optional `offset` and `limit` (default 100, max 1,000) and
+reports `total`, `next_offset` and `truncated` beside `results`. Each result has
+`quads`, the visible part of each line of the match. So "find this label and
+highlight it" is `find`, `search_results`, then `add_highlight` with the result's
+`page` and `quads`. A result's `page` is the first sheet showing that file page, or
+`null` if no sheet shows it. Results are reported only while they match the document:
+after an erasure, undo of one, or a change of the find text, `search_results` answers
+`busy` until the search restarts; poll the new search or call `find` again.
+
+`list_annotations` takes an optional one-based `page`, a `region` (which requires
+`page`) keeping items whose bounds overlap it, and `offset`/`limit` (default 200, max
+1,000), with the same paging fields. Each item's `page` is the requested page when
+filtered (also for a sheet duplicating another), otherwise the first sheet showing it,
+or `null` when no sheet shows it.
 
 ### Asynchronous work and retries
 
 Open/save/read-text/search can return a pending operation ID. Poll `poll_operation`
 without a document target until `complete` or `failed`; read text/results afterwards.
 History retains 64 recent operations. A save is complete only after any structural
-reload finishes. Inspect after a timeout; a started operation may have completed.
+reload finishes. Open and save complete only after the document's layers and
+measurements have loaded: loading them advances the document target, so a target read
+after completion stays valid until something edits the document. If the user opened
+the file in the app instead, an early write can still meet `stale_document`; inspect
+again and retry. Inspect after a timeout; a started operation may have completed.
 Open refuses unsaved work rather than dismissing the app's discard dialog.
 Save As without overwrite uses a no-replace commit even if another process creates
 the destination after the initial check.
@@ -225,7 +268,8 @@ powershell -ExecutionPolicy Bypass -File packaging/make-msix.ps1
 
 `tests/control_live.rs` exercises actual authenticated HTTP, the live egui app/queue,
 PDF worker, text/search, positions from text lines and search hits round-tripping into
-highlights on a rotated page with an offset crop box, blank insertion, Unicode labels,
+highlights on a rotated page with an offset crop box, text and matches beyond a crop
+box that cuts through a line, blank insertion, Unicode labels,
 Save As, structural reload, file reopening, and the actual PowerShell demo runner. Library tests cover stale targets,
 queue bounds/expiry, revoked queued requests, credentials/origins, retries, operation
 failure, demo timing/readiness/cancellation, and experimental geometry/undo.

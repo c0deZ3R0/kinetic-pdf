@@ -55,19 +55,19 @@ pub fn build_pdf(pages: usize, highlights: &[Spec]) -> Vec<u8> {
 
 /// `build_pdf`, with page `i` given `/Rotate rotations[i]`.
 pub fn build_pdf_rotated(rotations: &[i32], highlights: &[Spec]) -> Vec<u8> {
-    build_pdf_cropped(rotations, None, highlights)
+    build_pdf_cropped(rotations, &vec![None; rotations.len()], highlights)
 }
 
-/// `build_pdf_rotated`, with every page given `/CropBox crop` when set: a
+/// `build_pdf_rotated`, with page `i` given `/CropBox crops[i]` when set: a
 /// visible box that does not start at the user-space origin.
-pub fn build_pdf_cropped(rotations: &[i32], crop: Option<[f32; 4]>, highlights: &[Spec]) -> Vec<u8> {
-    let crop = crop.map_or(String::new(), |[l, b, r, t]| format!(" /CropBox [{l} {b} {r} {t}]"));
+pub fn build_pdf_cropped(rotations: &[i32], crops: &[Option<[f32; 4]>], highlights: &[Spec]) -> Vec<u8> {
     let pages = rotations.len();
     let mut objects: Vec<(usize, String)> = Vec::new();
     let mut next = 4;
     let mut kids = Vec::new();
 
     for p in 0..pages {
+        let crop = crops[p].map_or(String::new(), |[l, b, r, t]| format!(" /CropBox [{l} {b} {r} {t}]"));
         let page_id = next;
         let contents_id = next + 1;
         next += 2;

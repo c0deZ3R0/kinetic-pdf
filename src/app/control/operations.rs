@@ -1,4 +1,12 @@
-//! Tracks completion from worker replies, rather than treating submission as success.
+//! Control operations - completion tracked from worker replies.
+//!
+//! An operation completes when the worker reports the work done, never on
+//! submission. Opening and saving also wait for the document's layers and
+//! measurements to load, since loading them advances the document target: a
+//! target read after the operation completes stays valid until something edits.
+//!
+//! PATH: src/app/control/operations.rs
+//! CONSUMED BY: src/app/control.rs (begin, poll_operation), src/app/mod.rs (observe_reply)
 use super::*;
 use api::{Operation, OperationStatus};
 use std::time::Instant;
@@ -113,6 +121,9 @@ impl App {
     pub(super) fn refresh_operations(&mut self) {
         let busy = self.lifecycle.status() != Status::Idle;
         let unavailable = self.lifecycle.status() == Status::Unavailable;
+        let settled = self.doc.as_ref().is_some_and(|d| {
+            d.generation == self.generation && matches!(d.measurements, MeasureRead::Ready | MeasureRead::Failed(_))
+        });
         for pending in &mut self.control.operations {
             if pending.operation.status != OperationStatus::Pending {
                 continue;
@@ -127,7 +138,10 @@ impl App {
                     },
                     "The app became unavailable or this search was replaced",
                 ));
-            } else if pending.done && (!matches!(pending.wait, Wait::Save) || !busy) {
+            } else if pending.done
+                && (!matches!(pending.wait, Wait::Save) || !busy)
+                && (matches!(pending.wait, Wait::Text(_) | Wait::Search(_)) || settled)
+            {
                 pending.operation.status = OperationStatus::Complete;
             } else if self.generation != pending.generation
                 && !(matches!(pending.wait, Wait::Save) && pending.done)
