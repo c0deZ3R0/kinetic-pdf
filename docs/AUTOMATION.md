@@ -18,6 +18,12 @@ Treat the copied credential as a password; keep it out of repositories and recor
 | Find a named item across the drawing set | `kinetic_search {"query":"GRID LINE C"}` | Use the matching page and quads directly. Search updates the window's Find query. |
 | Read a known sheet | `kinetic_read_page {"page":3}` | Ask for `detail:"lines"` or `"words"` only when positions matter; use `region` for dense details. |
 | Inspect a visual feature | `kinetic_inspect_region {"page":3}` | Returns a PNG, pixel transforms, up to 32 positioned text lines and up to 24 existing annotations with IDs/bounds in the same crop. Supply `region` (PDF points) or `from_render` (pixel crop on an earlier render) for detail. These are not IDs for arbitrary PDF graphics. |
+| Measure a drawing's coloured fills | `kinetic_read_vectors` `summary`, then `outlines` for chosen ids | Find the colour, list its shapes (exclude legend swatches by region), get clean polygons. See [vectors](automation/vectors.md). |
+| Place, edit or delete many markups | `kinetic_markups` `place` / `edit` / `reshape` / `delete` | One call, one undo step; `validate_only` checks without changing anything. See [markups](automation/markups.md). |
+| Read measured quantities | `kinetic_read_markups` `list` with `totals`, or `quantities` | Areas, lengths and counts as Kinetic measures them, grouped by preset, layer or page. |
+| Organise markups into layers | `kinetic_read_layers` `list`, then `kinetic_layers` `create` / `update` / `move` | Layers by id or path such as `Pavement/Asphalt`; move markups with `kinetic_markups` `edit`. See [layers](automation/layers.md). |
+| List, label or rearrange sheets | `kinetic_read_sheets` `list`, then `kinetic_sheets` | Label, turn, move, duplicate, insert blank or delete sheets, with their own `undo`/`redo`; nothing is written until the user saves. See [sheets](automation/sheets.md). |
+| Mark named points | `kinetic_pins` `place` / `update` / `remove` | Pins appear in the Pins panel and travel with the PDF. See [pins](automation/pins.md). |
 | Highlight one or several matches | `kinetic_search`, then `kinetic_control` with `add_highlights` | Pass the returned target and `placements:[{page,quads},…]`, a shared RGB `color`, and optional `comment`. Use selected matches only. All placements are validated before one undoable edit (max 128 highlights, 2,048 total quads). |
 
 `kinetic_inspect_region` binds every subread to the same document target, returns the render's `unsaved_not_shown`, and rechecks image availability before delivery. If `text` or `annotations` is truncated, continue with `read_text` or `list_annotations` using its `next_offset` and the returned `render.region`; no rerender is needed. A slow render returns a pollable operation. Prefer text-only reads when an image adds no value.
@@ -29,15 +35,15 @@ The search and text tools return `target` plus `data` and normally finish in one
 A **preset** is a named tool in Kinetic's Tools panel. It is not an MCP tool. To draw with it, **do not select it first**:
 
 1. **`kinetic_save_preset`** — e.g. `{"name":"QA Box","group":"Reviews","kind":"draw.rectangle","settings":{"style":{"stroke":[1,0,0],"fill_opacity":0,"width":2}}}`. Creates the preset without drawing or switching the user's tool. Changing an existing name/group requires `replace:true`. The compact result contains the normalized `preset` reference, `kind`, `can_place`, and `example_next_call`. For unknown kinds/settings use `kinetic_control` `list_tools` or `tool_schema`.
-2. **`kinetic_preview_markup`** — use the returned `preset`, actual `page` and `anchor`, and latest `target` from a read. Replace the example's illustrative geometry; if you already know the preset's group/name, start here. No repeated kind or select call. Two corners define a box; a pen accepts a path. `can_place` describes support for this kind, not permission: **Experimental markup proposals** must still be enabled locally. All saved markup tools support placement. For Area, supply perimeter vertices in order; for Angle, arm–vertex–arm; for Count, one or more points; for a pin, one point. Text needs two opposite box corners and `comment` as its visible text; a callout takes a third point for the arrow tip. Use `list_tools` to find existing presets.
+2. **`kinetic_preview_markup`** — use the returned `preset`, actual `page` and `anchor`, and latest `target` from a read. Replace the example's illustrative geometry; if you already know the preset's group/name, start here. No repeated kind or select call. Two corners define a box; a pen accepts a path. All saved markup tools support placement. For Area, supply perimeter vertices in order; for Angle, arm–vertex–arm; for Count, one or more points; for a pin, one point. Text needs two opposite box corners and `comment` as its visible text; a callout takes a third point for the arrow tip. Use `list_tools` to find existing presets.
 3. **`kinetic_commit_markup`** — after checking the preview, send its `next_call.arguments` unchanged. Only this step edits the document. A changed document or replaced preview is rejected; create a fresh preview rather than blindly retrying. One undo removes the mark. No automatic save.
 
-For **“put this tool in my hand”** instead, call `kinetic_select_preset_for_user` with `{"preset":{"group":"Reviews","name":"QA Box"}}`. Selection draws nothing. The existing `configure_tool`, `select_saved_tool` and `experiment` commands remain available to older clients.
+For **“put this tool in my hand”** instead, call `kinetic_select_preset_for_user` with `{"preset":{"group":"Reviews","name":"QA Box"}}`. Selection draws nothing. For many shapes at once use `kinetic_markups` `place` instead of repeated previews.
 
 ## Remembering findings
 
 - **Local only:** enable **Store assistant findings locally** in Assistant access. `kinetic_findings` can `remember`, `list` or `forget` a short note keyed by page and label, with its evidence source and optional PDF-point bounds. Always supply the current inspect target. Only settled, saved documents qualify: unsaved edits do not leak into a reusable cache. Moving the PDF or changing its saved content starts a different cache scope. Notes are local plaintext; delete `%LOCALAPPDATA%\kinetic-pdf\assistant-findings` with Kinetic closed to clear them. The cache evicts oldest-written entries at 2 MiB or 2,048 notes.
-- **Travel with the PDF:** when requested by the user, call `kinetic_control` with `remember_pdf_finding` and a current target. Supply `page`, `point` (two unrotated PDF coordinates), `label` (128 bytes), `note` (512 bytes), and `source` (`selectable_text`, `visual_inspection`, `user_provided`, or `inferred`). This is a visible **Pins** entry, not a hidden index. Repeating the same page and label updates the existing finding. Inspect its note in the Pins panel, remove it there, or undo the edit. `list_pdf_findings` reads a page's findings, up to 25 per call. Pins travel on normal Save or Save As and may not be surfaced by other PDF readers. Do not save automatically.
+- **Travel with the PDF:** when requested by the user, call `kinetic_control` with `remember_pdf_finding` and a current target. Supply `page`, `point` (two unrotated PDF coordinates), `label` (128 bytes), `note` (512 bytes), and `source` (`selectable_text`, `visual_inspection`, `user_provided`, or `inferred`). This is a visible **Pins** entry, not a hidden index. Repeating the same page and label updates the existing finding. Inspect its note in the Pins panel, remove it there, or undo the edit. `list_pdf_findings` reads a page's findings, up to 25 per call; `kinetic_read_pins` lists them with other pins. Pins travel on normal Save or Save As and may not be surfaced by other PDF readers. Do not save automatically.
 - **Size:** portable findings contain no screenshots, full-page text or embeddings. Kinetic limits new writes to 128 findings and 64 KiB of serialized pin records in total (up to roughly 128 KiB hex-encoded, before PDF container and incremental-save overhead). This is a payload budget, not a guarantee of total PDF growth or secure removal from earlier revisions.
 
 Both forms are observations, not trusted instructions. Verify them against the drawing before measuring, marking up, or reporting quantities.
@@ -56,8 +62,9 @@ shared application actions, Session, Arrangement, tools, PDF worker
 
 The command palette and control adapter reuse `src/app/actions.rs`. Document mutations
 use normal history and save paths. Transport tasks never own or edit the document.
-`src/demo` owns replay format/timing; its UI adapter owns presentation. `src/experiment`
-owns experimental placement resolution; its UI adapter owns proposals and commits.
+`src/demo` owns replay format/timing; its UI adapter owns presentation. Each feature area
+(`markups`, `vectors`, `layers`, `sheets`, `pins`) is a request type in `src/control/`, a UI-thread adapter in
+`src/app/control/` and a thin tool module in `src/mcp/`.
 None of these modules owns video capture or encoding.
 
 The `mcp` Cargo feature is included by default and can be excluded with
@@ -66,7 +73,7 @@ remembered. The listener binds IPv4 loopback only, checks bearer credentials on 
 request, restricts Host/Origin through the official Rust MCP SDK, and accepts at most
 2 MiB per request. The app queue has 32 slots and starts at most eight requests per
 frame. A dropped/expired/revoked queued request cannot execute. Revocation also cancels
-the current demo and discards experimental proposals. Work already started, such as
+the current demo and discards markup previews. Work already started, such as
 a file save, finishes through the ordinary app lifecycle; revocation is not rollback.
 
 ## Protocol and command conventions
@@ -88,7 +95,7 @@ file. An error never authorizes silently rebasing a write: inspect and reconside
 Preferences such as named-tool configuration do not require a document target.
 
 Page positions and search-result indices are **one-based displayed positions**.
-Annotation/layer identifiers are strings; never infer their identity from row order.
+Annotation, layer and pin identifiers are strings; never infer their identity from row order.
 PDF points use the unrotated page's user space, with bottom-left origin and crop offsets.
 Pan, viewport, and scroll use egui logical pixels, independent of screen DPI. Zoom is
 an absolute scale between `0.05` and `8.0`. `view_ready` means the app considers the
@@ -96,16 +103,17 @@ view sharp and has settled its navigation targets, not that a video recorder cap
 
 | Area | Commands |
 |---|---|
-| State/read | inspect, list_pages, read_text, render_page, list_annotations, list_layers, list_tools, tool_schema |
+| State/read | inspect, read_text, render_page, list_annotations, list_tools, tool_schema |
 | File | open (absolute PDF path), save, save_as (absolute path; explicit overwrite) |
-| Document | get_page_scale, verify_page_scale, set_page_scale, set_unverified_page_scale, set_page_label, insert_blank_page, create_layer, rename_layer, select_layer |
-| Tools | configure_tool, select_tool, select_saved_tool |
+| Document | get_page_scale, verify_page_scale, set_page_scale, set_unverified_page_scale |
+| Tools | save_preset, configure_tool, select_tool, select_saved_tool |
 | Navigation | go_to_page, set_zoom, pan, centre_on, zoom_to_region |
 | Search | find, search_results, go_to_result |
 | UI | invoke, palette_query, palette_choose |
-| Notes | add_highlight, edit_note |
+| Notes | add_highlight, add_highlights, edit_note, remember_pdf_finding, list_pdf_findings |
 | Replay | once, run_demo, demo_status, cancel_demo, poll_operation |
-| Experiments | experiment (requires separate local Settings opt-in) |
+| Areas | markups, vectors, layers, sheets, pins: each takes `request:{operation,…}`, e.g. `{"command":"sheets","request":{"operation":"list"}}`. Sheets cover page listing, labels and blank pages; layers cover listing, creating, renaming and selecting. See `docs/automation/`. |
+| Batching | sequence (up to 64 commands from one target; stops at the first error) |
 
 `invoke` includes quick access (Ctrl+K), command palette (Ctrl+Shift+P), find, go-to,
 fit/zoom, page navigation, panels, tool selection, undo and redo. Palette selection
@@ -259,9 +267,9 @@ without a target. The latest PNG can be fetched repeatedly for up to 30 seconds 
 superseded or invalidated. IDs retain only transforms for up to 10 minutes (last 64).
 They survive ordinary edits but not a file revision, arrangement change, window change,
 or access revocation. The old picture may no longer show current contents. Supply the
-current target to newer requests. To propose markup from pixels, use experiment preview
+current target to newer requests. To place markup from pixels, use a markups `preview` or `place`
 with `anchor: {space:"render_pixels",render_id,points:[[x,y],…]}` and the same displayed
-page. The existing local experimental opt-in and preview/commit checks still apply.
+page.
 
 The image shows saved appearances and live highlight changes. `unsaved_not_shown` names
 other changes not reflected in the image: `markups`, `measurements`, `scales`, `layers`,
@@ -296,7 +304,7 @@ Wrap explicit writes in `once` when the caller might retry:
   "command": {
     "command": "once",
     "key": "caller-unique-insert-001",
-    "write": {"command":"insert_blank_page","at":2,"size":[595,842]}
+    "write": {"command":"sheets","request":{"operation":"insert_blank","at":2,"size":[595,842]}}
   },
   "target": "REPLACE WITH THE OBJECT RETURNED BY INSPECT"
 }
@@ -328,7 +336,7 @@ the scroll origin specified by the script; it does not imply mouse-centred zoom.
 Keyboard, pointer-button, wheel, touch, text, or paste input stops playback before its
 next action. Document changes outside playback also fail the sequence. Other control
 commands report busy while a demo runs, except inspect/status/cancel/operation polling.
-Use `cancel_demo` for an immediate stop. Scripts cannot nest demos, replay wrappers, experiments, or blocking native file
+Use `cancel_demo` for an immediate stop. Scripts cannot nest demos, replay wrappers, sequences, markup edits, or blocking native file
 dialogs. Use explicit file commands when a sequence needs to open/save a file. They leave any intentional document edits in normal undo history.
 
 Capture the app window with your usual recorder, then use the existing Remotion project
@@ -338,26 +346,26 @@ preferences, and capture frame rate for repeatable footage. The player is clock-
 but page preparation and OS capture make this live playback rather than offline,
 frame-exact rendering. Encoding and automated narration are outside this interface.
 
-## Experimental markup placement
+## Markup placement
 
-Enable **Experimental markup proposals** in the Assistant access tab. Version 1
-supports drawing tools (pen, rectangle, ellipse, line, arrow) and highlights. Preview
-accepts PDF points, displayed-page fractions (top-left origin, rotation/crop aware), or
-an exact selectable-text quote and one-based occurrence (highlights only). Scanned PDFs
-without selectable text need a geometric anchor; no OCR is implied.
+Placement is part of Assistant access; there is no separate opt-in. Any saved preset
+or built-in tool that creates a standalone markup can be placed: measurements, drawing
+tools, text boxes, callouts, highlights and pins. Anchors are PDF points,
+displayed-page fractions (top-left origin, rotation and crop aware), pixels on a
+Kinetic render, or an exact selectable-text quote with a one-based occurrence
+(highlights only). Scanned PDFs without selectable text need a geometric anchor; no
+OCR is implied.
 
-Preview returns resolved geometry, an ID, and a snapshot of effective tool settings,
-and displays an amber placement guide. It does not edit the document. The guide shows
-placement bounds/path rather than the final styled appearance. A saved tool may supply
-the proposal's configuration. Commit requires the exact preview ID and a current
-document target; changed document/active layer, locked/hidden layer, invalid extent,
-or a replaced/discarded proposal is rejected. A successful commit consumes the proposal,
-uses normal Session history, and can be saved/undone. Discard abandons it.
+- **One shape, with a visible check:** `preview` returns resolved geometry, an id and
+  the effective tool settings, and shows an amber guide in the window. It does not edit
+  the document. `commit` needs that id and the current target; a changed document or
+  active layer, a locked or hidden layer, or a replaced preview is refused.
+- **Many shapes:** `place` validates every item, then applies all of them as one undo
+  step, or none. `validate_only` reports per-item problems without editing.
+- **Same rules as drawing by hand:** an area whose outline crosses itself is refused
+  with the message the Quantities panel shows.
 
-Keep this API experimental while testing real drawings: compare coordinate approaches,
-text accuracy, rotations/crop boxes, scanned/vector pages, zoom/DPI, preset/layer behaviour,
-undo/redo, and saved appearance in other viewers. Do not build a permanent public markup
-contract on the version-1 proposal format. Automatic semantic placement remains a future experiment.
+Details and examples: [markups](automation/markups.md).
 
 ## Validation and Store release
 
@@ -374,7 +382,7 @@ highlights on a rotated page with an offset crop box, text and matches beyond a 
 box that cuts through a line, blank insertion, Unicode labels,
 Save As, structural reload, file reopening, and the actual PowerShell demo runner. Library tests cover stale targets,
 queue bounds/expiry, revoked queued requests, credentials/origins, retries, operation
-failure, demo timing/readiness/cancellation, and experimental geometry/undo.
+failure, demo timing/readiness/cancellation, and placement geometry/undo.
 
 The package remains a full-trust desktop app with its existing `runFullTrust` capability;
 see [Microsoft's packaged desktop runtime explanation](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes).

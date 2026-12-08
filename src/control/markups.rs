@@ -35,7 +35,7 @@ pub enum Request {
     /// List measurements, drawn shapes and text boxes with their quantities, in
     /// pages of `limit` items (default 100, max 500, and a 64 KiB response budget).
     /// Highlights and drawings imported from other programs are listed by
-    /// `list_annotations`; pins by `list_pdf_findings`.
+    /// `list_annotations`; pins by the pins area's `list`.
     List {
         /// One-based displayed page; omit for every page.
         #[serde(default)]
@@ -43,7 +43,7 @@ pub enum Request {
         /// Requires `page`: only items whose extent overlaps this rectangle.
         #[serde(default)]
         region: Option<PdfRect>,
-        /// Layer id or path, as `list_layers` gives them.
+        /// Layer id or path, as the layers area's `list` gives them.
         #[serde(default)]
         layer: Option<String>,
         /// Item kinds such as `area`, `count`, `rectangle`, or tool kinds such as

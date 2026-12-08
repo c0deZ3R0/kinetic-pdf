@@ -280,7 +280,7 @@ impl App {
             C::Sequence { .. } => unreachable!("sequences are unrolled before dispatch"),
             C::Markups { request } => data = Some(self.control_markups(request)?),
             C::Vectors { request } => data = Some(self.control_vectors(request)?),
-            C::Layers { request } => data = Some(self.control_layers_area(request)?),
+            C::Layers { request } => data = Some(self.control_layers(request)?),
             C::Sheets { request } => data = Some(self.control_sheets(request)?),
             C::Pins { request } => data = Some(self.control_pins(request)?),
             C::RememberPdfFinding { page, point, label, note, source } => {
@@ -329,29 +329,6 @@ impl App {
                 self.control_idle()?;
                 self.control_page(page)?;
                 self.go_to_page(page as usize - 1);
-            }
-            C::ListPages => {
-                let doc = self.control_document()?;
-                data = Some(api::Data::Pages(
-                    doc.arrange
-                        .sheets()
-                        .iter()
-                        .enumerate()
-                        .map(|(position, sheet)| api::Page {
-                            position: position + 1,
-                            file_page: sheet.page() + 1,
-                            label: doc
-                                .session
-                                .page_labels()
-                                .get(sheet.page())
-                                .cloned()
-                                .flatten(),
-                            size: arrange::sheet_size(doc, position)
-                                .map_or([0.0, 0.0], |s| [s.x, s.y]),
-                            turns: sheet.turns(),
-                        })
-                        .collect(),
-                ));
             }
             C::Open { path } => {
                 self.control_idle()?;
@@ -430,71 +407,12 @@ impl App {
             } => {
                 data = Some(self.control_annotations(page, region, offset, limit)?);
             }
-            C::ListLayers => {
-                self.want_measurements();
-                data = Some(self.control_layers()?);
-            }
-            C::CreateLayer { name } => {
-                checked_name(&name)?;
-                self.control_measurements()?;
-                let doc = self.doc.as_mut().unwrap();
-                let (command, id) = crate::layering::add(&doc.session, &name);
-                doc.session.apply(command);
-                data = Some(api::Data::Identifiers(vec![id.to_nm()]));
-            }
-            C::RenameLayer { id, name } => {
-                checked_name(&name)?;
-                self.control_measurements()?;
-                let id = self.control_layer(&id)?;
-                let doc = self.doc.as_mut().unwrap();
-                let mut layers = doc.session.layers().clone();
-                if !layers.rename(id, &name) {
-                    return Err(invalid("Layer cannot be renamed to that name"));
-                }
-                doc.session.apply(Command::SetLayers(layers));
-            }
-            C::SelectLayer { id } => {
-                self.control_measurements()?;
-                let id = self.control_layer(&id)?;
-                self.doc.as_mut().unwrap().session.set_active_layer(id);
-            }
             C::GetPageScale { page } => data = Some(self.control_get_scale(page)?),
             C::VerifyPageScale { page, calibration, checks, tolerance_percent } => {
                 data = Some(self.control_verify_scale(page, calibration, checks, tolerance_percent)?);
             }
             C::SetPageScale { page, verification_id } => data = Some(self.control_set_scale(page, &verification_id)?),
             C::SetUnverifiedPageScale { page, horizontal, vertical } => data = Some(self.control_set_printed_scale(page, horizontal, vertical)?),
-            C::SetPageLabel { page, label } => {
-                self.control_editable()?;
-                let sheet = self.control_page(page)?;
-                if let Some(label) = &label {
-                    if label.len() > 1024 {
-                        return Err(invalid("Page label is too long"));
-                    }
-                }
-                let doc = self.doc.as_mut().unwrap();
-                let file_page = doc.sheet_page(sheet).unwrap();
-                let mut labels = doc.session.page_labels().to_vec();
-                labels.resize(doc.sizes.len(), None);
-                labels[file_page] = label;
-                doc.session.apply(Command::SetPageLabels(labels));
-            }
-            C::InsertBlankPage { at, size } => {
-                self.control_editable()?;
-                if at == 0
-                    || at as usize > self.control_document()?.arrange.len() + 1
-                    || size
-                        .iter()
-                        .any(|v| !v.is_finite() || !(1.0..=14400.0).contains(v))
-                {
-                    return Err(invalid(
-                        "Invalid insertion position or page size in PDF points",
-                    ));
-                }
-                self.sheets_mut(|a| {
-                    a.insert_blank(at as usize - 1, size);
-                });
-            }
             C::ListTools => data = Some(self.control_tools()),
             C::ToolSchema => {
                 data = Some(api::Data::ToolSchema(
@@ -714,24 +632,6 @@ impl App {
         }
         Ok(id)
     }
-    fn control_layers(&self) -> std::result::Result<api::Data, Error> {
-        let doc = self.control_document()?;
-        Ok(api::Data::Layers(
-            doc.session
-                .layers()
-                .layers()
-                .iter()
-                .map(|l| api::Layer {
-                    id: l.id.to_nm(),
-                    name: l.name.clone(),
-                    path: doc.session.layers().path(l.id),
-                    visible: l.visible,
-                    locked: l.locked,
-                    active: doc.session.active_layer() == l.id,
-                })
-                .collect(),
-        ))
-    }
 }
 
 fn invalid(message: impl Into<String>) -> Error {
@@ -769,7 +669,7 @@ fn requires_target(command: &api::Command) -> bool {
         api::Command::Vectors { request } => return request.mutates(),
         api::Command::Layers { request } => return request.mutates(),
         api::Command::Sheets { request } => return request.mutates(),
-        api::Command::Pins { request } => return request.mutates(),
+        api::Command::Pins { request } => return request.requires_target(),
         _ => {}
     }
     matches!(
@@ -777,14 +677,9 @@ fn requires_target(command: &api::Command) -> bool {
         api::Command::RememberPdfFinding { .. } | api::Command::ListPdfFindings { .. } | api::Command::RenderPage { .. }
             | api::Command::Save
             | api::Command::SaveAs { .. }
-            | api::Command::CreateLayer { .. }
-            | api::Command::RenameLayer { .. }
-            | api::Command::SelectLayer { .. }
             | api::Command::VerifyPageScale { .. }
             | api::Command::SetPageScale { .. }
             | api::Command::SetUnverifiedPageScale { .. }
-            | api::Command::SetPageLabel { .. }
-            | api::Command::InsertBlankPage { .. }
             | api::Command::AddHighlights { .. }
             | api::Command::AddHighlight { .. }
             | api::Command::EditNote { .. }
@@ -806,10 +701,7 @@ mod tests {
         let request = api::Request {
             command: api::Command::Once {
                 key: "insert-1".into(),
-                write: Box::new(api::Command::InsertBlankPage {
-                    at: 2,
-                    size: [300.0, 400.0],
-                }),
+                write: Box::new(blank(2)),
             },
             target: target.clone(),
         };
@@ -820,10 +712,7 @@ mod tests {
         let conflict = api::Request {
             command: api::Command::Once {
                 key: "insert-1".into(),
-                write: Box::new(api::Command::InsertBlankPage {
-                    at: 3,
-                    size: [300.0, 400.0],
-                }),
+                write: Box::new(blank(3)),
             },
             target,
         };
@@ -838,9 +727,7 @@ mod tests {
         let (mut app, _) = app_with_a_document();
         let command = api::Command::Once {
             key: "layer-1".into(),
-            write: Box::new(api::Command::CreateLayer {
-                name: "Walls".into(),
-            }),
+            write: Box::new(create_layer("Walls")),
         };
         assert_eq!(
             run(&mut app, command.clone()).unwrap_err().code,
@@ -853,10 +740,7 @@ mod tests {
                 &mut app,
                 api::Command::Once {
                     key: format!("label-{i}"),
-                    write: Box::new(api::Command::SetPageLabel {
-                        page: 1,
-                        label: Some(i.to_string()),
-                    }),
+                    write: Box::new(label(1, Some(&i.to_string()))),
                 },
             )
             .unwrap();
@@ -916,13 +800,26 @@ mod tests {
         })
     }
 
+    fn label(page: u32, label: Option<&str>) -> api::Command {
+        api::Command::Sheets { request: api::sheets::Request::SetLabel { page, label: label.map(Into::into) } }
+    }
+    fn blank(at: u32) -> api::Command {
+        api::Command::Sheets { request: api::sheets::Request::InsertBlank { at, size: [300.0, 400.0] } }
+    }
+    fn list_sheets() -> api::Command {
+        api::Command::Sheets { request: api::sheets::Request::List { offset: 0, limit: None } }
+    }
+    fn create_layer(name: &str) -> api::Command {
+        api::Command::Layers { request: api::layers::Request::Create { name: name.into(), parent: None, select: false } }
+    }
+
     #[test]
     fn signature_protected_documents_refuse_writes_but_stay_readable() {
         let (mut app, _) = app_with_a_document();
         app.doc.as_mut().unwrap().session.set_signature_discovery(crate::domain::SignatureDiscovery::Present { count: 1 });
         let blocked = [
-            api::Command::SetPageLabel { page: 1, label: Some("Test".into()) },
-            api::Command::InsertBlankPage { at: 1, size: [300.0, 400.0] },
+            label(1, Some("Test")),
+            blank(1),
             api::Command::Save,
         ];
         for command in blocked {
@@ -931,7 +828,7 @@ mod tests {
         let doc = app.doc.as_ref().unwrap();
         assert!(!doc.session.is_dirty() && !doc.arrange.can_undo());
         assert!(matches!(app.lifecycle.status(), Status::Idle));
-        run(&mut app, api::Command::ListPages).unwrap();
+        run(&mut app, list_sheets()).unwrap();
         run(&mut app, api::Command::GoToPage { page: 1 }).unwrap();
     }
 
@@ -939,12 +836,12 @@ mod tests {
     fn a_sequence_threads_targets_and_stops_at_the_first_error() {
         let (mut app, _) = app_with_a_document();
         app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
-        let label = |page, text: &str| api::Command::SetPageLabel { page, label: Some(text.into()) };
+        let label = |page, text: &str| label(page, Some(text));
         // Two edits from one starting target: without threading the second would be stale.
-        let done = run(&mut app, api::Command::Sequence { steps: vec![label(1, "A-100"), label(2, "A-101"), api::Command::ListPages] }).unwrap();
+        let done = run(&mut app, api::Command::Sequence { steps: vec![label(1, "A-100"), label(2, "A-101"), list_sheets()] }).unwrap();
         let Some(api::Data::Sequence { completed, results, error }) = done.data else { panic!("missing sequence") };
         assert_eq!((completed, results.len()), (3, 3));
-        assert!(error.is_none() && matches!(results[2], Some(api::Data::Pages(_))));
+        assert!(error.is_none() && matches!(results[2], Some(api::Data::Sheets(api::sheets::Reply::Listed { .. }))));
         assert_eq!(app.doc.as_ref().unwrap().session.page_labels()[1].as_deref(), Some("A-101"));
         assert_eq!(done.state.document, app.control_state().document);
         // A failing step keeps earlier steps and skips later ones.
@@ -955,9 +852,9 @@ mod tests {
         let labels = app.doc.as_ref().unwrap().session.page_labels();
         assert_eq!((labels[0].as_deref(), labels[1].as_deref()), (Some("B-1"), Some("A-101")));
         // Guards: a target is required, and wrappers cannot nest.
-        let no_target = app.execute_control(api::Request { command: api::Command::Sequence { steps: vec![api::Command::ListPages] }, target: None });
+        let no_target = app.execute_control(api::Request { command: api::Command::Sequence { steps: vec![list_sheets()] }, target: None });
         assert_eq!(no_target.unwrap_err().code, ErrorCode::InvalidParameters);
-        let nested = run(&mut app, api::Command::Sequence { steps: vec![api::Command::Sequence { steps: vec![api::Command::ListPages] }] });
+        let nested = run(&mut app, api::Command::Sequence { steps: vec![api::Command::Sequence { steps: vec![list_sheets()] }] });
         assert_eq!(nested.unwrap_err().code, ErrorCode::InvalidParameters);
     }
 
@@ -966,26 +863,13 @@ mod tests {
         let (mut app, _) = app_with_a_document();
         app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
         let old = app.control_state().document;
-        run(
-            &mut app,
-            api::Command::SetPageLabel {
-                page: 2,
-                label: Some("A-101".into()),
-            },
-        )
-        .unwrap();
+        run(&mut app, label(2, Some("A-101"))).unwrap();
         assert_eq!(
             app.doc.as_ref().unwrap().session.page_labels()[1].as_deref(),
             Some("A-101")
         );
         assert!(app.has_unsaved_work());
-        let stale = app.execute_control(api::Request {
-            command: api::Command::SetPageLabel {
-                page: 2,
-                label: None,
-            },
-            target: old,
-        });
+        let stale = app.execute_control(api::Request { command: label(2, None), target: old });
         assert_eq!(stale.unwrap_err().code, ErrorCode::StaleDocument);
         run(
             &mut app,
@@ -1003,25 +887,13 @@ mod tests {
             },
         )
         .unwrap();
-        let layer = run(
-            &mut app,
-            api::Command::CreateLayer {
-                name: "Walls".into(),
-            },
-        )
-        .unwrap();
-        let Some(api::Data::Identifiers(ids)) = layer.data else {
+        let layer = run(&mut app, create_layer("Walls")).unwrap();
+        let Some(api::Data::Layers(api::layers::Reply::Created { id })) = layer.data else {
             panic!("missing layer ID")
         };
-        run(
-            &mut app,
-            api::Command::RenameLayer {
-                id: ids[0].clone(),
-                name: "Structure".into(),
-            },
-        )
-        .unwrap();
-        run(&mut app, api::Command::SelectLayer { id: ids[0].clone() }).unwrap();
+        let rename = api::layers::Request::Update { layer: id.clone(), name: Some("Structure".into()), visible: None, locked: None, colour: None, clear_colour: false };
+        run(&mut app, api::Command::Layers { request: rename }).unwrap();
+        run(&mut app, api::Command::Layers { request: api::layers::Request::Select { layer: id } }).unwrap();
         assert_eq!(
             app.doc
                 .as_ref()
@@ -1031,14 +903,7 @@ mod tests {
                 .name(app.doc.as_ref().unwrap().session.active_layer()),
             "Structure"
         );
-        run(
-            &mut app,
-            api::Command::InsertBlankPage {
-                at: 2,
-                size: [300.0, 400.0],
-            },
-        )
-        .unwrap();
+        run(&mut app, blank(2)).unwrap();
         assert_eq!(app.doc.as_ref().unwrap().arrange.len(), 4);
         assert_eq!(
             arrange::sheet_size(app.doc.as_ref().unwrap(), 1),
@@ -1196,14 +1061,7 @@ mod tests {
         app.tx = tx;
         let (replies, rx) = std::sync::mpsc::channel();
         app.rx = rx;
-        run(
-            &mut app,
-            api::Command::SetPageLabel {
-                page: 1,
-                label: Some("Test".into()),
-            },
-        )
-        .unwrap();
+        run(&mut app, label(1, Some("Test"))).unwrap();
         let operation = run(&mut app, api::Command::Save)
             .unwrap()
             .operation

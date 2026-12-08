@@ -80,7 +80,7 @@ Filters, all optional:
 Use `offset` and `limit` to page through results. The default page size is 100
 shapes; the maximum is 500. Continue from `paging.next_offset`.
 
-## Clean outlines: `outlines`
+## Outlines: `outlines`
 
 ```json
 {"request": {"operation": "outlines", "page": 3, "ids": ["v12-3fa9c01e", "v14-3fa9c01e"]}}
@@ -88,7 +88,7 @@ shapes; the maximum is 500. Continue from `paging.next_offset`.
 
 This returns simple, non-crossing polygons for up to 64 ids. Each polygon has an
 anticlockwise `outer` ring and clockwise `holes`, valid as an area markup's
-outline and cutouts.
+outline and cutouts. Each outline names the shapes it covers in `ids`.
 
 **How shapes are cleaned:**
 
@@ -97,19 +97,47 @@ outline and cutouts.
 - Repeated points, moves that go nowhere and spikes doubling back are removed.
 - Self-crossing rings are split; resulting pieces under 0.1 pt² are dropped.
 
+### What shows, and merged areas: `options`
+
+```json
+{"request": {"operation": "outlines", "page": 3, "ids": ["v12-3fa9c01e", "v14-3fa9c01e"],
+  "options": {"subtract_above": true, "union": true,
+              "subtract_colours": [{"hex": "#808080"}]}}}
+```
+
+- `subtract_above`: takes away fills painted later than each shape where they
+  cover it. For example, a footpath less the driveways drawn over it, even when
+  they share edges exactly. Strokes are never taken away.
+- `subtract_colours`: with `subtract_above`, take away only fills in these
+  colours (up to 8). Each entry is a colour filter, so `opacity` tells the same
+  colour at different opacities apart.
+- `union`: merge every id into one outline, so touching shapes of one material
+  become one polygon. It also resolves a single shape whose own rings overlap.
+  With `union`, leave `offset` at 0.
+
+Each outline takes away at most 2,000 fills and combines at most 200,000 points.
+Over either limit, it gets an `error` asking you to narrow `subtract_colours` or
+outline fewer shapes.
+
 **Areas reported:**
 
-- `painted_area_pt2`: the area as drawn.
-- `area_pt2`: the area after cleaning.
-- `area_m2`: the cleaned area in square metres, where scaled.
+- `painted_area_pt2`: the area as drawn, summed over `ids`.
+- `before_pt2`: when combining, the area of the merged shapes before anything
+  was taken away.
+- `subtracted_pt2`: when combining, the area fills painted on top took away.
+- `subtracted_ids`: up to 50 of the fills whose bounds overlap and were taken
+  away. `subtracted_count` says how many there were in all.
+- `area_pt2`: the final area. `area_m2`: the same in square metres, where
+  scaled (a union uses the scale at its first shape).
 - `repairs`: counts of what was changed.
 
-**Per-shape errors:** a shape that cannot become polygons gets an `error`
+**Per-outline errors:** an outline that cannot become polygons gets an `error`
 instead. This happens when:
 
 - a stroke-only path is not closed;
-- separate rings overlap and would need a union;
-- a ring runs back along itself.
+- separate rings overlap without `union`;
+- a ring runs back along itself;
+- fills painted on top cover all of it.
 
 A reply stops at `max_points` points (default 5,000; maximum 50,000). Continue
 from `next_offset`, an index into `ids`.
@@ -119,9 +147,9 @@ from `next_offset`, an index into `ids`.
 - **Ids:** shape ids belong to one sheet of one file revision. After a save,
   or when using another sheet, list again. An old id is refused with
   `stale_document`, not matched to a different shape.
-- **Painting order:** a later fill drawn over an earlier one (for example, a
-  driveway over a footpath) is not subtracted. Compare `order` and `bounds` to
-  see what overlaps.
+- **Painting order:** `list` and `summary` give each fill's area as drawn, even
+  where a later fill covers it. Use `outlines` with `subtract_above` for what
+  shows.
 - **Unsaved erasures:** a sheet with an unsaved erasure is refused with
   `unavailable` until saved. Its file content still holds what was erased.
 - **Large pages:** a page is read up to 200,000 paths or 4,000,000 points.

@@ -76,8 +76,8 @@ only when you choose to copy connection settings. Kinetic PDF does not log or
 save it. Your clipboard or client configuration may retain the copy. Disabling
 access or closing the window revokes the credential and prevents queued work
 from starting. An operation already started may finish. Enabling access again
-generates a new credential. Experimental markup proposals require a separate
-Settings choice. Demo playback uses the same local application commands and
+generates a new credential. A connected client can add, change and remove
+markups and measurements; changes stay unsaved until the file is saved. Demo playback uses the same local application commands and
 does not record or upload video; a recorder you choose governs any recording.
 
 ## Children

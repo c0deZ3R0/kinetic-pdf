@@ -58,12 +58,8 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
             | Command::SavePreset(_)
             | Command::ConfigureTool { .. }
             | Command::RememberPdfFinding { .. }
-            | Command::CreateLayer { .. }
-            | Command::RenameLayer { .. }
             | Command::SetPageScale { .. }
             | Command::SetUnverifiedPageScale { .. }
-            | Command::SetPageLabel { .. }
-            | Command::InsertBlankPage { .. }
             | Command::AddHighlights { .. }
             | Command::AddHighlight { .. }
             | Command::EditNote { .. }

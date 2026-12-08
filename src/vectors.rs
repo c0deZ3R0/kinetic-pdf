@@ -10,6 +10,8 @@
 //!
 //! Shape ids carry a tag for the revision and page, so an id read from one
 //! revision or page is refused on another rather than naming a different shape.
+//! Outlines are cleaned, or combined: unioned, less the fills painted over
+//! them (`outlines`, `Combine`).
 //!
 //! PATH: src/vectors.rs
 //! CONSUMED BY: src/document.rs (a cache per revision), src/app/control/vectors.rs
@@ -22,7 +24,7 @@ use std::time::Duration;
 
 use gpu_lines::{lopdf, Limits, PagePaths, PaintedPath, Rule};
 use markup_model::geom::{self, Pt, Rect};
-use markup_model::outline::{self, CleanError, CleanOptions, Cleaned, FillRule, Subpath};
+use markup_model::outline::{self, CleanError, CleanOptions, Cleaned, FillRule, Part, Region, Subpath};
 
 /// Curves are flattened to within this many points.
 pub const FLATTEN_TOLERANCE: f32 = 0.05;
@@ -83,13 +85,23 @@ impl Shape {
     /// Its outline cleaned into simple polygons. A fill is cleaned by its
     /// fill rule; a shape that is only stroked needs every subpath closed.
     pub fn outline(&self) -> Result<Cleaned, CleanError> {
-        let subpaths: Vec<Subpath> = self.path.subpaths.iter().map(|s| Subpath { points: points_of(&s.points), closed: s.closed }).collect();
-        let (rule, must_close) = match &self.path.fill {
+        let (rule, must_close) = self.rule();
+        outline::clean(&self.subpaths(), rule, must_close, CleanOptions::default())
+    }
+
+    /// Its subpaths in model points.
+    fn subpaths(&self) -> Vec<Subpath> {
+        self.path.subpaths.iter().map(|s| Subpath { points: points_of(&s.points), closed: s.closed }).collect()
+    }
+
+    /// The rule its area is filled by, and whether its subpaths must be
+    /// closed to bound one: a shape that is only stroked isn't filled at all.
+    fn rule(&self) -> (FillRule, bool) {
+        match &self.path.fill {
             Some(fill) if fill.rule == Rule::EvenOdd => (FillRule::EvenOdd, false),
             Some(_) => (FillRule::NonZero, false),
             None => (FillRule::NonZero, true),
-        };
-        outline::clean(&subpaths, rule, must_close, CleanOptions::default())
+        }
     }
 }
 
@@ -137,20 +149,113 @@ fn bounds_of(path: &PaintedPath) -> Rect {
     bounds.unwrap_or_else(|| Rect::from_corners(Pt::default(), Pt::default()))
 }
 
-/// One shape's outline, for placing an area from it.
-#[derive(Debug)]
-pub struct ShapeOutline {
-    pub order: usize,
-    /// The area painted as drawn, before cleaning.
-    pub painted_area: Option<f64>,
-    pub cleaned: Result<Cleaned, CleanError>,
+/// Fills that may be subtracted from one outline, at most: more is refused
+/// rather than left to run long.
+pub const MOST_CUTTERS: usize = 2_000;
+
+/// How outlines are combined beyond cleaning.
+pub struct Combine<'f> {
+    /// Merge every chosen shape into one outline.
+    pub union: bool,
+    /// Take away fills painted later than each shape where they overlap it.
+    pub subtract_above: bool,
+    /// Take away fills painted earlier, too: where a translucent shape lies
+    /// over another item that is measured on its own.
+    pub subtract_below: bool,
+    /// Which of those fills may be taken away. The chosen shapes never are.
+    pub subtracts: &'f dyn Fn(&Shape) -> bool,
 }
 
-/// The cleaned outlines of shapes `orders` of `page`; `None` for an order
-/// the page doesn't have.
-pub fn outlines(page: &PageVectors, orders: &[usize]) -> Vec<Option<ShapeOutline>> {
-    let outline_of = |shape: &Shape| ShapeOutline { order: shape.order, painted_area: shape.painted_area(), cleaned: shape.outline() };
-    orders.iter().map(|&order| page.shape(order).map(outline_of)).collect()
+/// What subtraction took away.
+#[derive(Debug, PartialEq)]
+pub struct Subtraction {
+    /// The area before anything was taken away, in square points.
+    pub before: f64,
+    pub subtracted: f64,
+    /// The shapes taken away, by painting order.
+    pub by: Vec<usize>,
+}
+
+/// The outline of one shape, or of several unioned, for placing an area.
+#[derive(Debug)]
+pub struct ShapeOutline {
+    /// The shapes outlined, by painting order.
+    pub orders: Vec<usize>,
+    /// The area painted as drawn, before cleaning: the shapes' sum.
+    pub painted_area: Option<f64>,
+    pub cleaned: Result<Cleaned, CleanError>,
+    /// Present when shapes were combined (`Combine`).
+    pub subtraction: Option<Subtraction>,
+}
+
+/// The outlines of shapes `orders` of `page`, cleaned, or combined as
+/// `combine` says. Orders the page doesn't have are skipped.
+pub fn outlines(page: &PageVectors, orders: &[usize], combine: Option<&Combine>) -> Vec<ShapeOutline> {
+    let shapes: Vec<&Shape> = orders.iter().filter_map(|&order| page.shape(order)).collect();
+    let Some(combine) = combine else {
+        return shapes.iter().map(|shape| outline_alone(shape)).collect();
+    };
+    if combine.union {
+        vec![combined(page, &shapes, combine)]
+    } else {
+        shapes.iter().map(|&shape| combined(page, &[shape], combine)).collect()
+    }
+}
+
+fn outline_alone(shape: &Shape) -> ShapeOutline {
+    ShapeOutline { orders: vec![shape.order], painted_area: shape.painted_area(), cleaned: shape.outline(), subtraction: None }
+}
+
+/// `shapes` unioned, each less the fills `combine` takes from it.
+fn combined(page: &PageVectors, shapes: &[&Shape], combine: &Combine) -> ShapeOutline {
+    let orders: Vec<usize> = shapes.iter().map(|s| s.order).collect();
+    let painted: Option<f64> = shapes.iter().map(|s| s.painted_area()).sum();
+    let failed = |why| ShapeOutline { orders: orders.clone(), painted_area: painted, cleaned: Err(why), subtraction: None };
+    let cutters: Vec<Vec<&Shape>> = shapes.iter().map(|shape| cutters_of(page, shape, &orders, combine)).collect();
+    let mut by: Vec<usize> = cutters.iter().flatten().map(|s| s.order).collect();
+    by.sort_unstable();
+    by.dedup();
+    if by.len() > MOST_CUTTERS {
+        return failed(CleanError::TooManyPoints);
+    }
+    // The subpaths in model points, held here: regions borrow them.
+    let held: Vec<Vec<Subpath>> = shapes.iter().map(|s| s.subpaths()).collect();
+    let held_cutters: Vec<Vec<Vec<Subpath>>> = cutters.iter().map(|cut| cut.iter().map(|s| s.subpaths()).collect()).collect();
+    let mut parts = Vec::with_capacity(shapes.len());
+    for (at, shape) in shapes.iter().enumerate() {
+        let cut = cutters[at].iter().zip(&held_cutters[at]).map(|(cutter, subpaths)| region(cutter, subpaths));
+        parts.push(Part { shape: region(shape, &held[at]), cutters: cut.collect() });
+    }
+    match outline::combine(&parts, CleanOptions::default()) {
+        Ok(done) => {
+            let subtraction = Subtraction { before: done.before, subtracted: done.subtracted, by };
+            ShapeOutline { orders, painted_area: painted, cleaned: Ok(done.cleaned), subtraction: Some(subtraction) }
+        }
+        Err(why) => failed(why),
+    }
+}
+
+fn region<'a>(shape: &Shape, subpaths: &'a [Subpath]) -> Region<'a> {
+    let (rule, must_close) = shape.rule();
+    Region { subpaths, rule, must_close }
+}
+
+/// The fills painted after `shape` (and before it, with `subtract_below`)
+/// whose bounds overlap its own and that `combine` lets be taken from it,
+/// other than the shapes being outlined (`chosen`): shapes merged with each
+/// other mustn't cut each other. Overlapping bounds needn't mean they take
+/// anything away; the overlay decides that.
+fn cutters_of<'p>(page: &'p PageVectors, shape: &Shape, chosen: &[usize], combine: &Combine) -> Vec<&'p Shape> {
+    let in_order = |other: &Shape| (combine.subtract_above && other.order > shape.order) || (combine.subtract_below && other.order < shape.order);
+    let overlaps = |other: &Shape| other.path.fill.is_some() && boxes_overlap(&other.bounds, &shape.bounds);
+    let wanted = |other: &&Shape| in_order(other) && !chosen.contains(&other.order) && overlaps(other) && (combine.subtracts)(other);
+    page.shapes.iter().filter(wanted).collect()
+}
+
+/// Whether two boxes share some area, not just an edge: a fill only touching
+/// a shape takes nothing from it.
+fn boxes_overlap(a: &Rect, b: &Rect) -> bool {
+    a.min.x < b.max.x && b.min.x < a.max.x && a.min.y < b.max.y && b.min.y < a.max.y
 }
 
 /* ---------------------------------------------------------------------- *
@@ -398,11 +503,74 @@ mod tests {
             filled(vec![square(0.0, 0.0, 10.0), Painted { points: vec![[5.0, 5.0]], closed: false }], 100.0),
             PaintedPath { subpaths: vec![Painted { points: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]], closed: false }], fill: None, stroke: Some(PathStroke { colour: None, alpha: 1.0, width: 1.0 }), clip: None },
         ]);
-        let found = outlines(&page, &[0, 1, 7]);
-        let cleaned = found[0].as_ref().unwrap().cleaned.as_ref().unwrap();
+        let found = outlines(&page, &[0, 1, 7], None);
+        let cleaned = found[0].cleaned.as_ref().unwrap();
         assert_eq!((cleaned.polygons.len(), cleaned.area), (1, 100.0));
-        assert_eq!(found[1].as_ref().unwrap().cleaned, Err(CleanError::Open));
-        assert!(found[2].is_none(), "no such shape");
+        assert_eq!(found[1].cleaned, Err(CleanError::Open));
+        assert_eq!(found.len(), 2, "no such shape");
+        assert!(found.iter().all(|f| f.subtraction.is_none()));
+    }
+
+    fn coloured(x: f32, colour: [f32; 3], alpha: f32) -> PaintedPath {
+        let mut path = filled(vec![square(x, 0.0, 10.0)], 100.0);
+        let fill = path.fill.as_mut().unwrap();
+        (fill.colour, fill.alpha) = (Some(colour), alpha);
+        path
+    }
+
+    #[test]
+    fn combining_subtracts_what_is_painted_above_and_unions() {
+        // A footpath, a driveway over its right half, a strip of the same
+        // colour beside it, and a faint fill over its left edge.
+        let mut footpath = filled(vec![square(0.0, 0.0, 10.0)], 100.0);
+        footpath.subpaths[0].points = vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [0.0, 10.0]];
+        let page = page(vec![
+            footpath,
+            coloured(10.0, [0.0, 0.0, 1.0], 1.0),
+            coloured(20.0, [1.0, 0.0, 0.0], 1.0),
+            PaintedPath { subpaths: vec![square(-5.0, 0.0, 10.0)], ..coloured(0.0, [1.0, 0.0, 0.0], 0.5) },
+        ]);
+        let any = |_: &Shape| true;
+        let subtract = Combine { union: false, subtract_above: true, subtract_below: false, subtracts: &any };
+        let found = outlines(&page, &[0], Some(&subtract));
+        let subtraction = found[0].subtraction.as_ref().unwrap();
+        assert_eq!((subtraction.before, subtraction.subtracted, subtraction.by.clone()), (200.0, 150.0, vec![1, 3]));
+        assert_eq!(found[0].cleaned.as_ref().unwrap().area, 50.0);
+        let blue_only = |s: &Shape| colour_matches(s.path.fill.as_ref().unwrap().colour, [0, 0, 255], 0);
+        let limited = Combine { subtracts: &blue_only, ..subtract };
+        assert_eq!(outlines(&page, &[0], Some(&limited))[0].cleaned.as_ref().unwrap().area, 100.0);
+        // The same red at half opacity is another material: only it is taken.
+        let faint_red = |s: &Shape| s.path.fill.as_ref().is_some_and(|f| colour_matches(f.colour, [255, 0, 0], 0) && f.alpha == 0.5);
+        let faint = Combine { subtracts: &faint_red, ..subtract };
+        let found = outlines(&page, &[0], Some(&faint));
+        assert_eq!((found[0].cleaned.as_ref().unwrap().area, found[0].subtraction.as_ref().unwrap().by.clone()), (150.0, vec![3]));
+        let union = Combine { union: true, subtract_above: false, subtract_below: false, subtracts: &any };
+        let merged = outlines(&page, &[0, 2], Some(&union));
+        let [one] = &merged[..] else { panic!("one outline") };
+        assert_eq!((one.orders.clone(), one.cleaned.as_ref().unwrap().polygons.len(), one.painted_area), (vec![0, 2], 1, Some(200.0)));
+        assert_eq!(one.cleaned.as_ref().unwrap().area, 300.0);
+    }
+
+    #[test]
+    fn fills_beneath_are_taken_only_when_asked_and_never_from_each_other() {
+        // A grey driveway drawn first, then translucent red concrete over it
+        // and a second red slab overlapping the first.
+        let page = page(vec![
+            coloured(0.0, [0.6, 0.6, 0.6], 0.5),
+            PaintedPath { subpaths: vec![square(-5.0, 0.0, 10.0)], ..coloured(0.0, [1.0, 0.5, 0.5], 0.5) },
+            PaintedPath { subpaths: vec![square(-10.0, 0.0, 10.0)], ..coloured(0.0, [1.0, 0.5, 0.5], 0.5) },
+        ]);
+        let grey = |s: &Shape| colour_matches(s.path.fill.as_ref().unwrap().colour, [153, 153, 153], 2);
+        let above = Combine { union: false, subtract_above: true, subtract_below: false, subtracts: &grey };
+        assert_eq!(outlines(&page, &[1], Some(&above))[0].cleaned.as_ref().unwrap().area, 100.0, "nothing grey is painted over it");
+        let below = Combine { subtract_below: true, ..above };
+        let found = outlines(&page, &[1], Some(&below));
+        assert_eq!((found[0].cleaned.as_ref().unwrap().area, found[0].subtraction.as_ref().unwrap().by.clone()), (50.0, vec![0]));
+        // Merging the two red slabs, with every fill a cutter, keeps their overlap.
+        let any = |_: &Shape| true;
+        let merged = Combine { union: true, subtract_above: true, subtract_below: true, subtracts: &any };
+        let found = outlines(&page, &[1, 2], Some(&merged));
+        assert_eq!((found[0].cleaned.as_ref().unwrap().area, found[0].subtraction.as_ref().unwrap().by.clone()), (100.0, vec![0]));
     }
 
     #[test]

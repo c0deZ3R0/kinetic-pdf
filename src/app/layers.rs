@@ -343,7 +343,7 @@ impl App {
 
     /// Lets go of whatever is picked out on `layer`, or inside it, which can
     /// no longer be touched.
-    fn unpick_layer(&mut self, layer: LayerId) {
+    pub(super) fn unpick_layer(&mut self, layer: LayerId) {
         let Some(doc) = self.doc.as_ref() else { return };
         let stack = doc.session.layers();
         let gone = |id: &MarkupId| doc.session.measures().get(*id).is_none_or(|m| m.layer == layer || stack.is_inside(m.layer, layer));

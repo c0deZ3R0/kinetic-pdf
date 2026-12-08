@@ -16,6 +16,9 @@ uuid = { version = "1.26", features = ["v4"] }
 # The /KPDF /GeomHash: a fixed, documented algorithm, so a hash written by one
 # version of the app still matches in the next.
 twox-hash = { version = "2.1", default-features = false, features = ["xxhash3_64"] }
+# Robust union and subtraction of a drawing's filled outlines, which share exact
+# edges where one is painted over another. Used only by `outline`. Pure Rust.
+i_overlay = "9.2.1"
 
 [dev-dependencies]
 serde_json = "1.0"

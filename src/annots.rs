@@ -6,7 +6,9 @@
 //! show up here.
 //!
 //! PDFium work stays on the worker thread. Saves and off-screen assistant
-//! renders share the per-page annotation edits; rendering never saves them.
+//! renders share the per-page annotation edits and the incremental updates
+//! that add markups and measurements (`append_unsaved`); rendering never
+//! saves them.
 //!
 //! PATH: src/annots.rs
 //! CONSUMED BY: PDF worker, render helper and PDFium integration tests.
@@ -257,13 +259,36 @@ pub struct Saved {
 }
 
 /// Apply pending changes to `bytes`: highlights, notes and deletions through
-/// pdfium, then new markups appended to what it writes (see markup.rs).
+/// pdfium, then new markups, scales, measurements and layers appended to what
+/// it writes (`append_unsaved`), then pins and page labels.
 pub fn save(pdfium: &Pdfium, bytes: &[u8], changes: &Changes) -> Result<Saved, String> {
     let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(err)?;
     let mut redrawn = apply(&doc, changes)?;
     let out = doc.save_to_bytes().map_err(err)?;
-    let (bytes, markups) = markup::append(out, &changes.markups, &changes.author)?;
-    redrawn.extend(changes.markups.iter().map(|m| m.page));
+    let appended = append_unsaved(out, changes)?;
+    redrawn.extend(appended.redrawn);
+    let bytes = appended.bytes;
+    let bytes = if let Some(pins) = &changes.pins { crate::pins::append(bytes, pins)? } else { bytes };
+    let bytes = if let Some(labels) = &changes.page_labels { crate::page_labels::append(bytes, labels)? } else { bytes };
+    Ok(Saved { bytes, redrawn, markups: appended.markups })
+}
+
+/// What `append_unsaved` wrote.
+pub struct Appended {
+    pub bytes: Vec<u8>,
+    /// Where each of the changes' new markups went, in order.
+    pub markups: Vec<AnnotKey>,
+    /// The pages that gained or lost a markup or measurement.
+    pub redrawn: BTreeSet<usize>,
+}
+
+/// New markups, then scales, viewports, measurements and layers, appended to
+/// `bytes` as incremental updates: what a save writes after pdfium's own
+/// edits, and what an assistant render draws its unsaved markups from.
+/// Highlight edits, pins and page labels are left to the caller.
+pub fn append_unsaved(bytes: Vec<u8>, changes: &Changes) -> Result<Appended, String> {
+    let (bytes, markups) = markup::append(bytes, &changes.markups, &changes.author)?;
+    let mut redrawn: BTreeSet<usize> = changes.markups.iter().map(|m| m.page).collect();
     // Scales, viewports and measurements go in as a further incremental
     // update, since pdfium can't write them.
     let measures = &changes.measures;
@@ -286,13 +311,11 @@ pub fn save(pdfium: &Pdfium, bytes: &[u8], changes: &Changes) -> Result<Saved, S
     // gained or lost one are drawn again.
     redrawn.extend(measures.written.iter().map(|m| m.page as usize));
     redrawn.extend(measures.removed.iter().map(|(page, _)| *page));
-    let bytes = if let Some(pins) = &changes.pins { crate::pins::append(bytes, pins)? } else { bytes };
-    let bytes = if let Some(labels) = &changes.page_labels { crate::page_labels::append(bytes, labels)? } else { bytes };
-    Ok(Saved { bytes, redrawn, markups })
+    Ok(Appended { bytes, markups, redrawn })
 }
 
 /// Applies everything but new markups, and says which pages lost a markup.
-fn apply(doc: &PdfDocument, changes: &Changes) -> Result<BTreeSet<usize>, String> {
+pub(crate) fn apply(doc: &PdfDocument, changes: &Changes) -> Result<BTreeSet<usize>, String> {
     let mut redrawn = BTreeSet::new();
     let now = Utc::now();
     for p in changes.edited_pages() {

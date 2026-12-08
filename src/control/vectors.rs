@@ -2,7 +2,8 @@
 //! tracing and takeoff without exporting the PDF.
 //!
 //! Plain request and reply data: listing shapes with colours and quantities, a
-//! summary by colour, and cleaned outlines for chosen shapes. Read only. Shapes
+//! summary by colour, and cleaned outlines for chosen shapes, optionally less
+//! the fills painted over them or unioned (`OutlineOptions`). Read only. Shapes
 //! are the page's own content as painted -- not text, images or annotations --
 //! in painting order. Coordinates are PDF points in unrotated user space,
 //! bottom-left origin, crop offsets included. Every list is bounded by the
@@ -69,14 +70,17 @@ pub enum Request {
     /// outer ring (anticlockwise) and its holes (clockwise), valid as an area
     /// markup's outline and cutouts. Repeated points, moves that go nowhere and
     /// hairline self-crossings are cleaned, and the area before and after is given
-    /// so you can see what cleaning removed. Shapes whose separate rings overlap are
-    /// reported, not merged. Replies stop at `max_points` points (default 5,000,
-    /// max 50,000); continue from `next_offset`.
+    /// so you can see what cleaning removed. With `options`, fills painted on top
+    /// can be taken away and the shapes merged into one outline; otherwise shapes
+    /// whose separate rings overlap are reported, not merged. Replies stop at
+    /// `max_points` points (default 5,000, max 50,000); continue from `next_offset`.
     Outlines {
         /// One-based displayed page the ids were listed on.
         page: u32,
         ids: Vec<String>,
-        /// Index into `ids` to start from.
+        #[serde(default)]
+        options: OutlineOptions,
+        /// Index into `ids` to start from. Not with `union`, which takes every id at once.
         #[serde(default)]
         offset: u32,
         #[serde(default)]
@@ -130,7 +134,7 @@ pub enum PaintFilter {
     Strokes,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ColourFilter {
@@ -250,13 +254,68 @@ pub struct Repairs {
     pub sliver_area_pt2: f64,
 }
 
+/// Most colours `subtract_colours` takes.
+pub const MAX_SUBTRACT_COLOURS: usize = 8;
+/// Fills painted on top that one outline may have taken away, at most.
+pub const MAX_SUBTRACTED: usize = 2_000;
+/// Points one combined outline takes in at most, its shapes and what is taken away together.
+pub const MAX_COMBINED_POINTS: usize = 200_000;
+/// Ids of subtracted shapes given with an outline.
+pub const SUBTRACTED_SAMPLE: usize = 50;
+
+/// How outlines go beyond cleaning. The default only cleans each shape.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OutlineOptions {
+    /// Take away fills painted later than each shape (drawn over it), where they
+    /// overlap: what actually shows, such as a footpath less the driveways drawn
+    /// on it. At most 2,000 such fills per outline and 200,000 points in all.
+    #[serde(default)]
+    pub subtract_above: bool,
+    /// Also take away fills in `subtract_colours` painted earlier (beneath). Use
+    /// it where a translucent shape was drawn over another item measured on its
+    /// own, such as concrete drawn over driveways. Needs `subtract_colours`:
+    /// what lies beneath includes the page's background.
+    #[serde(default)]
+    pub subtract_below: bool,
+    /// Take away only fills in these colours (up to 8). Empty takes away any fill
+    /// painted above; `subtract_below` needs at least one.
+    #[serde(default)]
+    pub subtract_colours: Vec<ColourFilter>,
+    /// Merge every id into one outline: touching or overlapping shapes become one
+    /// polygon. Also resolves a shape whose own rings overlap.
+    #[serde(default)]
+    pub union: bool,
+}
+
+impl OutlineOptions {
+    /// Whether shapes are combined rather than only cleaned.
+    pub fn combines(&self) -> bool {
+        self.subtract_above || self.subtract_below || self.union
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Outline {
-    pub id: String,
-    /// The area painted as drawn, by the fill rule (fills only).
+    /// The shapes outlined: one, or every id given with `union`.
+    pub ids: Vec<String>,
+    /// The area painted as drawn, by the fill rule (fills only), summed over `ids`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub painted_area_pt2: Option<f64>,
-    /// The area of `polygons`, after cleaning.
+    /// When combining: the area of the shapes merged, before anything was taken away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_pt2: Option<f64>,
+    /// When combining: the area fills painted on top took away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtracted_pt2: Option<f64>,
+    /// The fills painted on top whose bounds overlap these shapes' and were taken
+    /// away where they cover them: the first 50, in painting order, and how many.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub subtracted_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtracted_count: Option<usize>,
+    /// The area of `polygons`: after cleaning, and after subtraction if asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub area_pt2: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

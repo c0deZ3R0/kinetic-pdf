@@ -12,6 +12,7 @@ mod findings;
 mod reads;
 mod region;
 mod presets;
+mod area;
 mod layers;
 mod markups;
 mod pins;
@@ -92,7 +93,7 @@ fn cancelled() -> control::Error {
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use kinetic_search for a phrase across sheets, kinetic_read_page for a known sheet. For visual tasks use kinetic_inspect_region to get the image, text and annotations together. Reuse the returned target for edits; apply reviewed highlights across sheets in one add_highlights command. For custom Kinetic tools: save_preset → preview_markup → commit_markup. Skip save for an existing preset; select_preset_for_user is only for manual drawing. {} Use remember_pdf_finding only for user-requested portable notes. Never save automatically.", findings::INSTRUCTIONS))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use kinetic_search for a phrase across sheets, kinetic_read_page for a known sheet. For visual tasks use kinetic_inspect_region to get the image, text and annotations together. Reuse the returned target for edits; apply reviewed highlights across sheets in one add_highlights command. For takeoff from a drawing's coloured fills use kinetic_read_vectors (summary to find the colour, list to pick shapes, outlines for clean polygons). For many shapes use kinetic_markups (place, edit, reshape, delete) and read results with kinetic_read_markups; preview_markup is for one shape the user should see first. Use kinetic_layers to organise layers, kinetic_sheets to list, label or rearrange sheets (with its own undo) and kinetic_pins for named points; each has a read-only kinetic_read_ tool. For custom Kinetic tools: save_preset → preview_markup → commit_markup. Skip save for an existing preset; select_preset_for_user is only for manual drawing. {} Use remember_pdf_finding only for user-requested portable notes. Never save automatically.", findings::INSTRUCTIONS))
     }
 
     async fn list_tools(

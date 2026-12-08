@@ -39,6 +39,31 @@ pub(super) fn paint(painter: &egui::Painter, doc: &Doc, page: usize, rect: Rect,
     }
 }
 
+/// What a new pin is called: the Pin tool's name, else the first free "Pin N".
+pub(super) fn default_pin_name(pins: &[Pin], settings: &super::tools::ToolSettings) -> String {
+    if !settings.defaults.name.trim().is_empty() {
+        return settings.defaults.name.clone();
+    }
+    let mut number = 1;
+    while pins.iter().any(|pin| pin.name == format!("Pin {number}")) {
+        number += 1;
+    }
+    format!("Pin {number}")
+}
+
+/// Why a pin can't be changed to `changed`, or removed when that is `None`: a pin
+/// on a locked layer stays as it is, and one can't be moved onto a layer that is
+/// locked or missing. The Pins panel's rule, shared with assistant edits.
+pub(super) fn pin_change_refused(layers: &markup_model::LayerStack, current: &Pin, changed: Option<&Pin>) -> Option<&'static str> {
+    if layers.is_locked(current.layer) {
+        return Some("its layer is locked");
+    }
+    if changed.is_some_and(|pin| layers.get(pin.layer).is_none() || layers.is_locked(pin.layer)) {
+        return Some("the layer it would go on is locked or missing");
+    }
+    None
+}
+
 impl App {
     pub(super) fn take_up_pin(&mut self) {
         self.take_up_select();
@@ -56,11 +81,7 @@ impl App {
         let Some(page) = doc.sheet_page(sheet) else { return };
         let layer = doc.session.layer_for_new(&settings.defaults.layer, settings.defaults.layer_colour);
         if doc.session.layers().is_locked(layer) || !doc.session.layers().is_visible(layer) { return; }
-        let name = if settings.defaults.name.trim().is_empty() {
-            let mut number = 1;
-            while doc.session.pins().iter().any(|pin| pin.name == format!("Pin {number}")) { number += 1; }
-            format!("Pin {number}")
-        } else { settings.defaults.name.clone() };
+        let name = default_pin_name(doc.session.pins(), &settings);
         let mut pin = Pin::new(page, [x, y], name, settings.style.stroke);
         pin.layer = layer;
         let mut pins = doc.session.pins().to_vec();
@@ -138,8 +159,7 @@ impl App {
         let Some(doc) = self.doc.as_mut() else { return };
         let mut pins = doc.session.pins().to_vec();
         let Some(at) = pins.iter().position(|p| p.id == pin.id) else { return };
-        if doc.session.layers().is_locked(pins[at].layer) { return; }
-        if !remove && (doc.session.layers().get(pin.layer).is_none() || doc.session.layers().is_locked(pin.layer)) { return; }
+        if pin_change_refused(doc.session.layers(), &pins[at], (!remove).then_some(pin)).is_some() { return; }
         if remove { pins.remove(at); } else { pins[at] = pin.clone(); }
         doc.session.apply(Command::SetPins(pins));
         if remove && !doc.session.pins().iter().any(|p| p.id == pin.id) {
@@ -247,6 +267,32 @@ mod tests {
         doc.geometry = doc.sizes.iter().copied().map(|size| Some(flat_geometry(size))).collect();
         table.app.page_rects.insert(0, Rect::from_min_size(pos2(100.0, 100.0), vec2(300.0, 400.0)));
         table
+    }
+
+    #[test]
+    fn locked_pins_stay_and_none_moves_onto_a_locked_or_missing_layer() {
+        let mut layers = markup_model::LayerStack::default();
+        let walls = layers.add("Walls");
+        let pin = Pin::new(0, [10.0, 10.0], "Gate".into(), [1.0, 0.0, 0.0]);
+        let moved = Pin { layer: walls, ..pin.clone() };
+        assert_eq!(pin_change_refused(&layers, &pin, Some(&moved)), None);
+        assert_eq!(pin_change_refused(&layers, &pin, None), None);
+        let elsewhere = Pin { layer: markup_model::LayerId::new(), ..pin.clone() };
+        assert!(pin_change_refused(&layers, &pin, Some(&elsewhere)).is_some(), "no such layer");
+        layers.set_locked(walls, true);
+        assert!(pin_change_refused(&layers, &pin, Some(&moved)).is_some(), "onto a locked layer");
+        assert!(pin_change_refused(&layers, &moved, None).is_some(), "a pin on a locked layer is not removed");
+    }
+
+    #[test]
+    fn a_new_pin_takes_the_tool_name_or_the_first_free_number() {
+        let mut settings = super::super::tools::ToolSettings::new(ToolKey::Pin);
+        let taken = vec![Pin::new(0, [0.0, 0.0], "Pin 1".into(), [0.0; 3]), Pin::new(0, [0.0, 0.0], "Pin 3".into(), [0.0; 3])];
+        assert_eq!(default_pin_name(&taken, &settings), "Pin 2");
+        settings.defaults.name = "  ".into();
+        assert_eq!(default_pin_name(&taken, &settings), "Pin 2", "a blank tool name is no name");
+        settings.defaults.name = "Gate".into();
+        assert_eq!(default_pin_name(&taken, &settings), "Gate");
     }
 
     #[test]

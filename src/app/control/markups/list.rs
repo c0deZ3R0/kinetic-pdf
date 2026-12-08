@@ -114,12 +114,7 @@ impl App {
         }
         let doc = self.control_document()?;
         let file_page = sheet.and_then(|sheet| doc.sheet_page(sheet)).map(|page| page as u32);
-        let layer = match &filter.layer {
-            Some(name) => Some(self.control_layer(name).or_else(|_| {
-                doc.session.layers().by_path(name).ok_or_else(|| Error::new(ErrorCode::NotFound, "No layer has that id or path; list_layers gives them"))
-            })?),
-            None => None,
-        };
+        let layer = filter.layer.as_deref().map(|name| self.layer_by_name(name)).transpose()?;
         Ok(Resolved {
             sheet,
             file_page,

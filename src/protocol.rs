@@ -22,8 +22,10 @@ pub struct AssistantRender {
     pub blank: Option<PageGeometry>,
     pub region: Option<assistant::Region>,
     pub dpi: Option<f64>,
-    /// Only this page's highlight adds, deletes and note edits.
-    pub highlights: Changes,
+    /// This page's highlight adds, deletes and note edits. For a render with
+    /// unsaved markups, also its markups, measurements, scales and layers,
+    /// which the worker appends as a save would write them; never erasures.
+    pub changes: Changes,
     pub cancelled: Arc<AtomicBool>,
 }
 

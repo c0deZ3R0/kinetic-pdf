@@ -1,5 +1,6 @@
-//! Vector reads - lists, colour summaries and cleaned outlines of the shapes a
-//! page's drawing paints, run on the UI thread from the revision's cache.
+//! Vector reads - lists, colour summaries and outlines (cleaned, or unioned
+//! and less the fills painted over them) of the shapes a page's drawing
+//! paints, run on the UI thread from the revision's cache.
 //!
 //! The vectors themselves are read off the UI thread (`crate::vectors`); a page
 //! not read yet answers `busy` and is read meanwhile. Reads refuse a page with an
@@ -8,12 +9,13 @@
 //! reply is paged or bounded by the limits in `crate::control::vectors`.
 //!
 //! PATH: src/app/control/vectors.rs
-//! CONSUMED BY: src/app/control.rs dispatch; `vector_outlines` for placing areas
-//! from shape ids (src/app/control/markups.rs, planned)
+//! CONSUMED BY: src/app/control.rs dispatch; `vector_outlines` (a stable
+//! signature) for placing areas from shape ids in markup placement
 use super::*;
 use crate::control::{text, vectors as contract};
 use crate::vectors::{self as engine, IdError, Lookup, PageVectors, Shape, ShapeOutline};
-use contract::{ColourFilter, Filter, Paint, PaintFilter};
+use contract::{ColourFilter, Filter, OutlineOptions, Paint, PaintFilter};
+use markup_model::outline::CleanError;
 use gpu_lines::Rule;
 use markup_model::geom::{Pt, Rect};
 use markup_model::ScaleRef;
@@ -50,6 +52,13 @@ struct Colour {
     opacity: Option<f32>,
 }
 
+impl Colour {
+    fn matches(&self, colour: Option<[f32; 3]>, alpha: f32) -> bool {
+        let opacity_matches = self.opacity.is_none_or(|opacity| (alpha - opacity).abs() <= OPACITY_TOLERANCE);
+        engine::colour_matches(colour, self.target, self.tolerance) && opacity_matches
+    }
+}
+
 impl Selection {
     fn new(filter: Filter) -> std::result::Result<Selection, Error> {
         if filter.exclude.len() > contract::MAX_EXCLUDED {
@@ -82,8 +91,7 @@ impl Selection {
     fn colour_matches(&self, shape: &Shape, paint: Paint) -> bool {
         let Some(wanted) = &self.colour else { return true };
         let (colour, alpha) = paint_of(shape, paint);
-        let opacity_matches = wanted.opacity.is_none_or(|opacity| (alpha - opacity).abs() <= OPACITY_TOLERANCE);
-        engine::colour_matches(colour, wanted.target, wanted.tolerance) && opacity_matches
+        wanted.matches(colour, alpha)
     }
 
     /// Whether `shape` is wanted on a page whose visible area is `visible`.
@@ -163,10 +171,53 @@ fn page_facts(sheet: &Sheet) -> contract::PageFacts {
     contract::PageFacts { page: sheet.page, page_bounds: pdf_rect(&vectors.visible), truncated: vectors.truncated, not_read: vectors.not_read.clone() }
 }
 
-/// The cleaned outlines of shapes `ids` on `sheet`, in the order given.
-fn outlines_on(sheet: &Sheet, ids: &[String]) -> std::result::Result<Vec<ShapeOutline>, Error> {
+/// The outlines of shapes `ids` on `sheet`, in the order given: cleaned, or
+/// combined as `options` say.
+fn outlines_on(sheet: &Sheet, ids: &[String], options: &OutlineOptions) -> std::result::Result<Vec<ShapeOutline>, Error> {
+    let colours = subtract_colours(options)?;
     let orders = shape_orders(sheet, ids)?;
-    Ok(engine::outlines(&sheet.vectors, &orders).into_iter().flatten().collect())
+    if !options.combines() {
+        return Ok(engine::outlines(&sheet.vectors, &orders, None));
+    }
+    let subtracts = |shape: &Shape| {
+        let (colour, alpha) = paint_of(shape, Paint::Fill);
+        colours.is_empty() || colours.iter().any(|wanted| wanted.matches(colour, alpha))
+    };
+    let combine = engine::Combine {
+        union: options.union,
+        subtract_above: options.subtract_above,
+        subtract_below: options.subtract_below,
+        subtracts: &subtracts,
+    };
+    Ok(engine::outlines(&sheet.vectors, &orders, Some(&combine)))
+}
+
+/// The colours `options` limits subtraction to, checked.
+fn subtract_colours(options: &OutlineOptions) -> std::result::Result<Vec<Colour>, Error> {
+    if options.subtract_colours.len() > contract::MAX_SUBTRACT_COLOURS {
+        return Err(invalid(format!("subtract_colours takes at most {} colours", contract::MAX_SUBTRACT_COLOURS)));
+    }
+    let subtracting = options.subtract_above || options.subtract_below;
+    if !options.subtract_colours.is_empty() && !subtracting {
+        return Err(invalid("subtract_colours limits subtract_above or subtract_below; set one of them too"));
+    }
+    if options.subtract_below && options.subtract_colours.is_empty() {
+        return Err(invalid("subtract_below needs subtract_colours: what lies beneath includes the page's background"));
+    }
+    options.subtract_colours.iter().cloned().map(checked_colour).collect()
+}
+
+/// Why an outline failed, and what to do about it.
+fn outline_error(why: CleanError, combining: bool) -> String {
+    match why {
+        CleanError::TooManyPoints if combining => format!(
+            "More than {} fills painted on top or {} points to combine; limit subtract_colours or outline fewer shapes at once",
+            contract::MAX_SUBTRACTED,
+            contract::MAX_COMBINED_POINTS
+        ),
+        CleanError::OverlappingRings => format!("{}; ask again with union", why.message()),
+        _ => why.message().to_owned(),
+    }
 }
 
 /// The painting order of each shape `ids` names on `sheet`.
@@ -234,7 +285,7 @@ impl App {
         let reply = match request {
             contract::Request::List { page, filter, offset, limit } => self.list_vectors(page, filter, offset, limit)?,
             contract::Request::Summary { page, filter, offset, limit } => self.summarise_vectors(page, filter, offset, limit)?,
-            contract::Request::Outlines { page, ids, offset, max_points } => self.outline_vectors(page, ids, offset, max_points)?,
+            contract::Request::Outlines { page, ids, options, offset, max_points } => self.outline_vectors(page, ids, &options, offset, max_points)?,
         };
         Ok(api::Data::Vectors(reply))
     }
@@ -291,7 +342,11 @@ impl App {
             opacity: fill.alpha,
             rule: if fill.rule == Rule::EvenOdd { contract::FillRule::EvenOdd } else { contract::FillRule::NonZero },
         });
-        let stroke = shape.path.stroke.as_ref().map(|stroke| contract::Stroke { colour: stroke.colour.map(engine::hex), opacity: stroke.alpha, width_pt: stroke.width });
+        let stroke = shape.path.stroke.as_ref().map(|stroke| contract::Stroke {
+            colour: stroke.colour.map(engine::hex),
+            opacity: stroke.alpha,
+            width_pt: stroke.width,
+        });
         contract::Shape {
             id: shape_id(sheet, shape.order),
             order: shape.order,
@@ -353,41 +408,58 @@ impl App {
     /// The cleaned outlines of the shapes `ids` names on displayed page `page`,
     /// in the order given: the one implementation behind `outlines` and placing
     /// areas from shape ids. Ids from another page or revision are refused.
-    pub(super) fn vector_outlines(&mut self, page: u32, ids: &[String]) -> std::result::Result<Vec<ShapeOutline>, Error> {
+    pub(super) fn vector_outlines(&mut self, page: u32, ids: &[String], options: &OutlineOptions) -> std::result::Result<Vec<ShapeOutline>, Error> {
         let sheet = self.vector_sheet(page)?;
-        outlines_on(&sheet, ids)
+        outlines_on(&sheet, ids, options)
     }
 
-    fn outline_vectors(&mut self, page: u32, ids: Vec<String>, offset: u32, max_points: Option<u32>) -> std::result::Result<contract::Reply, Error> {
+    fn outline_vectors(&mut self, page: u32, ids: Vec<String>, options: &OutlineOptions, offset: u32, max_points: Option<u32>) -> std::result::Result<contract::Reply, Error> {
         if ids.is_empty() || ids.len() > contract::MAX_IDS {
             return Err(invalid(format!("Give 1 to {} shape ids", contract::MAX_IDS)));
         }
+        if options.union && offset > 0 {
+            return Err(invalid("union outlines every id at once; leave offset at 0"));
+        }
         let budget = checked_limit(max_points, contract::DEFAULT_POINTS, contract::MAX_POINTS)?;
         let offset = (offset as usize).min(ids.len());
-        let found = self.vector_outlines(page, &ids[offset..])?;
+        let found = self.vector_outlines(page, &ids[offset..], options)?;
         // Read in hand now: the same revision, without waiting.
         let sheet = self.vector_sheet(page)?;
         let mut outlines = Vec::new();
         let mut points = 0;
+        let mut consumed = offset;
         let mut next_offset = None;
-        for (at, (id, outline)) in ids[offset..].iter().zip(found).enumerate() {
+        for outline in found {
             let size = outline.cleaned.as_ref().map_or(0, |c| c.polygons.iter().map(|p| p.points()).sum());
             if points + size > budget && !outlines.is_empty() {
-                next_offset = Some(offset + at);
+                next_offset = Some(consumed);
                 break;
             }
             points += size;
-            outlines.push(self.outline_reply(&sheet, id, outline, budget));
+            consumed += outline.orders.len();
+            outlines.push(self.outline_reply(&sheet, outline, options.combines(), budget));
         }
         Ok(contract::Reply::Outlines { facts: page_facts(&sheet), outlines, next_offset })
     }
 
-    fn outline_reply(&self, sheet: &Sheet, id: &str, outline: ShapeOutline, budget: usize) -> contract::Outline {
-        let mut reply = contract::Outline { id: id.to_owned(), painted_area_pt2: outline.painted_area, area_pt2: None, area_m2: None, polygons: Vec::new(), repairs: None, error: None };
+    fn outline_reply(&self, sheet: &Sheet, outline: ShapeOutline, combining: bool, budget: usize) -> contract::Outline {
+        let mut reply = contract::Outline {
+            ids: outline.orders.iter().map(|&order| shape_id(sheet, order)).collect(),
+            painted_area_pt2: outline.painted_area,
+            before_pt2: None,
+            subtracted_pt2: None,
+            subtracted_ids: Vec::new(),
+            subtracted_count: None,
+            area_pt2: None,
+            area_m2: None,
+            polygons: Vec::new(),
+            repairs: None,
+            error: None,
+        };
         let cleaned = match outline.cleaned {
             Ok(cleaned) => cleaned,
             Err(why) => {
-                reply.error = Some(why.message().to_owned());
+                reply.error = Some(outline_error(why, combining));
                 return reply;
             }
         };
@@ -396,8 +468,15 @@ impl App {
             reply.error = Some(format!("The outline has {size} points, more than max_points; ask again with max_points up to {}", contract::MAX_POINTS));
             return reply;
         }
-        let shape = sheet.vectors.shape(outline.order).expect("outlines are of shapes the page has");
-        let scale = self.vector_scale(sheet, shape.bounds.center());
+        if let Some(subtraction) = outline.subtraction {
+            reply.before_pt2 = Some(subtraction.before);
+            reply.subtracted_pt2 = Some(subtraction.subtracted);
+            reply.subtracted_count = Some(subtraction.by.len());
+            reply.subtracted_ids = subtraction.by.iter().take(contract::SUBTRACTED_SAMPLE).map(|&order| shape_id(sheet, order)).collect();
+        }
+        // A union across viewports is measured at its first shape's scale.
+        let first = sheet.vectors.shape(outline.orders[0]).expect("outlines are of shapes the page has");
+        let scale = self.vector_scale(sheet, first.bounds.center());
         let corners = |ring: &Vec<Pt>| ring.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
         reply.area_pt2 = Some(cleaned.area);
         reply.area_m2 = scale.map(|(sx, sy)| cleaned.area * sx * sy);
@@ -428,14 +507,16 @@ mod tests {
     /// A plan on a page turned a quarter and cropped away from the origin: a
     /// red pavement fill at 70% under a blue driveway, the same red at 50%
     /// elsewhere, a legend swatch in the plan's red, a kerb line, an even-odd
-    /// ring with a hole, and a fill outside the crop box.
+    /// ring with a hole, a fill outside the crop box, and more of the plan's
+    /// red touching the pavement's right edge.
     const PLAN: &str = "/Seventy gs 1 0 0 rg 100 100 200 100 re f \
         /Half gs 400 600 20 20 re f \
         /Seventy gs 500 700 20 10 re f \
         /Opaque gs 0 0 1 rg 150 120 30 40 re f \
         0 g 2 w 100 300 m 300 300 l S \
         0 1 0 rg 100 400 50 50 re 110 410 10 10 re f* \
-        1 0 0 rg 10 10 5 5 re f";
+        1 0 0 rg 10 10 5 5 re f \
+        /Seventy gs 300 100 50 100 re f";
 
     fn plan_pdf() -> Vec<u8> {
         let mut doc = Document::with_version("1.7");
@@ -494,7 +575,7 @@ mod tests {
     }
 
     fn outlines(app: &mut App, ids: Vec<String>, max_points: Option<u32>) -> std::result::Result<(Vec<contract::Outline>, Option<usize>), Error> {
-        match read(app, V::Outlines { page: 1, ids, offset: 0, max_points })? {
+        match read(app, V::Outlines { page: 1, ids, options: OutlineOptions::default(), offset: 0, max_points })? {
             contract::Reply::Outlines { outlines, next_offset, .. } => Ok((outlines, next_offset)),
             other => panic!("{other:?}"),
         }
@@ -513,7 +594,7 @@ mod tests {
         let mut app = app_with_the_plan();
         let before = app.control_state().document;
         let (paging, shapes) = list(&mut app, Filter::default());
-        assert_eq!((paging.total, paging.truncated), (6, false), "the fill outside the crop box is left out");
+        assert_eq!((paging.total, paging.truncated), (7, false), "the fill outside the crop box is left out");
         let plan = &shapes[0];
         let fill = plan.fill.as_ref().unwrap();
         assert_eq!((fill.colour.as_deref(), fill.opacity, fill.rule), (Some("#ff0000"), 0.7, contract::FillRule::NonZero));
@@ -523,7 +604,7 @@ mod tests {
         assert_eq!((kerb.length_pt, kerb.stroke.as_ref().unwrap().width_pt, kerb.area_pt2), (Some(200.0), 2.0, None));
         assert_eq!(shapes[1].id, engine::shape_id(app.doc.as_ref().unwrap().snapshot.file(), 0, 1));
         let (_, all) = list(&mut app, Filter { off_page: true, ..Filter::default() });
-        assert!(all.last().unwrap().off_page);
+        assert!(all.iter().any(|s| s.order == 6 && s.off_page));
         assert_eq!(app.control_state().document, before, "reading changes nothing");
     }
 
@@ -531,12 +612,12 @@ mod tests {
     fn filters_pick_by_colour_opacity_region_size_paint_and_exclusion() {
         let mut app = app_with_the_plan();
         let orders = |app: &mut App, filter| list(app, filter).1.iter().map(|s| s.order).collect::<Vec<_>>();
-        assert_eq!(orders(&mut app, Filter { colour: red(None), ..Filter::default() }), [0, 1, 2]);
+        assert_eq!(orders(&mut app, Filter { colour: red(None), ..Filter::default() }), [0, 1, 2, 7]);
         assert_eq!(orders(&mut app, Filter { colour: red(Some(0.5)), ..Filter::default() }), [1]);
         let legend = vec![rect(490.0, 690.0, 530.0, 720.0)];
-        assert_eq!(orders(&mut app, Filter { colour: red(Some(0.7)), exclude: legend, ..Filter::default() }), [0]);
+        assert_eq!(orders(&mut app, Filter { colour: red(Some(0.7)), exclude: legend, ..Filter::default() }), [0, 7]);
         assert_eq!(orders(&mut app, Filter { region: Some(rect(140.0, 110.0, 160.0, 130.0)), ..Filter::default() }), [0, 3]);
-        assert_eq!(orders(&mut app, Filter { min_area_pt2: Some(1000.0), ..Filter::default() }), [0, 3, 5]);
+        assert_eq!(orders(&mut app, Filter { min_area_pt2: Some(1000.0), ..Filter::default() }), [0, 3, 5, 7]);
         assert_eq!(orders(&mut app, Filter { paint: PaintFilter::Strokes, ..Filter::default() }), [4]);
         let bad = Filter { colour: Some(ColourFilter { hex: "red".into(), tolerance: None, opacity: None }), ..Filter::default() };
         assert_eq!(read(&mut app, V::List { page: 1, filter: bad, offset: 0, limit: None }).unwrap_err().code, ErrorCode::InvalidParameters);
@@ -553,11 +634,11 @@ mod tests {
         let mut app = app_with_the_plan();
         let groups = summary(&mut app, Filter::default());
         let red_70 = groups.iter().find(|g| g.colour.as_deref() == Some("#ff0000") && g.opacity == 0.7).unwrap();
-        assert_eq!((red_70.paint, red_70.count, red_70.area_pt2, red_70.area_m2), (Paint::Fill, 2, Some(20_200.0), None));
-        assert_eq!(red_70.sample_ids.len(), 2);
+        assert_eq!((red_70.paint, red_70.count, red_70.area_pt2, red_70.area_m2), (Paint::Fill, 3, Some(25_200.0), None));
+        assert_eq!(red_70.sample_ids.len(), 3);
         assert!(groups.iter().any(|g| g.colour.as_deref() == Some("#ff0000") && g.opacity == 0.5));
         assert_eq!(groups.last().unwrap().paint, Paint::Stroke, "fills first, then strokes");
-        assert_eq!(groups[0].area_pt2, Some(20_200.0), "largest first");
+        assert_eq!(groups[0].area_pt2, Some(25_200.0), "largest first");
 
         // A 1:100 scale on the page: a point is 100/72 inches.
         let session = &mut app.doc.as_mut().unwrap().session;
@@ -571,7 +652,7 @@ mod tests {
         let groups = summary(&mut app, Filter { colour: red(Some(0.7)), exclude: legend, ..Filter::default() });
         let [plan] = &groups[..] else { panic!("{groups:?}") };
         let metres_per_point = 0.0254 / 72.0 * 100.0;
-        assert!((plan.area_m2.unwrap() - 20_000.0 * metres_per_point * metres_per_point).abs() < 1e-6);
+        assert!((plan.area_m2.unwrap() - 25_000.0 * metres_per_point * metres_per_point).abs() < 1e-6);
     }
 
     #[test]
@@ -586,12 +667,62 @@ mod tests {
         let ring = &found[1];
         assert_eq!((ring.area_pt2, ring.polygons[0].holes.len()), (Some(2_400.0), 1), "even-odd: the hole is cut out");
         assert!(found[2].error.as_deref().unwrap().contains("isn't closed"), "a kerb line bounds no area");
-        let direct = app.vector_outlines(1, &ids[..1]).unwrap();
+        let direct = app.vector_outlines(1, &ids[..1], &OutlineOptions::default()).unwrap();
         assert_eq!(direct[0].cleaned.as_ref().unwrap().area, 20_000.0, "the function markups will call");
         let (first, next) = outlines(&mut app, ids.clone(), Some(5)).unwrap();
         assert_eq!((first.len(), next), (1, Some(1)), "stops at the point budget");
         let (too_big, _) = outlines(&mut app, vec![ids[1].clone()], Some(5)).unwrap();
         assert!(too_big[0].error.as_deref().unwrap().contains("max_points"));
+    }
+
+    fn combined(app: &mut App, ids: Vec<String>, options: OutlineOptions) -> std::result::Result<Vec<contract::Outline>, Error> {
+        match read(app, V::Outlines { page: 1, ids, options, offset: 0, max_points: None })? {
+            contract::Reply::Outlines { outlines, .. } => Ok(outlines),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn outlines_subtract_fills_painted_on_top_and_union_touching_ones() {
+        let mut app = app_with_the_plan();
+        let (_, shapes) = list(&mut app, Filter::default());
+        let id = |order: usize| shapes.iter().find(|s| s.order == order).unwrap().id.clone();
+        let subtract = OutlineOptions { subtract_above: true, ..OutlineOptions::default() };
+        let found = combined(&mut app, vec![id(0)], subtract.clone()).unwrap();
+        let pavement = &found[0];
+        assert_eq!((pavement.before_pt2, pavement.subtracted_pt2, pavement.area_pt2), (Some(20_000.0), Some(1_200.0), Some(18_800.0)));
+        assert_eq!((pavement.subtracted_ids.clone(), pavement.subtracted_count), (vec![id(3)], Some(1)), "the driveway; the touching red only meets an edge");
+        assert_eq!(pavement.polygons[0].holes.len(), 1, "the driveway is inside it: a hole");
+        // Limited to the plan's own red at 70%: the blue driveway stays.
+        let reds = OutlineOptions { subtract_colours: vec![ColourFilter { hex: "#ff0000".into(), tolerance: None, opacity: Some(0.7) }], ..subtract.clone() };
+        assert_eq!(combined(&mut app, vec![id(0)], reds).unwrap()[0].area_pt2, Some(20_000.0));
+        // The same red at 70% touching it merges into one outline.
+        let union = OutlineOptions { union: true, ..OutlineOptions::default() };
+        let merged = combined(&mut app, vec![id(0), id(7)], union).unwrap();
+        let [one] = &merged[..] else { panic!("{merged:?}") };
+        assert_eq!((one.ids.clone(), one.polygons.len(), one.area_pt2), (vec![id(0), id(7)], 1, Some(25_000.0)));
+        assert_eq!(one.polygons[0].outer.len(), 4, "one rectangle, the shared edge gone");
+        let both = OutlineOptions { union: true, subtract_above: true, ..OutlineOptions::default() };
+        assert_eq!(combined(&mut app, vec![id(0), id(7)], both).unwrap()[0].area_pt2, Some(23_800.0));
+        let markups_call = app.vector_outlines(1, &[id(0)], &subtract).unwrap();
+        assert_eq!(markups_call[0].cleaned.as_ref().unwrap().area, 18_800.0, "the function markups will call");
+    }
+
+    #[test]
+    fn combining_options_are_checked() {
+        let mut app = app_with_the_plan();
+        let (_, shapes) = list(&mut app, Filter::default());
+        let ids = vec![shapes[0].id.clone(), shapes[1].id.clone()];
+        let colour = ColourFilter { hex: "#ff0000".into(), tolerance: None, opacity: None };
+        let without_subtract = OutlineOptions { subtract_colours: vec![colour.clone()], ..OutlineOptions::default() };
+        assert_eq!(combined(&mut app, ids.clone(), without_subtract).unwrap_err().code, ErrorCode::InvalidParameters);
+        let below_anything = OutlineOptions { subtract_below: true, ..OutlineOptions::default() };
+        assert_eq!(combined(&mut app, ids.clone(), below_anything).unwrap_err().code, ErrorCode::InvalidParameters);
+        let too_many = OutlineOptions { subtract_above: true, subtract_colours: vec![colour; 9], ..OutlineOptions::default() };
+        assert_eq!(combined(&mut app, ids.clone(), too_many).unwrap_err().code, ErrorCode::InvalidParameters);
+        let union = OutlineOptions { union: true, ..OutlineOptions::default() };
+        let paged = read(&mut app, V::Outlines { page: 1, ids, options: union, offset: 1, max_points: None });
+        assert_eq!(paged.unwrap_err().code, ErrorCode::InvalidParameters);
     }
 
     #[test]

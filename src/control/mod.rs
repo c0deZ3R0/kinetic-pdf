@@ -78,7 +78,6 @@ pub enum Command {
     GoToPage {
         page: u32,
     },
-    ListPages,
     Open {
         path: String,
     },
@@ -143,17 +142,6 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    ListLayers,
-    CreateLayer {
-        name: String,
-    },
-    RenameLayer {
-        id: String,
-        name: String,
-    },
-    SelectLayer {
-        id: String,
-    },
     /// Read a displayed sheet's whole-page measurement calibration (not zoom or DPI).
     GetPageScale { page: u32 },
     /// Verify a proposed (or current) page scale against independently labeled dimensions. Locate the witness lines or arrow tips, not the text box. Never calculate the expected length from the scale itself. For unequal H/V scales check both axes. If a printed ratio is clear but no independent dimension is available, use set_unverified_page_scale and report that limitation.
@@ -169,15 +157,6 @@ pub enum Command {
     /// Use the sheet's printed 1:N at its actual paper size ONLY when no independent dimension is available.
     /// Not for failed checks, inferred scales, or zoom. Tell the user the scale was not verified.
     SetUnverifiedPageScale { page: u32, horizontal: f64, vertical: Option<f64> },
-    SetPageLabel {
-        page: u32,
-        label: Option<String>,
-    },
-    /// Insert at a one-based position; pages+1 appends. Size is PDF points.
-    InsertBlankPage {
-        at: u32,
-        size: [f32; 2],
-    },
     ListTools,
     ToolSchema,
     /// Known settings can be patched; omitted settings use this tool's defaults.
@@ -368,23 +347,6 @@ pub struct RenderRead {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Page {
-    pub position: usize,
-    pub file_page: usize,
-    pub label: Option<String>,
-    pub size: [f32; 2],
-    pub turns: u8,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Layer {
-    pub id: String,
-    pub name: String,
-    pub path: String,
-    pub visible: bool,
-    pub locked: bool,
-    pub active: bool,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Tool {
     pub name: String,
     pub group: String,
@@ -440,15 +402,13 @@ pub struct Paging {
 pub enum Data {
     Markups(markups::Reply),
     Vectors(vectors::Reply),
-    LayerArea(layers::Reply),
+    Layers(layers::Reply),
     Sheets(sheets::Reply),
     Pins(pins::Reply),
     /// One entry per completed step, in order; `error` is the step that stopped the run.
     Sequence { completed: usize, results: Vec<Option<Data>>, error: Option<Error> },
     SavedPreset { preset: markups::PresetRef, kind: String, placeable: bool },
     PdfFindings { pins: Vec<crate::pins::Pin>, next_offset: Option<usize> },
-    Pages(Vec<Page>),
-    Layers(Vec<Layer>),
     PageScale(page_scale::PageScale),
     ScaleVerification(page_scale::ScaleVerification),
     Tools {

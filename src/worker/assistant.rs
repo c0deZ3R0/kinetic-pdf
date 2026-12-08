@@ -1,4 +1,9 @@
-//! Assistant page render - rasterize one immutable revision with live highlights.
+//! Assistant page render - rasterize one immutable revision with live edits.
+//!
+//! Highlight edits are applied to the loaded page. Unsaved markups and
+//! measurements are drawn from a copy of the revision with them written as a
+//! save writes them (`annots::append_unsaved`), so what the assistant sees is
+//! what saving would produce. Neither copy is ever saved.
 //!
 //! PATH: src/worker/assistant.rs
 //! CONSUMED BY: PDF worker. The temporary native document is never saved.
@@ -9,6 +14,7 @@ use pdfium_render::prelude::{PdfPageIndex, Pdfium};
 
 use crate::annots;
 use crate::control::{Error, ErrorCode};
+use crate::domain::Changes;
 use crate::protocol::{AssistantImage, AssistantRender};
 use crate::raster::assistant::{Plan, project, rect};
 
@@ -29,13 +35,23 @@ pub(super) fn render(pdfium: &Pdfium, bytes: &[u8], job: &AssistantRender) -> Re
         let rgb = blank_with_highlights(&plan, job)?;
         (plan, rgb)
     } else {
-        // Borrow the snapshot, not a full copy of a potentially huge PDF.
+        // Borrow the snapshot, not a full copy of a potentially huge PDF,
+        // unless there are markups to write into a copy.
+        let written;
+        let (bytes, edits_left) = if appends(&job.changes) {
+            written = with_unsaved(pdfium, bytes, job)?;
+            (&written[..], false)
+        } else {
+            (bytes, true)
+        };
         let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(failed)?;
         let index = PdfPageIndex::try_from(job.page).map_err(failed)?;
         let mut page = doc.pages().get(index).map_err(failed)?;
         let plan = Plan::new(annots::page_geometry(&page), job.turns, job.region, job.dpi)?;
         job.check_cancelled()?;
-        annots::apply_page(&mut page, job.page, &job.highlights, chrono::Utc::now()).map_err(failed)?;
+        if edits_left {
+            annots::apply_page(&mut page, job.page, &job.changes, chrono::Utc::now()).map_err(failed)?;
+        }
         let rendered = annots::render_region_in_steps(&page, plan.native_full, plan.native_region, true, |_| !job.is_cancelled()).map_err(failed)?;
         job.check_cancelled()?;
         let (size, rgba) = rendered.ok_or_else(|| failed("PDFium did not finish the image"))?;
@@ -48,6 +64,30 @@ pub(super) fn render(pdfium: &Pdfium, bytes: &[u8], job: &AssistantRender) -> Re
     let png = encode(plan.size, &rgb).map_err(failed)?;
     job.check_cancelled()?;
     Ok(AssistantImage { plan, png: Arc::from(png) })
+}
+
+/// Whether `changes` has markups, measurements, scales or layers to write in.
+fn appends(changes: &Changes) -> bool {
+    let measures = &changes.measures;
+    let annotations = !changes.markups.is_empty() || !measures.written.is_empty() || !measures.removed.is_empty();
+    annotations || changes.scales.is_some() || changes.layers.is_some()
+}
+
+/// The revision with the job's changes in it, as a save writes them: highlight
+/// edits through PDFium first, since they name annotations by position, then
+/// markups and measurements appended.
+fn with_unsaved(pdfium: &Pdfium, bytes: &[u8], job: &AssistantRender) -> Result<Vec<u8>, Error> {
+    let edited = if job.changes.edited_pages().is_empty() {
+        bytes.to_vec()
+    } else {
+        let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(failed)?;
+        annots::apply(&doc, &job.changes).map_err(failed)?;
+        doc.save_to_bytes().map_err(failed)?
+    };
+    job.check_cancelled()?;
+    let appended = annots::append_unsaved(edited, &job.changes).map_err(failed)?;
+    job.check_cancelled()?;
+    Ok(appended.bytes)
 }
 
 fn encode([w, h]: [u32; 2], rgb: &[u8]) -> Result<Vec<u8>, png::EncodingError> {
@@ -68,7 +108,7 @@ fn blank_with_highlights(plan: &Plan, job: &AssistantRender) -> Result<Vec<u8>, 
     let [w, h] = plan.size.map(|n| n as usize);
     let mut rgb = vec![255; w * h * 3];
     let edge = |v: f64, full: usize| (v - 0.5).ceil().clamp(0.0, full as f64) as usize;
-    for add in &job.highlights.adds {
+    for add in &job.changes.adds {
         for q in &add.quads {
             job.check_cancelled()?;
             let [l, t, r, b] = rect(

@@ -10,8 +10,9 @@
 //! and assembles each outer ring with its holes. Every polygon returned passes
 //! the same checks an area markup's outline and cutouts do (`quantity`).
 //!
-//! What it doesn't do is combine rings that overlap one another: that is a
-//! polygon union, and such outlines are reported rather than guessed at.
+//! `clean` doesn't combine rings that overlap one another; it reports them.
+//! `combine` (in `combine.rs`, the only user of the overlay engine) unions
+//! shapes and takes away those painted over them, with the same guarantees.
 //! Everything is in PDF points, whatever space the caller's points are in.
 //!
 //! PATH: crates/markup-model/src/outline.rs
@@ -20,6 +21,9 @@
 use crate::geom::{self, Pt, Rect};
 use crate::markup::{Geometry, Markup, MarkupKind};
 use crate::quantity;
+
+mod combine;
+pub use combine::{combine, Combined, Part, Region, MOST_COMBINED_POINTS};
 
 /// Points a ring may hold before cleaning it is refused: crossings are found
 /// by comparing edges in pairs.
@@ -113,6 +117,10 @@ pub enum CleanError {
     /// A ring runs back along itself, or a hole touches its outline, so no
     /// simple polygon could be made.
     Unresolved,
+    /// Shapes subtracted cover all of it.
+    Covered,
+    /// Coordinates too large or not finite to combine.
+    OutOfRange,
 }
 
 impl CleanError {
@@ -120,9 +128,11 @@ impl CleanError {
         match self {
             CleanError::Open => "The path isn't closed, so it bounds no area",
             CleanError::Empty => "Nothing with any area is left once cleaned",
-            CleanError::TooManyPoints => "A ring has too many points to clean",
+            CleanError::TooManyPoints => "Too many points to clean or combine",
             CleanError::OverlappingRings => "Separate rings of this shape overlap; they would need a union",
             CleanError::Unresolved => "The outline runs back along itself or a hole touches its edge; no simple polygon could be made",
+            CleanError::Covered => "Shapes painted on top cover all of it; nothing shows",
+            CleanError::OutOfRange => "Coordinates are too large or not finite to combine",
         }
     }
 }

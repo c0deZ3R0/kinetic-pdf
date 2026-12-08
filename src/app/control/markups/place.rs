@@ -353,14 +353,10 @@ fn usable_layer(layers: &mut markup_model::LayerStack, active: markup_model::Lay
     Ok(layer)
 }
 
-/// A pin's name: its label, else the preset's name, else the next free "Pin N".
+/// A pin's name: its label, else what the Pins tool would call it.
 fn pin_name(pins: &[crate::pins::Pin], label: &str, settings: &ToolSettings) -> String {
     if !label.is_empty() {
         return label.to_owned();
     }
-    if !settings.defaults.name.is_empty() {
-        return settings.defaults.name.clone();
-    }
-    let taken = |name: &str| pins.iter().any(|pin| pin.name == name);
-    (1..).map(|n| format!("Pin {n}")).find(|name| !taken(name)).unwrap()
+    crate::app::pins::default_pin_name(pins, settings)
 }

@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(all.iter().find(|a| a.id == id).unwrap().page, Some(1), "unfiltered reads name the first sheet");
 
         // A blank page answers from its own size: no extraction, exact bounds.
-        run(&mut app, C::InsertBlankPage { at: 3, size: [300.125, 400.375] }).unwrap();
+        run(&mut app, C::Sheets { request: crate::control::sheets::Request::InsertBlank { at: 3, size: [300.125, 400.375] } }).unwrap();
         let blank = run(&mut app, read(3, TextDetail::Words)).unwrap();
         assert!(blank.operation.is_none());
         let blank = text_of(blank);

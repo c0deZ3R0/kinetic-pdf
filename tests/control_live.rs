@@ -17,6 +17,7 @@ use kinetic_pdf::{
     app::App,
     control::{text::TextLayer, Action, Command, Data, OperationStatus, PdfRect, RenderRead, RenderRegion, Request, Response, TextDetail},
     control::markups::{Anchor, Placement, Reply as MarkupsReply, Request as Markups},
+    control::sheets,
     mcp::Server,
 };
 use std::{
@@ -474,17 +475,11 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         true,
     );
     live.call(
-        Command::InsertBlankPage {
-            at: 2,
-            size: [300.0, 400.0],
-        },
+        Command::Sheets { request: sheets::Request::InsertBlank { at: 2, size: [300.0, 400.0] } },
         true,
     );
     live.call(
-        Command::SetPageLabel {
-            page: 2,
-            label: Some("測定 – blank".into()),
-        },
+        Command::Sheets { request: sheets::Request::SetLabel { page: 2, label: Some("測定 – blank".into()) } },
         true,
     );
     for note in ["Draft note", "Verified location on the drawing"] {
@@ -516,12 +511,13 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     live.wait(saved);
     assert!(destination.is_file());
     assert!(!live.app.control_state().dirty);
-    let pages = live.call(Command::ListPages, true);
-    let Some(Data::Pages(pages)) = pages.data else {
+    let pages = live.call(Command::Sheets { request: sheets::Request::List { offset: 0, limit: None } }, true);
+    let Some(Data::Sheets(sheets::Reply::Listed { sheets: pages, .. })) = pages.data else {
         panic!("missing pages")
     };
     assert_eq!(pages.len(), 3);
     assert_eq!(pages[1].label.as_deref(), Some("測定 – blank"));
+    assert_eq!(pages[1].file_page, Some(2), "the saved blank is a page of the file");
     let opened = live.call(
         Command::Open {
             path: destination.to_string_lossy().into_owned(),

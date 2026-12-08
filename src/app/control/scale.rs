@@ -292,7 +292,7 @@ mod tests {
         let mut app = setup();
         assert!(probe(&mut app, 1, None, witnesses(2.54, 2.54), None).is_err());
         let id = accepted(&mut app, 1, proposed(100., None), witnesses(2.54, 2.54));
-        run(&mut app, C::SetPageLabel { page: 1, label: Some("Other edit".into()) }).unwrap();
+        run(&mut app, C::Sheets { request: crate::control::sheets::Request::SetLabel { page: 1, label: Some("Other edit".into()) } }).unwrap();
         assert_eq!(run(&mut app, set(1, &id)).unwrap_err().code, ErrorCode::StaleDocument);
         set_uniform(&mut app);
         let before = app.control_state().document;

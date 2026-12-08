@@ -24,7 +24,7 @@ const TAKEOFF: &str = "\
     500 500 m 500 500 m \
     f \
     /Half gs 0.9 0.4 0.4 rg 400 600 20 20 re f \
-    /Opaque gs 0.5 0.5 0.5 rg 150 120 m 180 120 l 180 160 l 150 160 l 150 120.00001 l f \
+    /Opaque gs 0.5 0.5 0.5 rg 150 100 m 180 100 l 180 160 l 150 160 l 150 100.00001 l f \
     0.2 0.6 0.2 rg 100 300 m 200 300 l 200 400 l 100 400 l 100.05 299.8 l 99.95 299.8 l h f \
     /Seventy gs 0.9 0.4 0.4 rg 500 700 20 10 re f";
 
@@ -91,7 +91,7 @@ fn a_turned_cropped_takeoff_sheet_reads_in_user_space_with_clean_outlines() {
     let driveway = &page.shapes[2];
     assert!(driveway.order > footpath.order && driveway.bounds.intersects(&footpath.bounds));
     let cleaned = driveway.outline().unwrap();
-    assert!((cleaned.area - 1_200.0).abs() < 0.01);
+    assert!((cleaned.area - 1_800.0).abs() < 0.01);
 
     // A ring that crosses itself by a hair comes back simple, its sliver gone.
     let crossed = &page.shapes[3];
@@ -108,8 +108,20 @@ fn a_turned_cropped_takeoff_sheet_reads_in_user_space_with_clean_outlines() {
     assert_eq!(swatch.path.fill.as_ref().unwrap().colour, fill.colour);
     assert!(!swatch.off_page(&page.visible) && !swatch.bounds.intersects(&footpath.bounds));
 
-    let found = vectors::outlines(&page, &[0, 2, 9]);
-    assert!(found[0].is_some() && found[1].is_some() && found[2].is_none());
+    // What shows of the footpath: the driveway painted over it taken away,
+    // sharing its bottom edge exactly. The swatch, the same red, is elsewhere.
+    let red = |shape: &vectors::Shape| vectors::colour_matches(shape.path.fill.as_ref().and_then(|f| f.colour), [0xe6, 0x66, 0x66], 0);
+    let any = |_: &vectors::Shape| true;
+    let subtract = vectors::Combine { union: false, subtract_above: true, subtract_below: false, subtracts: &any };
+    let found = vectors::outlines(&page, &[0, 9], Some(&subtract));
+    assert_eq!(found.len(), 1, "an order the page lacks is skipped");
+    let subtraction = found[0].subtraction.as_ref().unwrap();
+    assert_eq!((subtraction.by.clone(), subtraction.before, subtraction.subtracted), (vec![2], 20_000.0, 1_800.0));
+    let shown = found[0].cleaned.as_ref().unwrap();
+    assert_eq!((shown.area, shown.polygons.len()), (18_200.0, 1));
+    assert!(geom::is_simple(&shown.polygons[0].outer) && shown.polygons[0].holes.is_empty(), "a notch, not a hole");
+    let only_red = vectors::Combine { subtracts: &red, ..subtract };
+    assert_eq!(vectors::outlines(&page, &[0], Some(&only_red))[0].cleaned.as_ref().unwrap().area, 20_000.0, "grey driveway kept");
 }
 
 #[test]

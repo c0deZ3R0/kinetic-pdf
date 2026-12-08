@@ -1,5 +1,7 @@
 //! Assistant render control - bounds work, image delivery and pixel anchors.
 //! Pending erasures prevent new images and invalidate retained image bytes.
+//! With `include_unsaved`, the page's unsaved markups and measurements go to
+//! the worker to be drawn as a save would write them; pins and labels don't show.
 //!
 //! PATH: src/app/control/render.rs
 //! CONSUMED BY: control dispatch and markup previews; PDF work stays on the worker.
@@ -13,6 +15,37 @@ use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Instant};
 const TRANSFORMS: usize = 64;
 const ANCHOR_TTL: Duration = Duration::from_secs(600);
 const IMAGE_TTL: Duration = Duration::from_secs(30);
+
+/// What a render with unsaved markups still leaves out: neither is drawn on
+/// the page.
+const STILL_OMITTED: [RenderOmission; 2] = [RenderOmission::Pins, RenderOmission::PageLabel];
+
+/// Every unsaved change a save would write that shows on file page `page`:
+/// its highlights, markups and measurements, the scales and layers they're
+/// drawn with. Never erasures (a page with one isn't rendered), pins or labels.
+fn unsaved_on(all: crate::domain::Changes, page: usize) -> crate::domain::Changes {
+    let on_page = |p: usize| p == page;
+    let mut measures = all.measures;
+    measures.written.retain(|m| on_page(m.page as usize));
+    measures.removed.retain(|(p, _)| on_page(*p));
+    let scales = all.scales.map(|mut scales| {
+        scales.pages.retain(|&p| on_page(p));
+        scales
+    });
+    crate::domain::Changes {
+        page_labels: None,
+        pins: None,
+        adds: all.adds.into_iter().filter(|a| on_page(a.page)).collect(),
+        markups: all.markups.into_iter().filter(|m| on_page(m.page)).collect(),
+        deletes: all.deletes.into_iter().filter(|k| on_page(k.page)).collect(),
+        edits: all.edits.into_iter().filter(|e| on_page(e.key.page)).collect(),
+        author: all.author,
+        scales,
+        layers: all.layers,
+        measures,
+        erasures: Vec::new(),
+    }
+}
 
 fn erased() -> Error {
     Error::new(ErrorCode::Unavailable, "An erasure prevents delivering this image. Render again once the sheet has no unsaved erasures")
@@ -105,9 +138,6 @@ impl Control {
 
 impl App {
     pub(super) fn control_render(&mut self, page: u32, region: Option<api::PdfRect>, from_render: Option<RenderRegion>, dpi: Option<f64>, include_unsaved: bool) -> std::result::Result<Operation, Error> {
-        if include_unsaved {
-            return Err(Error::new(ErrorCode::Unsupported, "Rendering unsaved markups is not available yet; save first"));
-        }
         self.control_idle()?;
         self.refresh_operations();
         if self.control.renders.pending.is_some() {
@@ -133,13 +163,18 @@ impl App {
         let blank = if doc.in_file(sheet.page()) { None } else {
             Some(doc.geometry.get(sheet.page()).copied().flatten().ok_or_else(|| invalid("The inserted sheet has no page geometry"))?)
         };
-        let (highlights, omissions) = doc.session.render_changes(sheet.page(), self.author.clone());
+        let (mut changes, mut omissions) = doc.session.render_changes(sheet.page(), self.author.clone());
+        // A blank sheet has no page in the file to write markups onto yet.
+        if include_unsaved && blank.is_none() {
+            changes = unsaved_on(doc.session.changes(self.author.clone()), sheet.page());
+            omissions.retain(|omitted| STILL_OMITTED.contains(omitted));
+        }
         let target = self.control_state().document.unwrap();
         self.control.operation_slot()?;
         let operation = self.control.begin(Wait::Render, binding.generation);
         let cancelled = Arc::new(AtomicBool::new(false));
         self.control.renders.pending = Some(PendingRender { id: operation.id, binding, target, omissions, erasure_version, cancelled: cancelled.clone() });
-        let job = AssistantRender { id: operation.id, generation: binding.generation, file, page: sheet.page(), turns: sheet.turns(), blank, region, dpi, highlights, cancelled };
+        let job = AssistantRender { id: operation.id, generation: binding.generation, file, page: sheet.page(), turns: sheet.turns(), blank, region, dpi, changes, cancelled };
         if self.tx.send(Request::AssistantRender(Box::new(job))).is_err() {
             let error = Error::new(ErrorCode::Unavailable, "The PDF worker has stopped");
             self.control.cancel_render(error.clone());
@@ -357,14 +392,39 @@ mod tests {
         doc.session.apply(Command::AddMeasure(Box::new(measure)));
         let render = call(&mut app, command(1)).unwrap().operation.unwrap();
         let Request::AssistantRender(job) = rx.try_recv().unwrap() else { panic!("missing render job") };
-        assert_eq!(job.highlights.adds.len(), 1);
-        assert_eq!(job.highlights.deletes, [crate::domain::AnnotKey { page: 0, index: 2 }]);
-        assert!(job.highlights.erasures.is_empty() && job.highlights.measures.written.is_empty());
+        assert_eq!(job.changes.adds.len(), 1);
+        assert_eq!(job.changes.deletes, [crate::domain::AnnotKey { page: 0, index: 2 }]);
+        assert!(job.changes.erasures.is_empty() && job.changes.measures.written.is_empty());
         app.receive_assistant_render(render.id, Ok(image(g)));
         let ready = call(&mut app, api::Command::PollOperation { id: render.id }).unwrap();
         let Some(api::Data::Render(data)) = ready.data else { panic!("missing render metadata") };
         assert_eq!(data.unsaved_not_shown, [RenderOmission::Measurements, RenderOmission::PageLabel]);
         assert!(ready.state.dirty && ready.state.can_undo);
+    }
+
+    #[test]
+    fn including_unsaved_sends_this_pages_markups_and_measurements_to_draw() {
+        let (mut app, rx, g) = setup();
+        let doc = app.doc.as_mut().unwrap();
+        let line = |page| markup_model::Markup::new(page, markup_model::MarkupKind::Length, markup_model::Geometry::Line { a: markup_model::Pt::new(80., 80.), b: markup_model::Pt::new(140., 80.) });
+        doc.session.apply(Command::AddMeasure(Box::new(line(0))));
+        doc.session.apply(Command::AddMeasure(Box::new(line(1))));
+        doc.session.apply(Command::SetPageLabels(vec![Some("changed".into()), None, None]));
+        let with_unsaved = api::Command::RenderPage { page: 1, region: None, from_render: None, dpi: Some(72.), include_unsaved: true };
+        let render = call(&mut app, with_unsaved).unwrap().operation.unwrap();
+        let Request::AssistantRender(job) = rx.try_recv().unwrap() else { panic!("missing render job") };
+        assert_eq!(job.changes.measures.written.len(), 1, "only this page's");
+        assert_eq!(job.changes.measures.written[0].page, 0);
+        assert!(job.changes.page_labels.is_none() && job.changes.pins.is_none() && job.changes.erasures.is_empty());
+        app.receive_assistant_render(render.id, Ok(image(g)));
+        let ready = call(&mut app, api::Command::PollOperation { id: render.id }).unwrap();
+        let Some(api::Data::Render(data)) = ready.data else { panic!("missing render metadata") };
+        assert_eq!(data.unsaved_not_shown, [RenderOmission::PageLabel], "the measurement is drawn now");
+        // Erasure safeguards are unchanged: no job at all.
+        app.doc.as_mut().unwrap().session.apply(Command::Erase(crate::domain::Erasure { page: 0, region: vec![[80., 80.], [90., 80.], [90., 90.]], layer: None }));
+        let refused = api::Command::RenderPage { page: 1, region: None, from_render: None, dpi: Some(72.), include_unsaved: true };
+        assert_eq!(call(&mut app, refused).unwrap_err().code, ErrorCode::Unavailable);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

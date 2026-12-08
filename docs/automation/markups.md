@@ -26,8 +26,8 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
   in all; `delete` and `select` up to 500 ids. Labels up to 100,000 bytes.
 
 What this area does not cover: highlights and drawings imported from other programs are
-listed by `list_annotations` and noted with `add_highlight`/`edit_note`; pins are read with
-`list_pdf_findings`.
+listed by `list_annotations` and noted with `add_highlight`/`edit_note`; pins are in
+[pins](pins.md) and layers in [layers](layers.md).
 
 ## Read markups with quantities
 

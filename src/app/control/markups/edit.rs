@@ -153,12 +153,8 @@ impl App {
 
     /// A layer to move markups to, by id or path; it must be visible and unlocked.
     fn usable_destination(&self, name: &str) -> Result<LayerId, Error> {
+        let layer = self.layer_by_name(name)?;
         let layers = self.control_document()?.session.layers();
-        let layer = self
-            .control_layer(name)
-            .ok()
-            .or_else(|| layers.by_path(name))
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("No layer has id or path {name}; list_layers gives them")))?;
         if layers.is_locked(layer) || !layers.is_visible(layer) {
             return Err(Error::new(ErrorCode::Unavailable, format!("Layer {name} is hidden or locked; show and unlock it first")));
         }

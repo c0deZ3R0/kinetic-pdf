@@ -1,0 +1,246 @@
+//! Combining outlines - the union of a drawing's filled shapes, less the shapes
+//! painted over them.
+//!
+//! A later fill covers an earlier one where they overlap (a driveway over a
+//! footpath), and touching fills of one material are one area. Such shapes
+//! share edges exactly, which defeats simple clipping, so this uses a robust
+//! overlay engine (`i_overlay`) on a fixed grid of 1/1024 pt. Each shape is
+//! first resolved by its own fill rule; then the cutters of each part are
+//! taken from it and the parts unioned. What comes out passes the same checks
+//! as `clean`: simple outer rings, holes inside them, no slivers, and valid as
+//! an area markup.
+//!
+//! `i_overlay` is named only here.
+//!
+//! PATH: crates/markup-model/src/outline/combine.rs
+//! CONSUMED BY: `outline` (re-exported); kinetic-pdf `src/vectors.rs`
+
+use i_overlay::core::fill_rule::FillRule as OverlayFill;
+use i_overlay::core::overlay_rule::OverlayRule;
+use i_overlay::float::overlay::FloatOverlay;
+
+use super::{is_valid_area, returns_to_start, CleanError, CleanOptions, Cleaned, FillRule, Polygon, Repairs, Subpath};
+use crate::geom::{self, Pt};
+
+/// Grid steps per point that shapes are snapped to while combined: a
+/// thousandth of a point, far finer than anything is drawn to.
+const GRID: f64 = 1024.0;
+
+/// Points one `combine` takes at most, shapes and cutters together.
+pub const MOST_COMBINED_POINTS: usize = 200_000;
+
+/// A filled shape as painted: its subpaths and the rule that fills them.
+#[derive(Clone, Copy, Debug)]
+pub struct Region<'a> {
+    pub subpaths: &'a [Subpath],
+    pub rule: FillRule,
+    /// Refuse a subpath that isn't closed, rather than close it as a fill
+    /// would: for a shape that is only stroked.
+    pub must_close: bool,
+}
+
+impl Region<'_> {
+    fn points(&self) -> usize {
+        self.subpaths.iter().map(|s| s.points.len()).sum()
+    }
+}
+
+/// A shape and the shapes to take from it.
+#[derive(Clone, Debug)]
+pub struct Part<'a> {
+    pub shape: Region<'a>,
+    pub cutters: Vec<Region<'a>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Combined {
+    /// What shows: the parts, less their cutters, unioned.
+    pub cleaned: Cleaned,
+    /// The area of the parts unioned, before anything was taken away.
+    pub before: f64,
+    /// The area the cutters took away.
+    pub subtracted: f64,
+}
+
+type Contours = Vec<Vec<[f64; 2]>>;
+type Shapes = Vec<Contours>;
+
+/// The union of every part's shape less that part's cutters, as simple
+/// polygons. Each shape and cutter is resolved by its own fill rule first.
+pub fn combine(parts: &[Part], options: CleanOptions) -> Result<Combined, CleanError> {
+    let regions = parts.iter().flat_map(|part| std::iter::once(&part.shape).chain(&part.cutters));
+    if regions.map(Region::points).sum::<usize>() > MOST_COMBINED_POINTS {
+        return Err(CleanError::TooManyPoints);
+    }
+    let mut whole: Contours = Vec::new();
+    let mut showing: Contours = Vec::new();
+    for part in parts {
+        let shape = resolved(&part.shape, options)?;
+        let mut cutters: Contours = Vec::new();
+        for cutter in &part.cutters {
+            cutters.extend(resolved(cutter, options)?);
+        }
+        let left = overlay(&shape, &cutters, OverlayRule::Difference, OverlayFill::NonZero)?;
+        whole.extend(shape);
+        showing.extend(left.into_iter().flatten());
+    }
+    let before = area_of(&overlay(&whole, &Vec::new(), OverlayRule::Subject, OverlayFill::NonZero)?);
+    let result = overlay(&showing, &Vec::new(), OverlayRule::Subject, OverlayFill::NonZero)?;
+    let mut repairs = Repairs::default();
+    let polygons = polygons_of(result, options, &mut repairs)?;
+    if polygons.is_empty() {
+        return Err(if before > options.min_area { CleanError::Covered } else { CleanError::Empty });
+    }
+    let area: f64 = polygons.iter().map(Polygon::area).sum();
+    let cleaned = Cleaned { polygons, area, repairs };
+    Ok(Combined { cleaned, before, subtracted: (before - area).max(0.0) })
+}
+
+/// `region` resolved by its fill rule into outer rings, anticlockwise, and
+/// holes, clockwise: what the nonzero rule then fills the same way.
+fn resolved(region: &Region, options: CleanOptions) -> Result<Contours, CleanError> {
+    let mut contours: Contours = Vec::with_capacity(region.subpaths.len());
+    for subpath in region.subpaths {
+        if region.must_close && !subpath.closed && !returns_to_start(&subpath.points, options.tolerance) {
+            return Err(CleanError::Open);
+        }
+        if subpath.points.iter().any(|p| !p.is_finite()) {
+            return Err(CleanError::OutOfRange);
+        }
+        if subpath.points.len() >= 3 {
+            contours.push(subpath.points.iter().map(|p| [p.x, p.y]).collect());
+        }
+    }
+    let rule = match region.rule {
+        FillRule::NonZero => OverlayFill::NonZero,
+        FillRule::EvenOdd => OverlayFill::EvenOdd,
+    };
+    Ok(overlay(&contours, &Vec::new(), OverlayRule::Subject, rule)?.into_iter().flatten().collect())
+}
+
+fn overlay(subject: &Contours, clip: &Contours, rule: OverlayRule, fill: OverlayFill) -> Result<Shapes, CleanError> {
+    if subject.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut overlay = FloatOverlay::<[f64; 2], i64>::from_subj_and_clip_fixed_scale(subject, clip, GRID).map_err(|_| CleanError::OutOfRange)?;
+    Ok(overlay.overlay(rule, fill))
+}
+
+/// Each shape's outer ring less its holes, in square points.
+fn area_of(shapes: &Shapes) -> f64 {
+    shapes.iter().flatten().map(|contour| ring_area(contour)).sum()
+}
+
+/// Signed: positive for an outer ring, negative for a hole.
+fn ring_area(contour: &[[f64; 2]]) -> f64 {
+    geom::signed_area(&points(contour))
+}
+
+fn points(contour: &[[f64; 2]]) -> Vec<Pt> {
+    contour.iter().map(|&[x, y]| Pt::new(x, y)).collect()
+}
+
+/// The overlay's shapes as polygons, slivers dropped, each checked as an
+/// area markup's outline and cutouts are.
+fn polygons_of(shapes: Shapes, options: CleanOptions, repairs: &mut Repairs) -> Result<Vec<Polygon>, CleanError> {
+    let mut polygons = Vec::with_capacity(shapes.len());
+    for shape in shapes {
+        let mut contours = shape.iter().map(|contour| points(contour));
+        let Some(outer) = contours.next() else { continue };
+        let polygon = Polygon { outer, holes: contours.collect() };
+        let area = polygon.area();
+        if area < options.min_area {
+            repairs.slivers += 1;
+            repairs.sliver_area += area.max(0.0);
+            continue;
+        }
+        if !is_valid_area(&polygon) {
+            return Err(CleanError::Unresolved);
+        }
+        polygons.push(polygon);
+    }
+    Ok(polygons)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: f64, bottom: f64, right: f64, top: f64) -> Subpath {
+        let points = vec![Pt::new(left, bottom), Pt::new(right, bottom), Pt::new(right, top), Pt::new(left, top)];
+        Subpath { points, closed: true }
+    }
+
+    fn fill(subpaths: &[Subpath]) -> Region<'_> {
+        Region { subpaths, rule: FillRule::NonZero, must_close: false }
+    }
+
+    fn run(parts: &[Part]) -> Result<Combined, CleanError> {
+        combine(parts, CleanOptions::default())
+    }
+
+    #[test]
+    fn a_shape_painted_on_top_sharing_edges_is_taken_away() {
+        // A footpath with a driveway over its right half, sharing three edges.
+        let footpath = [rect(0.0, 0.0, 100.0, 20.0)];
+        let driveway = [rect(50.0, 0.0, 100.0, 20.0)];
+        let result = run(&[Part { shape: fill(&footpath), cutters: vec![fill(&driveway)] }]).unwrap();
+        assert_eq!((result.before, result.subtracted, result.cleaned.area), (2000.0, 1000.0, 1000.0));
+        let [polygon] = &result.cleaned.polygons[..] else { panic!("{:?}", result.cleaned) };
+        assert_eq!(polygon.outer.len(), 4, "no slivers or stray points along the shared edges");
+        assert!(geom::is_simple(&polygon.outer));
+    }
+
+    #[test]
+    fn a_shape_inside_becomes_a_hole_and_one_over_everything_covers_it() {
+        let slab = [rect(0.0, 0.0, 100.0, 100.0)];
+        let pit = [rect(40.0, 40.0, 60.0, 60.0)];
+        let result = run(&[Part { shape: fill(&slab), cutters: vec![fill(&pit)] }]).unwrap();
+        assert_eq!(result.cleaned.polygons[0].holes.len(), 1);
+        assert_eq!(result.cleaned.area, 9600.0);
+        let roof = [rect(-1.0, -1.0, 101.0, 101.0)];
+        assert_eq!(run(&[Part { shape: fill(&slab), cutters: vec![fill(&roof)] }]), Err(CleanError::Covered));
+    }
+
+    #[test]
+    fn touching_shapes_union_into_one() {
+        let left = [rect(0.0, 0.0, 10.0, 10.0)];
+        let right = [rect(10.0, 0.0, 20.0, 10.0)];
+        let parts = [Part { shape: fill(&left), cutters: Vec::new() }, Part { shape: fill(&right), cutters: Vec::new() }];
+        let result = run(&parts).unwrap();
+        let [polygon] = &result.cleaned.polygons[..] else { panic!("{:?}", result.cleaned) };
+        assert_eq!((polygon.outer.len(), result.cleaned.area, result.subtracted), (4, 200.0, 0.0));
+    }
+
+    #[test]
+    fn each_part_loses_only_its_own_cutters() {
+        // The left square has something painted over its left half; the right one doesn't.
+        let left = [rect(0.0, 0.0, 10.0, 10.0)];
+        let right = [rect(10.0, 0.0, 20.0, 10.0)];
+        let over_left = [rect(0.0, 0.0, 5.0, 10.0)];
+        let parts = [Part { shape: fill(&left), cutters: vec![fill(&over_left)] }, Part { shape: fill(&right), cutters: Vec::new() }];
+        let result = run(&parts).unwrap();
+        assert_eq!((result.before, result.cleaned.area, result.subtracted), (200.0, 150.0, 50.0));
+    }
+
+    #[test]
+    fn overlapping_rings_and_fill_rules_resolve_before_combining() {
+        // Two overlapping squares in one nonzero path: refused by `clean`, one region here.
+        let both = [rect(0.0, 0.0, 10.0, 10.0), rect(5.0, 5.0, 15.0, 15.0)];
+        let result = run(&[Part { shape: fill(&both), cutters: Vec::new() }]).unwrap();
+        assert_eq!(result.cleaned.area, 175.0);
+        let even_odd = Region { rule: FillRule::EvenOdd, ..fill(&both) };
+        assert_eq!(run(&[Part { shape: even_odd, cutters: Vec::new() }]).unwrap().cleaned.area, 150.0);
+    }
+
+    #[test]
+    fn open_strokes_huge_inputs_and_bad_numbers_are_refused() {
+        let open = [Subpath { points: vec![Pt::new(0.0, 0.0), Pt::new(10.0, 0.0), Pt::new(10.0, 10.0)], closed: false }];
+        let stroke = Region { must_close: true, ..fill(&open) };
+        assert_eq!(run(&[Part { shape: stroke, cutters: Vec::new() }]), Err(CleanError::Open));
+        let nan = [Subpath { points: vec![Pt::new(f64::NAN, 0.0), Pt::new(1.0, 0.0), Pt::new(1.0, 1.0)], closed: true }];
+        assert_eq!(run(&[Part { shape: fill(&nan), cutters: Vec::new() }]), Err(CleanError::OutOfRange));
+        let many = [Subpath { points: vec![Pt::new(0.0, 0.0); MOST_COMBINED_POINTS + 1], closed: true }];
+        assert_eq!(run(&[Part { shape: fill(&many), cutters: Vec::new() }]), Err(CleanError::TooManyPoints));
+    }
+}

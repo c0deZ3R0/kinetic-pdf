@@ -25,7 +25,7 @@ use crate::control::markups::{self as contract, Check, Reply};
 pub(super) use preview::Draft;
 
 /// One edit, placement or geometry change that failed, by its position in the batch.
-type Failure = (usize, Error);
+pub(super) type Failure = (usize, Error);
 
 /// An item kind as the contract names it: `area`, `count`, `box`, `text`, ...
 fn kind_name(kind: markup_model::MarkupKind) -> String {
@@ -67,7 +67,7 @@ fn check_batch(count: usize, most: usize) -> Result<(), Error> {
 }
 
 /// Every item's result in request order, for a `validate_only` reply.
-fn checks(count: usize, failures: &[Failure]) -> Reply {
+pub(super) fn checks(count: usize, failures: &[Failure]) -> Reply {
     let items = (0..count)
         .map(|index| Check { index, error: failures.iter().find(|(at, _)| *at == index).map(|(_, e)| e.message.clone()) })
         .collect();
@@ -76,7 +76,7 @@ fn checks(count: usize, failures: &[Failure]) -> Reply {
 
 /// One error for a whole failed batch, naming each failing item. It keeps the
 /// items' own code when they share one, so `busy` still means "retry".
-fn batch_failure(verb: &str, count: usize, failures: Vec<Failure>) -> Error {
+pub(super) fn batch_failure(verb: &str, count: usize, failures: Vec<Failure>) -> Error {
     const LISTED: usize = 20;
     let code = failures[0].1.code.clone();
     let shared = failures.iter().all(|(_, e)| e.code == code);
@@ -113,8 +113,9 @@ impl App {
         Ok(api::Data::Markups(reply))
     }
 
-    /// Places every item as one undo step, or none of them.
-    fn place_markups(&mut self, items: Vec<contract::Placement>, validate_only: bool) -> Result<Reply, Error> {
+    /// Places every item as one undo step, or none of them. Also places pins for
+    /// the pins area, so both share one placement core.
+    pub(super) fn place_markups(&mut self, items: Vec<contract::Placement>, validate_only: bool) -> Result<Reply, Error> {
         check_batch(items.len(), contract::MAX_BATCH)?;
         let vertices: usize = items.iter().map(|item| item.anchor.vertex_count()).sum();
         if vertices > contract::MAX_VERTICES {
