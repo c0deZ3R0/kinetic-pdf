@@ -20,7 +20,7 @@ fn save_as_switches_destination_only_after_success() {
         }
     }
     // An invalid target must neither switch destinations nor alter the source.
-    tx.send(Request::SaveAs {
+    tx.send(Request::SaveAs { overwrite: true,
         generation: 1,
         path: dir.path().join("missing/copy.pdf"),
         changes: Changes::default(),
@@ -35,7 +35,7 @@ fn save_as_switches_destination_only_after_success() {
             _ => {}
         }
     }
-    tx.send(Request::SaveAs {
+    tx.send(Request::SaveAs { overwrite: true,
         generation: 1,
         path: target.clone(),
         changes: Changes {
@@ -84,4 +84,40 @@ fn save_as_switches_destination_only_after_success() {
     }
     assert!(target.exists());
     assert_eq!(std::fs::read(&source).unwrap(), original);
+}
+
+#[test]
+fn save_as_without_overwrite_refuses_existing_destination_and_source() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source.pdf");
+    let existing = dir.path().join("existing.pdf");
+    let original = build_pdf(1, &[Spec::plain(0, "original")]);
+    std::fs::write(&source, &original).unwrap();
+    std::fs::write(&existing, &original).unwrap();
+    let (tx, rx, _) = start_worker();
+    tx.send(Request::Open { generation: 1, path: source.clone() }).unwrap();
+    loop {
+        match next_reply(&rx) {
+            Reply::Opened { .. } => break,
+            Reply::OpenFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    let save_as = |path: &std::path::Path| {
+        tx.send(Request::SaveAs { overwrite: false, generation: 1, path: path.to_owned(), changes: Changes::default(), arrangement: None, new_pages: vec![] }).unwrap();
+        loop {
+            match next_reply(&rx) {
+                Reply::Saved { .. } => return Ok(()),
+                Reply::SaveFailed { error, .. } => return Err(error),
+                _ => {}
+            }
+        }
+    };
+    assert!(save_as(&existing).unwrap_err().contains("exists"));
+    assert!(save_as(&source).unwrap_err().contains("exists"));
+    assert_eq!(std::fs::read(&existing).unwrap(), original);
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    let fresh = dir.path().join("fresh.pdf");
+    save_as(&fresh).unwrap();
+    assert!(fresh.exists());
 }

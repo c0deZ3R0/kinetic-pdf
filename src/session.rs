@@ -51,6 +51,7 @@ pub struct MarkupEntry {
 /// A change the user makes.
 #[derive(Clone, Debug)]
 pub enum Command {
+    SetPageLabels(Vec<Option<String>>),
     SetPins(Vec<crate::pins::Pin>),
     MovePin { id: String, position: [f32; 2] },
     /// New highlights, one per page a selection covers, undone together.
@@ -139,6 +140,7 @@ pub struct Look {
 
 #[derive(Clone, Debug)]
 enum Step {
+    PageLabels { before: Vec<Option<String>>, after: Vec<Option<String>> },
     Pinned { before: Vec<crate::pins::Pin>, after: Vec<crate::pins::Pin> },
     MovedPin { id: String, before: [f32; 2], after: [f32; 2] },
     Added(Vec<u64>),
@@ -205,6 +207,7 @@ type Group = (usize, bool);
 /// What a save in progress is writing, to match the pages read back to uids.
 #[derive(Debug)]
 struct Saving {
+    page_labels: Option<Vec<Option<String>>>,
     pins: Option<Vec<crate::pins::Pin>>,
     /// Uids whose annotations the save deletes.
     deleted: Vec<u64>,
@@ -226,6 +229,9 @@ struct Saving {
 
 #[derive(Debug, Default)]
 pub struct Session {
+    page_labels: Vec<Option<String>>,
+    file_page_labels: Vec<Option<String>>,
+    revision: u64,
     pins: Vec<crate::pins::Pin>,
     file_pins: Vec<crate::pins::Pin>,
     /// In page order and, within a page, file order, unsaved ones last.
@@ -316,6 +322,13 @@ fn scale_pages_changed(before: &ScaleStore, after: &ScaleStore) -> Vec<usize> {
 }
 
 impl Session {
+    pub fn page_labels(&self) -> &[Option<String>] { &self.page_labels }
+
+    pub fn load_page_labels(&mut self, labels: Vec<Option<String>>) {
+        self.page_labels = labels.clone();
+        self.file_page_labels = labels;
+    }
+
     pub fn highlights(&self) -> &[HighlightEntry] {
         &self.highlights
     }
@@ -415,18 +428,8 @@ impl Session {
     /// then the topmost that can be is used.
     pub fn layer_for_new(&mut self, preset: &str, colour: Option<[f32; 3]>) -> LayerId {
         if !self.can_edit() { return self.active_layer(); }
-        let wanted = if preset.trim().is_empty() { self.active_layer() } else { self.layers.named_path(preset) };
-        // A tool that names a colour gives it to a layer that has none.
-        if let (Some(colour), Some(layer), false) = (colour, self.layers.get(wanted), preset.trim().is_empty()) {
-            if layer.colour.is_none() {
-                self.layers.set_colour(wanted, Some(colour));
-            }
-        }
-        let usable = |id: LayerId| self.layers.is_visible(id) && !self.layers.is_locked(id);
-        if usable(wanted) {
-            return wanted;
-        }
-        self.layers.back_to_front().iter().rev().copied().find(|&id| usable(id)).unwrap_or(wanted)
+        let active = self.active_layer();
+        crate::layering::target_for_new(&mut self.layers, active, preset, colour)
     }
 
     /// The measurements: lengths, areas and the rest, with their quantities
@@ -672,6 +675,11 @@ impl Session {
     /// changed anything, and the uids of anything it added.
     fn perform(&mut self, command: Command) -> (Option<Step>, Vec<u64>) {
         match command {
+            Command::SetPageLabels(after) => {
+                if self.page_labels == after { return (None, Vec::new()); }
+                let before = std::mem::replace(&mut self.page_labels, after.clone());
+                (Some(Step::PageLabels { before, after }), Vec::new())
+            },
             Command::AddHighlights(highlights) => {
                 let uids: Vec<u64> = highlights
                     .into_iter()
@@ -838,6 +846,7 @@ impl Session {
 
     fn step_back(&mut self, step: &Step) {
         match step {
+            Step::PageLabels { before, .. } => self.page_labels = before.clone(),
             Step::Added(uids) => uids.iter().for_each(|&uid| {
                 self.take(uid);
             }),
@@ -883,6 +892,7 @@ impl Session {
 
     fn step_forward(&mut self, step: &Step) {
         match step {
+            Step::PageLabels { after, .. } => self.page_labels = after.clone(),
             Step::Added(uids) => uids.iter().for_each(|&uid| {
                 self.restore(uid);
             }),
@@ -920,7 +930,7 @@ impl Session {
                 Step::Removed(uid) => {
                     wanted.insert(*uid);
                 }
-                Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
+                Step::PageLabels { .. } | Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
                 Step::Measured { id, .. } => {
                     measures.insert(*id);
                 }
@@ -972,7 +982,9 @@ impl Session {
     }
 
     fn refresh(&mut self) {
-        self.dirty = self.new_highlights().next().is_some()
+        self.revision += 1;
+        self.dirty = self.page_labels != self.file_page_labels
+            || self.new_highlights().next().is_some()
             || self.new_markups().next().is_some()
             || self.deleted().next().is_some()
             || self.edits().next().is_some()
@@ -1000,6 +1012,9 @@ impl Session {
         self.saving.is_some()
     }
 
+    /// Changes monotonically across edits, undo, redo and file refreshes.
+    pub fn revision(&self) -> u64 { self.revision }
+
     pub fn block_editing(&mut self, blocked: bool) {
         self.editing_blocked = blocked;
         self.end_merge();
@@ -1020,6 +1035,7 @@ impl Session {
         let new_markups: Vec<&MarkupEntry> = self.new_markups().collect();
         let deleted: Vec<(u64, AnnotKey)> = self.deleted().collect();
         Changes {
+            page_labels: (self.page_labels != self.file_page_labels).then(|| self.page_labels.clone()),
             adds: adds.iter().map(|e| NewHighlight { page: e.hl.page, quads: e.hl.quads.clone(), color: e.hl.color, comment: e.hl.comment.clone() }).collect(),
             markups: new_markups.iter().map(|e| e.markup.clone()).collect(),
             deletes: deleted.iter().map(|(_, key)| *key).collect(),
@@ -1076,6 +1092,7 @@ impl Session {
         let measures_removed: Vec<MarkupId> =
             self.file_measures.values().filter(|m| self.measures.get(m.id).is_none()).map(|m| m.id).collect();
         self.saving = Some(Saving {
+            page_labels: changes.page_labels.clone(),
             pins: changes.pins.clone(),
             deleted: deleted.into_iter().map(|(uid, _)| uid).collect(),
             expected,
@@ -1200,6 +1217,7 @@ impl Session {
         if let Some(layers) = saving.layers {
             self.file_layers = *layers;
         }
+        if let Some(labels) = saving.page_labels { self.file_page_labels = labels; }
         if let Some(pins) = saving.pins {
             self.file_pins = pins;
         }

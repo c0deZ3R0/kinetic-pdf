@@ -18,6 +18,8 @@ pub enum Request {
     /// Headless/helper-render consumers may release it after their first render.
     StartSignatureAnalysis { generation: u64, file: u64 },
     Text { generation: u64, page: usize },
+    /// Explicit extraction does not get dropped when the page is off screen.
+    ExtractText { generation: u64, page: usize },
     /// `scale` is output pixels per PDF point.
     Render { generation: u64, page: usize, scale: f32 },
     /// Part of a page, for zooming in past what a whole-page image holds: the
@@ -40,7 +42,9 @@ pub enum Request {
     /// size: they go after the file's own pages, numbered on from them, before
     /// anything is written onto them (`arrange::append_pages`).
     Save { generation: u64, changes: Changes, arrangement: Option<Vec<crate::arrange::Sheet>>, new_pages: Vec<[f32; 2]> },
-    SaveAs { generation: u64, path: PathBuf, changes: Changes, arrangement: Option<Vec<crate::arrange::Sheet>>, new_pages: Vec<[f32; 2]> },
+    /// `overwrite: false` refuses an existing destination, including one created
+    /// while the save is prepared (automation's default; the Save As dialog confirms).
+    SaveAs { generation: u64, path: PathBuf, overwrite: bool, changes: Changes, arrangement: Option<Vec<crate::arrange::Sheet>>, new_pages: Vec<[f32; 2]> },
     /// Export selected sheets in their displayed order, including unsaved edits.
     /// Does not commit a save or replace the worker's open document.
     ExtractPages { generation: u64, path: PathBuf, changes: Changes, sheets: Vec<crate::arrange::Sheet>, new_pages: Vec<[f32; 2]> },

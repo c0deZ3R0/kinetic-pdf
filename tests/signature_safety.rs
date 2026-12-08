@@ -313,7 +313,7 @@ fn malformed_non_null_signature_values_fail_closed_at_discovery_and_mutation() {
             assert!(!discovery.allows_document_mutation(), "malformed non-null V was treated as unsigned (nested={nested})");
             tx.send(Request::Save { generation, changes: changes(true), arrangement: Some(sheets(true)), new_pages: blanks(true) }).unwrap();
             save_refused(&rx, generation, discovery);
-            tx.send(Request::SaveAs {
+            tx.send(Request::SaveAs { overwrite: true,
                 generation, path: target.clone(), changes: Changes::default(), arrangement: None, new_pages: vec![],
             }).unwrap();
             save_refused(&rx, generation, discovery);
@@ -361,7 +361,7 @@ fn worker_refuses_direct_mutation_of_signed_source_without_touching_files() {
         save_refused(&rx, generation, discovery);
         unchanged();
         for destination in [&target, &missing, &source] {
-            tx.send(Request::SaveAs {
+            tx.send(Request::SaveAs { overwrite: true,
                 generation, path: destination.clone(), changes: changes(edited),
                 arrangement: edited.then(|| sheets(true)), new_pages: blanks(edited),
             }).unwrap();
@@ -407,7 +407,7 @@ fn worker_refuses_direct_mutation_of_signed_source_without_touching_files() {
     // The conservative destination guard also refuses malformed/non-PDF files.
     // Replace the sentinel with a valid unsigned PDF for the positive save case.
     std::fs::write(&target, &unsigned).unwrap();
-    tx.send(Request::SaveAs {
+    tx.send(Request::SaveAs { overwrite: true,
         generation: 20, path: target.clone(), changes: changes(true), arrangement: None, new_pages: vec![],
     }).unwrap();
     let mut switched = false;
@@ -448,7 +448,7 @@ fn unsigned_source_cannot_overwrite_a_detected_signed_destination() {
     let generation = 1;
     assert_eq!(open_discovery(&tx, &rx, generation, &source, &unsigned), SignatureDiscovery::NoSignaturesDetected);
     for edited in [false, true] {
-        tx.send(Request::SaveAs {
+        tx.send(Request::SaveAs { overwrite: true,
             generation, path: target.clone(), changes: changes(edited),
             arrangement: edited.then(|| sheets(true)), new_pages: blanks(edited),
         }).unwrap();

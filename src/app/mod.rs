@@ -37,12 +37,14 @@ use crate::cache::{self, Cache};
 use crate::worker::{self, Wanted, MAX_SEARCH_HITS};
 
 mod about;
+mod actions;
 mod files;
 mod print;
 mod arrange;
 mod clip;
 mod compare;
 mod context;
+mod control;
 mod copying;
 mod discard;
 mod drag;
@@ -123,7 +125,6 @@ struct Doc {
     sizes: Vec<Vec2>,
     /// What the file calls each page -- the sheet name, in a drawing set.
     /// Empty where the file names nothing, which many do.
-    labels: Vec<Option<String>>,
     /// The size most pages share; fit-to-width and shrinking work from it.
     usual_size: Vec2,
     /// Each page's rotation and visible box, once the worker has read it.
@@ -226,7 +227,6 @@ impl Doc {
             self.sizes.push(vec2(width, height));
             let bounds = PdfBox { left: 0.0, bottom: 0.0, right: width, top: height };
             self.geometry.push(Some(PageGeometry { rotation: 0, bounds }));
-            self.labels.push(None);
         }
     }
 }
@@ -401,6 +401,7 @@ struct Search {
 }
 
 pub struct App {
+    control: control::Control,
     temporary_documents: Vec<tempfile::TempDir>,
     new_document: Option<files::NewPdfDialog>,
     signatures: signatures::State,
@@ -645,6 +646,7 @@ impl App {
         worker::trace(format_args!("ui: {} MB for squares and {} MB for spares", tile_budget >> 20, spare_budget >> 20));
 
         let mut app = Self {
+            control: control::Control::new(&cc.egui_ctx),
             temporary_documents: Vec::new(),
             new_document: None,
             print_options: None,
@@ -830,6 +832,11 @@ impl App {
     }
 
     fn save_to(&mut self, target: Option<PathBuf>) {
+        self.save_to_checked(target, true);
+    }
+
+    /// `overwrite: false` (automation) refuses an existing Save As destination.
+    fn save_to_checked(&mut self, target: Option<PathBuf>, overwrite: bool) {
         if self.signature_signing() || self.signature_drawing() { return; }
         if matches!(self.lifecycle.status(), Status::Saving | Status::Opening | Status::Unavailable) {
             return;
@@ -857,7 +864,7 @@ impl App {
         doc.session.block_editing(arrangement.is_some());
         self.popup = None;
         let request = match target {
-            Some(path) => Request::SaveAs { generation, path, changes, arrangement, new_pages },
+            Some(path) => Request::SaveAs { generation, path, changes, arrangement, new_pages, overwrite },
             None => Request::Save { generation, changes, arrangement, new_pages },
         };
         if self.tx.send(request).is_err() {
@@ -870,6 +877,7 @@ impl App {
 
     fn drain_replies(&mut self, ctx: &egui::Context) {
         while let Ok(reply) = self.rx.try_recv() {
+            self.control.observe_reply(&reply);
             match reply {
                 Reply::Fatal(message) => {
                     self.fatal = Some(message);
@@ -917,7 +925,6 @@ impl App {
                         snapshot,
                         usual_size: previous_usual.unwrap_or_else(|| usual_page_size(&sizes)),
                         geometry: vec![None; sizes.len()],
-                        labels: page_labels,
                         sizes,
                         arrange: crate::arrange::Arrangement::new(page_sizes.len()),
                         session: {
@@ -933,6 +940,7 @@ impl App {
                         text_pending: HashSet::new(),
                         render: render::RenderState { reader, thumbs, save_previews, ..Default::default() },
                     });
+                    if let Some(doc) = self.doc.as_mut() { doc.session.load_page_labels(page_labels); }
                     // Every thumbnail kept from before, read now rather than as
                     // each page scrolls into view: read as they come, they land
                     // a frame or several after the page, which shows blank until
@@ -1424,6 +1432,9 @@ impl eframe::App for App {
         }
         self.drain_replies(&ctx);
         self.poll_signatures();
+        self.drain_control();
+        self.tick_demo();
+        self.paint_control_preview();
         self.settle_picked();
         self.handle_close(&ctx);
         // Answer window shortcuts before deciding whether to prepare another
