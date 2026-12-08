@@ -1,12 +1,17 @@
-//! Materialize the bundled Claude installer on request; Claude owns installation.
+//! Prepare the bundled Claude installer and reveal it in Windows Explorer.
+//! Claude Desktop owns installation.
 //! PATH: src/app/settings/extension.rs
 //! CONSUMED BY: the local Assistant access Settings page.
 use std::{fs, io::{self, Write}, path::{Path, PathBuf}};
 
+fn installer_path(root: &Path) -> PathBuf {
+    root.join("kinetic-pdf").join("extensions").join("Kinetic-PDF.mcpb")
+}
+
 fn extract(root: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    let dir = root.join("kinetic-pdf").join("extensions");
-    fs::create_dir_all(&dir)?;
-    let path = dir.join("Kinetic-PDF.mcpb");
+    let path = installer_path(root);
+    let dir = path.parent().expect("installer has a containing folder");
+    fs::create_dir_all(dir)?;
     if fs::metadata(&path).is_ok_and(|m| m.len() == bytes.len() as u64) && fs::read(&path)? == bytes { return Ok(path); }
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(bytes)?;
@@ -24,11 +29,23 @@ pub(super) fn prepare() -> io::Result<PathBuf> {
 
 pub(super) fn reveal() -> io::Result<()> {
     use std::os::windows::process::CommandExt;
-    let file = app_data()?.join("kinetic-pdf/extensions/Kinetic-PDF.mcpb");
-    if !file.is_file() { return Err(io::Error::other("Installer missing. Turn MCP off and enable it again to prepare the file.")); }
-    // Explorer requires the comma and quoted absolute path in a single switch.
-    std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{}\"", file.display())).spawn()?;
+    let file = prepare()?;
+    std::process::Command::new("explorer.exe").raw_arg(explorer_select_arg(&file)).spawn()?;
     Ok(())
+}
+
+fn explorer_select_arg(file: &Path) -> std::ffi::OsString {
+    // Explorer's /select parser needs native separators even though filesystem APIs accept '/'.
+    let mut arg = std::ffi::OsString::from("/select,\"");
+    arg.push(file);
+    arg.push("\"");
+    arg
+}
+
+#[test]
+fn explorer_selects_the_installer_using_a_native_path() {
+    let file = installer_path(Path::new(r"C:\Users\Test User\AppData\Local"));
+    assert_eq!(explorer_select_arg(&file), r#"/select,"C:\Users\Test User\AppData\Local\kinetic-pdf\extensions\Kinetic-PDF.mcpb""#);
 }
 
 #[test]

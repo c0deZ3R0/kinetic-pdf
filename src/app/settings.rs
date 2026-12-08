@@ -154,13 +154,18 @@ impl App {
             });
         if let Some(i) = selected { ctx.data_mut(|d| d.insert_temp(client_key, i)); }
         if selected == Some(0) {
+            ui.strong("How to install the Claude Desktop extension");
             #[cfg(all(windows, bundled_mcpb))]
-            if ui.add_enabled(view.every, egui::Button::new("Show extension in folder")).on_disabled_hover_text("Confirm Enable MCP first to prepare the installer.").clicked() {
-                if let Err(e) = extension::reveal() { self.toast(format!("Could not show Claude extension: {e}")); }
+            {
+                ui.small("1. In Kinetic PDF, confirm Enable MCP, then click Show extension in folder to locate Kinetic-PDF.mcpb.");
+                ui.small("2. In Claude Desktop, go to Settings → Extensions → Advanced settings → Install Extension…");
+                ui.small("3. Select Kinetic-PDF.mcpb and confirm the installation. No token is needed.");
+                if ui.add_enabled(view.every, egui::Button::new("Show extension in folder")).on_disabled_hover_text("Confirm Enable MCP first to prepare the installer.").clicked() {
+                    if let Err(e) = extension::reveal() { self.toast(format!("Could not show Claude extension: {e}")); }
+                }
             }
             #[cfg(not(all(windows, bundled_mcpb)))]
-            ui.small("The extension installer is not bundled with this build.");
-            ui.small("In Claude Desktop, choose Install Extension… and select Kinetic-PDF.mcpb. No token needed.");
+            ui.small("This build does not include the installer. Use a Kinetic PDF build that bundles the Claude Desktop extension.");
         } else if let Some(i) = selected {
             if let Ok(Some((url, has_token))) = status {
             if i == 4 { ui.monospace(&url); }
