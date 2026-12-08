@@ -1,16 +1,16 @@
 //! The read/write tool pair shared by the MCP area tools (markups, layers,
-//! sheets, pins).
+//! sheets, pins, workspace), and the wait for pages still being read.
 //!
 //! Each area has a read-only tool and a write tool over one `operation`-tagged
 //! request enum: arguments are `{target, request}`, each tool's schema lists only
 //! its own operations, and a call for the other tool's operation is refused before
 //! it reaches the app. Replies are `{target, dirty, data}` from `Handler::area`.
 //! Requests that need a page's vector shapes wait while the app answers `busy`
-//! (`Handler::submit_waiting`) rather than handing the wait to the client.
-//! The vectors read tool still has its own copy of that loop in `vectors.rs`.
+//! (`Handler::submit_waiting`, also used by the vectors tool) rather than
+//! handing the wait to the client.
 //!
 //! PATH: src/mcp/area.rs
-//! CONSUMED BY: src/mcp/{markups,layers,sheets,pins}.rs
+//! CONSUMED BY: src/mcp/{markups,layers,sheets,pins,workspace,vectors}.rs
 use super::*;
 use control::DocumentTarget;
 use rmcp::schemars::{self, JsonSchema};
@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 /// How long a call waits for a page's vectors to be read.
 const WAIT: Duration = Duration::from_secs(25);
 /// How often it asks again meanwhile.
-const RETRY: Duration = Duration::from_millis(150);
+const RETRY: Duration = Duration::from_millis(50);
 
 /// Arguments of every area tool: the target and one area request.
 #[derive(Deserialize, JsonSchema)]

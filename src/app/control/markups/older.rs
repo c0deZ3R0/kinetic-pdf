@@ -1,6 +1,6 @@
 //! Edits and geometry changes for highlights and drawings held the older way.
 //!
-//! `list_annotations` gives these numeric ids. They change through the Session
+//! Markups `list` gives these numeric ids (`highlight` and `drawing` kinds). They change through the Session
 //! commands the Quantities table and details panel use: `EditNote` for the note
 //! (and a new highlight's colour), `SetAuthor`, and for a drawing this session
 //! made, `Restyle`, `MoveMarkup` and `Reshape`. What the file already draws keeps
@@ -239,6 +239,24 @@ mod tests {
         assert_eq!(refused(&mut app, Edit { name: Some("Note".into()), ..edit(&new_note) }), ErrorCode::Unsupported);
         let width = serde_json::json!({"style": {"width": 3.0}});
         assert_eq!(refused(&mut app, Edit { settings: Some(width), ..edit(&new_note) }), ErrorCode::InvalidParameters, "only the colour");
+    }
+
+    #[test]
+    fn list_shows_highlights_and_older_drawings_beside_measurements() {
+        let (mut app, [filed_note, filed_drawing, new_note, new_drawing]) = setup();
+        let list = |kinds: &[&str]| Request::List { page: Some(1), region: None, layer: None, kinds: kinds.iter().map(|k| k.to_string()).collect(), preset: None, label: None, vertices: true, totals: None, offset: 0, limit: None };
+        let Reply::Listed { items, loading, .. } = run(&mut app, list(&[])).unwrap() else { panic!() };
+        assert!(loading, "the test document's highlights are never all read");
+        let found = |id: &str| items.iter().find(|item| item.id == id).unwrap();
+        assert_eq!((found(&filed_note).kind.as_str(), found(&filed_note).file_drawn), ("highlight", true));
+        assert_eq!((found(&new_note).label.as_str(), found(&new_note).file_drawn), ("new", false));
+        assert_eq!(found(&new_note).vertices.as_ref().unwrap()[0].len(), 4, "a band's corners");
+        assert_eq!((found(&new_drawing).kind.as_str(), found(&new_drawing).tool.as_deref()), ("drawing", Some("draw.rectangle")));
+        assert!(found(&filed_drawing).file_drawn && found(&new_drawing).layer.is_none());
+        let Reply::Listed { items, .. } = run(&mut app, list(&["highlight"])).unwrap() else { panic!() };
+        assert_eq!(items.len(), 2);
+        let Reply::Listed { items, .. } = run(&mut app, list(&["draw.rectangle"])).unwrap() else { panic!() };
+        assert_eq!(items.len(), 2, "a tool kind matches older drawings too");
     }
 
     #[test]

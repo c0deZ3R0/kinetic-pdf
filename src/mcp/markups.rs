@@ -15,11 +15,11 @@ use serde_json::{Map, Value};
 const SPLIT: Split = Split {
     read: (
         "kinetic_read_markups",
-        "Read measurements, drawn shapes and text boxes with quantities (m, m², m³, count, degrees), validity, layer and preset, filtered by page, region, layer, kind, preset or label and paged; optional totals by preset, layer, page or kind. Or read the Quantities table rows. Does not change the PDF. Highlights and imported drawings are in list_annotations.",
+        "Read everything drawn over the pages (measurements, shapes, text boxes, highlights, older drawings) with quantities (m, m², m³, count, degrees), validity, layer and preset, filtered by page, region, layer, kind, preset or label and paged; optional totals by preset, layer, page or kind. Or read the Quantities table rows. Does not change the PDF.",
     ),
     write: (
         "kinetic_markups",
-        "Place many markups or measurements as one undoable edit (validate_only checks without editing), edit or reshape them by id, delete or select them, preview and commit one shape, or export the Quantities table as CSV. Pass the latest target. Never saves the PDF.",
+        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Pass the latest target. Never saves the PDF.",
     ),
     reads: &["list", "quantities"],
 };

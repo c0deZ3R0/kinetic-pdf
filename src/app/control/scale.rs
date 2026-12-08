@@ -4,11 +4,12 @@
 //! Commit via Session; never alter other pages, detail viewports or explicit overrides.
 //!
 //! PATH: src/app/control/scale.rs
-//! CONSUMED BY: src/app/control.rs (get_page_scale, verify_page_scale, set_page_scale).
+//! CONSUMED BY: src/app/control.rs (get_page_scale, verify_page_scale, set_page_scale,
+//! set_unverified_page_scale).
 mod check;
 use super::*;
 use api::page_scale::{AxisRatios, Calibration, Dimension, PageScale, Reference};
-use markup_model::{Pt, Rect as PageRect, Scale, ScaleId, ScaleRef, Viewport, ViewportId};
+use markup_model::{Pt, Rect as PageRect, Scale, ScaleId, ScaleRef, ScaleStore, Viewport, ViewportId};
 use markup_model::scale::{MAX_AXIS_SKEW_DEGREES, METRES_PER_POINT};
 
 // Persist the qualification in the human-readable PDF /Measure ratio label, not the numeric units.
@@ -128,54 +129,78 @@ impl App {
         self.control_editable()?;
         let (file_page, geometry) = self.scale_context(page)?;
         let r = ratios(&Calibration::Ratios { horizontal, vertical }, geometry)?;
-        if self.control.failed_scale_check.as_ref().is_some_and(|(t,p,tried)| Some(t) == self.control_state().document.as_ref()
-            && *p == file_page && tried.horizontal == r.horizontal && tried.vertical == r.vertical) {
+        let target = self.control_state().document;
+        let failed_before = |(t, p, tried): &(DocumentTarget, u32, AxisRatios)| Some(t) == target.as_ref() && *p == file_page && tried.horizontal == r.horizontal && tried.vertical == r.vertical;
+        if self.control.failed_scale_check.as_ref().is_some_and(failed_before) {
             return Err(invalid("This scale failed a known dimension check. Resolve the discrepancy rather than applying it as unchecked."));
         }
         self.apply_control_scale(page, file_page, geometry, r, true)
     }
 
     fn apply_control_scale(&mut self, page: u32, file_page: u32, geometry: PageGeometry, ratios: AxisRatios, unverified: bool) -> Result<api::Data, Error> {
-        let AxisRatios { horizontal, vertical } = ratios;
-        {
-            let doc = self.doc.as_ref().unwrap();
-            let store = doc.session.scales();
-            let default = store.page_default(file_page);
-            let existing = default.and_then(|vp| store.scale(vp.scale));
-            let mut value = Scale::from_ratio(existing.map_or_else(ScaleId::new, |s| s.id), horizontal).map_err(|e| invalid(e.to_string()))?;
-            if horizontal != vertical {
-                value = value.with_vertical(1.0, vertical * METRES_PER_POINT, geometry.rotation).map_err(|e| invalid(e.to_string()))?;
-            }
-            value.display = existing.map_or_else(|| self.units.display(), |s| s.display);
-            value.precision = existing.map_or_else(|| self.units.precision(), |s| s.precision);
-            if unverified { value.label.push_str(UNVERIFIED); }
-            if !existing.is_some_and(|old| old.metres_per_point_x == value.metres_per_point_x && old.metres_per_point_y == value.metres_per_point_y
-                && old.label.ends_with(UNVERIFIED) == unverified) {
-                // A page-only write must not recalibrate other users of the scale (the
-                // interactive panel intentionally supports recalibrating linked pages).
-                if let Some(vp) = default {
-                    let linked = store.pages().any(|p| store.viewports(p).iter().any(|v| v.id != vp.id && v.scale == vp.scale))
-                        || doc.session.measures().iter().any(|(m, _)| m.scale_ref == ScaleRef::Override(vp.scale));
-                    if linked { value.id = ScaleId::new(); }
-                }
-                let mut updated = store.clone();
-                let scale = value.id;
-                updated.set_scale(value);
-                if let Some(vp) = default {
-                    updated.set_viewport(Viewport { scale, ..vp.clone() });
-                } else {
-                    let b = geometry.bounds;
-                    let bbox = PageRect::from_corners(Pt::new(b.left.into(), b.bottom.into()), Pt::new(b.right.into(), b.top.into()));
-                    // /VP lookup is last match wins; detail viewports must still win.
-                    updated.insert_viewport(Viewport { id: ViewportId::new(), page: file_page, bbox, name: String::new(), scale, whole_page: true }, 0);
-                }
-                self.doc.as_mut().unwrap().session.apply(Command::SetScales(updated));
-            }
+        if let Some(updated) = self.scales_with(file_page, geometry, ratios, unverified)? {
+            self.doc.as_mut().unwrap().session.apply(Command::SetScales(updated));
         }
         self.control.verified_scale = None;
-        if unverified { self.toast(format!("Page {page}: printed scale applied — not independently verified.")); }
+        if unverified {
+            self.toast(format!("Page {page}: printed scale applied — not independently verified."));
+        }
         Ok(self.scale_result(page, file_page, geometry))
     }
+
+    /// The document's scales with `ratios` as the page's default; `None` when that
+    /// is already so. A page-only write must not recalibrate other users of the
+    /// scale (the interactive panel intentionally supports recalibrating linked
+    /// pages), so a shared scale is split off under a new id.
+    fn scales_with(&self, file_page: u32, geometry: PageGeometry, ratios: AxisRatios, unverified: bool) -> Result<Option<ScaleStore>, Error> {
+        let AxisRatios { horizontal, vertical } = ratios;
+        let doc = self.doc.as_ref().unwrap();
+        let store = doc.session.scales();
+        let default = store.page_default(file_page);
+        let existing = default.and_then(|vp| store.scale(vp.scale));
+        let mut value = Scale::from_ratio(existing.map_or_else(ScaleId::new, |s| s.id), horizontal).map_err(|e| invalid(e.to_string()))?;
+        if horizontal != vertical {
+            value = value.with_vertical(1.0, vertical * METRES_PER_POINT, geometry.rotation).map_err(|e| invalid(e.to_string()))?;
+        }
+        value.display = existing.map_or_else(|| self.units.display(), |s| s.display);
+        value.precision = existing.map_or_else(|| self.units.precision(), |s| s.precision);
+        if unverified {
+            value.label.push_str(UNVERIFIED);
+        }
+        if existing.is_some_and(|old| same_calibration(old, &value, unverified)) {
+            return Ok(None);
+        }
+        if default.is_some_and(|vp| shared_scale(store, vp, doc.session.measures())) {
+            value.id = ScaleId::new();
+        }
+        let mut updated = store.clone();
+        let scale = value.id;
+        updated.set_scale(value);
+        match default {
+            Some(vp) => {
+                updated.set_viewport(Viewport { scale, ..vp.clone() });
+            }
+            None => {
+                let b = geometry.bounds;
+                let bbox = PageRect::from_corners(Pt::new(b.left.into(), b.bottom.into()), Pt::new(b.right.into(), b.top.into()));
+                // /VP lookup is last match wins; detail viewports must still win.
+                updated.insert_viewport(Viewport { id: ViewportId::new(), page: file_page, bbox, name: String::new(), scale, whole_page: true }, 0);
+            }
+        }
+        Ok(Some(updated))
+    }
+}
+
+/// Whether `value` calibrates exactly as `old` does, verified or not alike.
+fn same_calibration(old: &Scale, value: &Scale, unverified: bool) -> bool {
+    old.metres_per_point_x == value.metres_per_point_x && old.metres_per_point_y == value.metres_per_point_y && old.label.ends_with(UNVERIFIED) == unverified
+}
+
+/// Whether anything besides the page default `vp` uses its scale: another
+/// viewport, or a measurement overriding to it.
+fn shared_scale(store: &ScaleStore, vp: &Viewport, measures: &markup_model::MarkupStore) -> bool {
+    let other_viewport = store.pages().any(|p| store.viewports(p).iter().any(|v| v.id != vp.id && v.scale == vp.scale));
+    other_viewport || measures.iter().any(|(m, _)| m.scale_ref == ScaleRef::Override(vp.scale))
 }
 
 #[cfg(test)]
@@ -247,7 +272,11 @@ mod tests {
     fn calibration_uses_displayed_axes_and_shared_source_page_of_turned_copy() {
         let mut app = setup();
         assert!(read(&mut app, 1).is_none());
-        app.sheets_mut(|a| { a.click(0, false, false); a.duplicate(); a.rotate(1); });
+        app.sheets_mut(|a| {
+            a.click(0, false, false);
+            a.duplicate();
+            a.rotate(1);
+        });
         // Native /Rotate=90, copy turned a further 90: displayed horizontal is PDF x on the copy.
         let h = reference([100., 100.], [172., 100.], 2.54); // one inch on paper corresponds to 100 inches
         let v = reference([100., 100.], [100., 172.], 0.254);
@@ -279,7 +308,8 @@ mod tests {
         assert_eq!(r.checks[1].axis, Axis::Horizontal); // PDF y on the rotated fixture
         assert!((r.checks[1].calculated_metres - 2.286).abs() < 1e-9 && (r.checks[1].error_percent + 10.).abs() < 1e-9);
         assert!(run(&mut app, set(1, &id)).is_err(), "failed recheck supersedes old pass");
-        let mut vertical_only = witnesses(1.27, 2.54); vertical_only.truncate(1);
+        let mut vertical_only = witnesses(1.27, 2.54);
+        vertical_only.truncate(1);
         let partial = report(probe(&mut app, 1, Some(proposed(100., Some(50.))), vertical_only, None).unwrap());
         assert!(!partial.passed && partial.verification_id.is_none());
         assert_eq!(partial.missing_axes, [Axis::Horizontal]);

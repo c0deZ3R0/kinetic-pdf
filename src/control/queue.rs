@@ -1,4 +1,10 @@
-//! Bounded handoff to the app thread. Dropping a ticket cancels queued work.
+//! Control queue - the bounded handoff from transports to the app thread.
+//!
+//! Holds at most 32 requests. Dropping a ticket, its deadline passing, or access
+//! being revoked cancels queued work before it runs; the app is woken to drain it.
+//!
+//! PATH: src/control/queue.rs
+//! CONSUMED BY: src/mcp (submit), src/app/control.rs (drain each frame)
 use super::{Error, ErrorCode, Request, Result};
 use std::sync::{
     atomic::{AtomicBool, Ordering},

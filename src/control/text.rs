@@ -9,13 +9,13 @@
 //!
 //! Boxes are PDF points in unrotated user space (bottom-left origin, crop
 //! offsets included). `placeable` boxes lie inside the exact visible page and
-//! are accepted by `add_highlights`; `extent` boxes only describe where
+//! are accepted as highlight quads; `extent` boxes only describe where
 //! something is. Responses are budgeted by item count, boxes and serialized
 //! bytes, and always make forward progress. Pure functions: run on the UI
 //! thread without PDFium.
 //!
 //! PATH: src/control/text.rs
-//! CONSUMED BY: src/app/control.rs (read_text, search_results, list_annotations)
+//! CONSUMED BY: src/app/control/reads.rs (read_text, search_results), src/app/control/markups (list extents)
 use super::{Error, ErrorCode, PdfRect, TextDetail};
 use crate::domain::{PageGeometry, PdfBox, TextChar};
 use serde::{Deserialize, Serialize};
@@ -71,7 +71,7 @@ pub struct TextLine {
     /// `p{page}-l{n}`: stable for this document target, independent of region and paging.
     pub id: String,
     pub text: String,
-    /// The visible part of the run's glyph boxes; a valid `add_highlights` quad.
+    /// The visible part of the run's glyph boxes; a valid highlight quad.
     /// Absent when the run lies wholly outside the visible page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<PdfRect>,
@@ -232,8 +232,8 @@ pub fn extent(b: PdfBox) -> PdfRect {
     PdfRect { left: snap_down(b.left), bottom: snap_down(b.bottom), right: snap_up(b.right), top: snap_up(b.top) }
 }
 
-/// The part of `b` on the visible page `page`, as a box `add_highlights`
-/// accepts: covering that part, inside `page`, with positive size, rounded
+/// The part of `b` on the visible page `page`, as a box a highlight quad
+/// takes: covering that part, inside `page`, with positive size, rounded
 /// outward to 0.01 pt where that stays inside. `None` when nothing of `b` is
 /// visible; an off-page glyph never yields a sliver along the page edge.
 pub fn placeable(b: PdfBox, page: PdfBox) -> Option<PdfRect> {

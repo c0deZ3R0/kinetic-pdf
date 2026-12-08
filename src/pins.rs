@@ -3,7 +3,7 @@
 //! plain text, not images or an index. Markers are a viewer overlay.
 //!
 //! PATH: src/pins.rs
-//! CONSUMED BY: Session, PDF reader/writer, Pins panel and assistant control.
+//! CONSUMED BY: Session, PDF reader/writer, Pins panel, the pins control area and findings.
 
 use std::collections::HashSet;
 use pdf_content::lopdf::{Document, IncrementalDocument, Object, StringFormat};
@@ -11,17 +11,24 @@ use serde::{Deserialize, Serialize};
 
 const KEY: &[u8] = b"KPDFPins";
 
+/// A note kept on a pin at the user's request, and what it rests on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Finding {
     pub note: String,
     pub source: Source,
 }
 
+/// Where a finding comes from: the page's text, a look at it, the user, or inference.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[cfg_attr(feature = "mcp", schemars(crate = "rmcp::schemars"))]
-pub enum Source { SelectableText, VisualInspection, UserProvided, Inferred }
+pub enum Source {
+    SelectableText,
+    VisualInspection,
+    UserProvided,
+    Inferred,
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Pin {

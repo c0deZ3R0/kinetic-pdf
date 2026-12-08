@@ -1,8 +1,8 @@
-//! Positioned reads - read_text, search_results and list_annotations.
+//! Positioned reads - read_text and search_results.
 //!
 //! Answers the read commands that return geometry. Text boxes and search quads
-//! are clipped to the page's exact visible box and are valid `add_highlights`
-//! input; annotation bounds are geometry extents. Work is bounded: filters and
+//! are clipped to the page's exact visible box and are valid highlight `quads`
+//! for markups `place`. Work is bounded: filters and
 //! paging run before response objects are built, and each response has an
 //! item, box and byte budget (`crate::control::text`). Runs on the UI thread;
 //! text and geometry come from the worker, never from PDFium here.
@@ -11,11 +11,8 @@
 //! CONSUMED BY: src/app/control.rs (control_dispatch)
 use super::*;
 use crate::control::text;
-use crate::domain::MeasureMarkup;
-use crate::session::MarkupEntry;
 
 const DEFAULT_RESULTS: u32 = 100;
-const DEFAULT_ANNOTATIONS: u32 = 200;
 const MAX_ITEMS: u32 = 1_000;
 
 fn checked_items(limit: Option<u32>, default: u32) -> std::result::Result<usize, Error> {
@@ -26,10 +23,6 @@ fn checked_items(limit: Option<u32>, default: u32) -> std::result::Result<usize,
     Ok(limit as usize)
 }
 
-fn overlaps(b: &PdfBox, r: &PdfBox) -> bool {
-    b.left <= r.right && b.right >= r.left && b.bottom <= r.top && b.top >= r.bottom
-}
-
 fn paging(command: &str, offset: usize, total: usize, next: Option<usize>, same: &str) -> api::Paging {
     api::Paging {
         total,
@@ -38,12 +31,6 @@ fn paging(command: &str, offset: usize, total: usize, next: Option<usize>, same:
         truncated: next.is_some(),
         note: next.map(|end| text::continuation(command, "items", offset, end, total, same)),
     }
-}
-
-enum Entry<'a> {
-    Highlight(&'a HighlightEntry),
-    Markup(&'a MarkupEntry),
-    Measure(&'a MeasureMarkup),
 }
 
 impl App {
@@ -106,68 +93,6 @@ impl App {
             paging: paging("search_results", offset as usize, hits.len(), next, "query"),
         })
     }
-
-    pub(super) fn control_annotations(&mut self, page: Option<u32>, region: Option<api::PdfRect>, offset: u32, limit: Option<u32>) -> std::result::Result<api::Data, Error> {
-        self.want_measurements();
-        let limit = checked_items(limit, DEFAULT_ANNOTATIONS)?;
-        if region.is_some() && page.is_none() {
-            return Err(invalid("A region filter needs a page"));
-        }
-        let region = region.map(checked_rect).transpose()?;
-        let sheet = page.map(|p| self.control_page(p)).transpose()?;
-        let doc = self.control_document()?;
-        let only = sheet.and_then(|s| doc.sheet_page(s));
-        let measure_box = |m: &MeasureMarkup| {
-            m.geometry.bounds().map(|r| PdfBox { left: r.min.x as f32, bottom: r.min.y as f32, right: r.max.x as f32, top: r.max.y as f32 })
-        };
-        let union = |quads: &[PdfBox]| {
-            quads.iter().copied().reduce(|a, b| PdfBox { left: a.left.min(b.left), bottom: a.bottom.min(b.bottom), right: a.right.max(b.right), top: a.top.max(b.top) })
-        };
-        let place = |entry: &Entry| -> (usize, Option<PdfBox>) {
-            match entry {
-                Entry::Highlight(e) => (e.hl.page, union(&e.hl.quads)),
-                Entry::Markup(e) => (e.markup.page, Some(e.markup.bounds).filter(|b| !b.is_empty())),
-                Entry::Measure(m) => (m.page as usize, measure_box(m)),
-            }
-        };
-        // Filter on references first; only the returned window is cloned.
-        let entries: Vec<(Entry, usize, Option<PdfBox>)> = doc
-            .session
-            .highlights()
-            .iter()
-            .map(Entry::Highlight)
-            .chain(doc.session.markups().iter().map(Entry::Markup))
-            .chain(doc.session.measures().iter().map(|(m, _)| Entry::Measure(m)))
-            .map(|entry| {
-                let (file_page, bounds) = place(&entry);
-                (entry, file_page, bounds)
-            })
-            .filter(|(_, file_page, bounds)| {
-                only.is_none_or(|p| p == *file_page) && region.is_none_or(|r| bounds.is_some_and(|b| overlaps(&b, &r)))
-            })
-            .collect();
-        let (items, next) = text::window(entries.len(), offset as usize, limit, |i| {
-            let (entry, file_page, bounds) = &entries[i];
-            // A filtered read names the sheet asked for, even when an earlier
-            // sheet duplicates the same page.
-            let page = match sheet {
-                Some(s) => Some(s + 1),
-                None => doc.first_sheet_showing(*file_page).map(|p| p + 1),
-            };
-            let (id, kind, comment, can_reshape) = match entry {
-                Entry::Highlight(e) => (e.uid.to_string(), "highlight".to_string(), e.hl.comment.clone(), false),
-                Entry::Markup(e) => (e.uid.to_string(), e.markup.kind.label().to_string(), e.markup.comment.clone(), e.markup.key.is_none()),
-                Entry::Measure(m) => (m.id.to_nm(), format!("{:?}", m.kind), m.meta.label.clone(), true),
-            };
-            let item = api::Annotation { id, page, kind, comment, can_reshape, bounds: bounds.map(text::extent) };
-            (item, 1)
-        })?;
-        Ok(api::Data::Annotations {
-            items,
-            complete: doc.highlights_done && doc.measurements == MeasureRead::Ready,
-            paging: paging("list_annotations", offset as usize, entries.len(), next, "page and region"),
-        })
-    }
 }
 
 #[cfg(test)]
@@ -175,6 +100,7 @@ mod tests {
     use super::super::super::tests::app_with_a_document;
     use super::*;
     use crate::domain::Erasure;
+    use api::markups::{Anchor, Item, Placement, Reply, Request as Markups};
     use api::{Command as C, PdfRect, TextDetail};
 
     const CROP: PdfBox = PdfBox { left: 30.0, bottom: 40.0, right: 570.0, top: 760.0 };
@@ -207,15 +133,28 @@ mod tests {
             other => panic!("expected text, got {other:?}"),
         }
     }
-    fn annotations(app: &mut App, page: Option<u32>, region: Option<PdfRect>) -> (Vec<api::Annotation>, api::Paging) {
-        match run(app, C::ListAnnotations { page, region, offset: 0, limit: None }).unwrap().data {
-            Some(api::Data::Annotations { items, paging, .. }) => (items, paging),
-            other => panic!("expected annotations, got {other:?}"),
+    /// The test document stores no measurements, so they count as read.
+    fn no_stored_measurements(app: &mut App) {
+        app.doc.as_mut().unwrap().measurements = MeasureRead::Ready;
+    }
+    /// What markups `list` gives, a page of `limit` from `offset`.
+    fn listed(app: &mut App, page: Option<u32>, region: Option<PdfRect>, offset: u32, limit: Option<u32>) -> Result<(Vec<Item>, api::Paging), Error> {
+        no_stored_measurements(app);
+        let filter = Markups::List { page, region, layer: None, kinds: Vec::new(), preset: None, label: None, vertices: false, totals: None, offset, limit };
+        match run(app, C::Markups { request: filter })?.data {
+            Some(api::Data::Markups(Reply::Listed { items, paging, .. })) => Ok((items, paging)),
+            other => panic!("expected markups, got {other:?}"),
         }
     }
+    fn annotations(app: &mut App, page: Option<u32>, region: Option<PdfRect>) -> (Vec<Item>, api::Paging) {
+        listed(app, page, region, 0, None).unwrap()
+    }
+    /// A highlight over `quads`, placed as markups place highlights.
     fn highlight(app: &mut App, page: u32, quads: Vec<PdfRect>) -> String {
-        match run(app, C::AddHighlights { placements: vec![api::HighlightPlacement { page, quads }], comment: String::new(), color: [1.0, 1.0, 0.0] }).unwrap().data {
-            Some(api::Data::Identifiers(ids)) => ids[0].clone(),
+        no_stored_measurements(app);
+        let item = Placement { kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: String::new(), colour: None };
+        match run(app, C::Markups { request: Markups::Place { items: vec![item], validate_only: false } }).unwrap().data {
+            Some(api::Data::Markups(Reply::Placed { ids, .. })) => ids[0].clone(),
             other => panic!("expected an id, got {other:?}"),
         }
     }
@@ -236,7 +175,7 @@ mod tests {
             assert_eq!(read.page_bounds, Some(text::rect(CROP)));
             let texts: Vec<_> = read.lines.iter().map(|l| l.text.as_str()).collect();
             assert_eq!(texts, ["GRID C", "EDGE", "GONE"]);
-            assert_eq!(read.lines[1].bounds.unwrap().right, 570.0, "clamped so add_highlights accepts it");
+            assert_eq!(read.lines[1].bounds.unwrap().right, 570.0, "clamped so a highlight accepts it");
             assert!(read.lines[2].off_page && read.lines[2].bounds.is_none(), "off-page text is readable but not placeable");
             let word = read.lines[0].words.as_ref().unwrap()[1].bounds.unwrap();
             for (quad, expected) in [(read.lines[0].bounds.unwrap(), "GRID C"), (read.lines[1].bounds.unwrap(), "EDGE"), (word, "C")] {
@@ -250,8 +189,7 @@ mod tests {
         }
         let (items, _) = annotations(&mut app, Some(2), None);
         assert!(items.is_empty());
-        let unpaged = C::ListAnnotations { page: None, region: Some(PdfRect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 }), offset: 0, limit: None };
-        assert!(run(&mut app, unpaged).is_err());
+        assert!(listed(&mut app, None, Some(PdfRect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 }), 0, None).is_err(), "a region needs a page");
         app.doc.as_mut().unwrap().text.insert(1, vec![TextChar { ch: ' ', bounds: None, ink_bounds: None }]);
         assert_eq!(text_of(run(&mut app, read(2, TextDetail::Text)).unwrap()).text_layer, text::TextLayer::None);
     }
@@ -306,7 +244,7 @@ mod tests {
         let id = highlight(&mut app, 2, vec![copy.lines[0].bounds.unwrap()]);
         for page in [1, 2] {
             let (items, _) = annotations(&mut app, Some(page), None);
-            assert_eq!(items.iter().filter(|a| a.id == id).map(|a| a.page).collect::<Vec<_>>(), vec![Some(page as usize)]);
+            assert_eq!(items.iter().filter(|a| a.id == id).map(|a| a.page).collect::<Vec<_>>(), vec![Some(page)]);
         }
         let (all, _) = annotations(&mut app, None, None);
         assert_eq!(all.iter().find(|a| a.id == id).unwrap().page, Some(1), "unfiltered reads name the first sheet");
@@ -340,7 +278,7 @@ mod tests {
         let mut offset = 0;
         let mut seen = Vec::new();
         loop {
-            let Some(api::Data::Annotations { items, paging, .. }) = run(&mut app, C::ListAnnotations { page: Some(1), region: None, offset, limit: Some(2) }).unwrap().data else { panic!() };
+            let (items, paging) = listed(&mut app, Some(1), None, offset, Some(2)).unwrap();
             assert_eq!(paging.total, 5);
             seen.extend(items.into_iter().map(|a| a.id));
             match paging.next_offset {
@@ -354,14 +292,13 @@ mod tests {
         seen.sort();
         seen.dedup();
         assert_eq!(seen.len(), 5);
-        assert!(run(&mut app, C::ListAnnotations { page: Some(1), region: None, offset: 0, limit: Some(0) }).is_err());
+        assert!(listed(&mut app, Some(1), None, 0, Some(0)).is_err());
     }
 
     #[test]
     fn requests_without_new_read_fields_keep_working() {
         let parse = |json: serde_json::Value| serde_json::from_value::<api::Request>(serde_json::json!({"command": json, "target": null}));
         assert!(matches!(parse(serde_json::json!({"command":"read_text","page":1})).unwrap().command, C::ReadText { detail: TextDetail::Text, region: None, offset: 0, limit: None, .. }));
-        assert!(matches!(parse(serde_json::json!({"command":"list_annotations"})).unwrap().command, C::ListAnnotations { page: None, region: None, offset: 0, limit: None }));
         assert!(matches!(parse(serde_json::json!({"command":"search_results"})).unwrap().command, C::SearchResults { offset: 0, limit: None }));
         assert!(parse(serde_json::json!({"command":"read_text","page":1,"detial":"lines"})).is_err(), "unknown fields are still rejected");
     }

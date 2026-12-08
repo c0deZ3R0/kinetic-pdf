@@ -393,14 +393,6 @@ impl App {
                 };
                 (data, operation) = self.control_read_text(page, options)?;
             }
-            C::ListAnnotations {
-                page,
-                region,
-                offset,
-                limit,
-            } => {
-                data = Some(self.control_annotations(page, region, offset, limit)?);
-            }
             C::GetPageScale { page } => data = Some(self.control_get_scale(page)?),
             C::VerifyPageScale { page, calibration, checks, tolerance_percent } => {
                 data = Some(self.control_verify_scale(page, calibration, checks, tolerance_percent)?);
@@ -486,9 +478,6 @@ impl App {
                 self.control_editable()?;
                 self.choose_palette_label(&label, palette_action_allowed).map_err(invalid)?;
             }
-            C::AddHighlights { placements, comment, color } => {
-                data = Some(self.control_highlights(placements, comment, color)?);
-            }
         }
         self.ctx.request_repaint();
         Ok(api::Response {
@@ -497,29 +486,6 @@ impl App {
             operation,
             image_png,
         })
-    }
-
-    /// Validate every placement before handing one command to Session (one undo).
-    fn control_highlights(&mut self, placements: Vec<api::HighlightPlacement>, comment: String, color: [f32; 3]) -> Result<api::Data, Error> {
-        self.control_editable()?;
-        if placements.is_empty() || placements.len() > 128 || placements.iter().map(|p| p.quads.len()).sum::<usize>() > 2048
-            || comment.len().saturating_mul(placements.len()) > 100000 || color.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
-            return Err(invalid("Invalid highlights: maximum 128 placements, 2048 quads and 100000 total note bytes; RGB must be in [0,1]"));
-        }
-        let doc = self.control_document()?;
-        let mut highlights = Vec::with_capacity(placements.len());
-        for p in placements {
-            if p.quads.is_empty() { return Err(invalid("Each highlight needs visible quads")); }
-            let sheet = self.control_page(p.page)?;
-            let bounds = doc.sheet_geometry(sheet).ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry has not loaded"))?.bounds;
-            let quads = p.quads.into_iter().map(checked_rect).collect::<Result<Vec<_>,_>>()?;
-            if quads.iter().any(|q| !bounds.contains(q.left,q.bottom) || !bounds.contains(q.right,q.top)) {
-                return Err(invalid("Highlight is outside page bounds"));
-            }
-            highlights.push(Highlight { key: None, page: doc.sheet_page(sheet).unwrap(), quads, color, comment: comment.clone(), author: self.author.clone(), snippet: String::new() });
-        }
-        let ids = self.doc.as_mut().unwrap().session.apply(Command::AddHighlights(highlights));
-        Ok(api::Data::Identifiers(ids.iter().map(u64::to_string).collect()))
     }
 
     fn control_document(&self) -> std::result::Result<&Doc, Error> {
@@ -646,7 +612,6 @@ fn requires_target(command: &api::Command) -> bool {
             | api::Command::VerifyPageScale { .. }
             | api::Command::SetPageScale { .. }
             | api::Command::SetUnverifiedPageScale { .. }
-            | api::Command::AddHighlights { .. }
             | api::Command::Invoke {
                 action: api::Action::Undo | api::Action::Redo
             }

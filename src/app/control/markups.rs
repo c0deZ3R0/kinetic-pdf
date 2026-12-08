@@ -4,9 +4,8 @@
 //! commands and guards as the UI: edits need an editable document, refuse items on
 //! hidden or locked layers, keep undo (one step per batch) and never touch PDFium.
 //! Placement, preview and commit share one core (`place`); `place` also traces
-//! areas from vector shapes (`trace`). Ids are measurement ids (`KPDF-...`);
-//! delete and select also take the numeric ids `list_annotations` gives
-//! highlights and imported drawings.
+//! areas from vector shapes (`trace`). Ids are measurement ids (`KPDF-...`), or
+//! numbers for highlights and drawings held the older way (`older`).
 //!
 //! PATH: src/app/control/markups.rs
 //! CONSUMED BY: src/app/control.rs (dispatch of `Command::Markups`, the window's draft),
@@ -54,8 +53,8 @@ fn quantities_of(q: &markup_model::Quantities) -> contract::Quantities {
     }
 }
 
-/// A row id as the contract carries it.
-fn row_name(row: RowId) -> String {
+/// A row id as the contract carries it; also used by the content area.
+pub(super) fn row_name(row: RowId) -> String {
     match row {
         RowId::Measure(id) => id.to_nm(),
         RowId::Note(uid) | RowId::Drawing(uid) => uid.to_string(),

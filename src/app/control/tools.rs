@@ -42,7 +42,7 @@ impl App {
         api::workspace::Reply::Tools { saved, available }
     }
 
-    pub(super) fn control_configure_tool(
+    pub(super) fn control_save_preset(
         &mut self,
         name: String,
         group: String,
@@ -204,7 +204,7 @@ mod tests {
         let (mut app, _) = app_with_a_document();
         app.tools = super::super::super::tools::Tools::default();
         let configure = |app: &mut App, patch, replace| {
-            app.control_configure_tool(
+            app.control_save_preset(
                 "Slope".into(),
                 "Tests".into(),
                 "measure.length".into(),

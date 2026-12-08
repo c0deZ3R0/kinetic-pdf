@@ -11,6 +11,7 @@
 //! PATH: src/app/control/content.rs
 //! CONSUMED BY: src/app/control.rs dispatch
 use super::*;
+use super::markups::row_name;
 use crate::app::clip::{AreaTool, Lift, Then};
 use api::content::{LiftStatus, PlaceAt, Region, Reply, Request, MAX_OUTLINE_POINTS};
 
@@ -43,14 +44,6 @@ fn checked_region(region: Region) -> std::result::Result<Checked, Error> {
             let points = corners.iter().map(|&[x, y]| (x, y)).collect();
             Ok(Checked { points, outline: true, bounds: api::PdfRect { left, bottom, right, top } })
         }
-    }
-}
-
-/// A row id as the markups area names it.
-fn row_name(row: RowId) -> String {
-    match row {
-        RowId::Measure(id) => id.to_nm(),
-        RowId::Note(uid) | RowId::Drawing(uid) => uid.to_string(),
     }
 }
 

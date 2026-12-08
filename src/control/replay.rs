@@ -1,7 +1,11 @@
-//! Bounded, per-window memory of successful writes. This is not durable deduplication.
+//! Replay memory for `once` - the last 64 successful writes of this window, each
+//! up to 256 KiB, keyed by the caller. Resending the same request and target
+//! returns the first response; the same key with anything else is refused. Only
+//! writes (area operations that mutate, saves, presets, scales) qualify. Not
+//! durable deduplication.
 //!
 //! PATH: src/control/replay.rs
-//! CONSUMED BY: the control dispatcher for explicit `once` requests.
+//! CONSUMED BY: src/app/control.rs (dispatch of `once`)
 use super::{Command, Error, ErrorCode, Request, Response};
 use std::collections::VecDeque;
 
@@ -59,7 +63,6 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
             | Command::SaveAs { .. }
             | Command::SetPageScale { .. }
             | Command::SetUnverifiedPageScale { .. }
-            | Command::AddHighlights { .. }
     ) {
         return Err(invalid("Replay wrapper supports explicit writes only; nested wrappers and presentation actions are unsupported"));
     }

@@ -21,25 +21,24 @@ workarounds outside Kinetic. Each one is a gap:
 
 ## 2. Coverage today
 
-Sources: `control::Command`, app `Action::catalog()`, `session::Command`,
-`arrange::Arrangement`, and the feature modules in `src/app/`.
+Every app action and document command is mapped to a control operation or not
+exposed for a recorded reason: `src/app/control/coverage.rs` holds the table, and
+its test fails when a feature has no decision. `tests/control_live.rs` calls every
+MCP tool over HTTP.
 
-| Area | Exposed now | Missing |
+| Area | Tools | Covers |
 | --- | --- | --- |
-| Reading | Text (paged, positioned), search with quads, render, region inspect | Vector fills and strokes; render including unsaved markups |
-| Markups and measurements | List (id, kind, comment, bounds); place one via preview and commit; highlights in bulk; edit note | Geometry, quantities, layer, style and preset per markup; bulk place; edit, restyle, move, reshape, delete; cutouts; add to a count; select and reveal |
-| Quantities | None | Totals by preset, layer, page; CSV export to a path |
-| Scale | Read, verify, set, set unverified | Nothing known |
-| Layers | List, create, rename, select | Show/hide, lock, colour, delete, reorder, move markups between layers |
-| Sheets | List, label, insert blank | Rotate, reorder, duplicate, delete, append from another PDF, sheet undo |
-| Pins | Place; findings notes | List, rename, move, remove |
-| Presets | List, schema, save, configure, select | Delete, rename, regroup |
-| Files | Open, save, save as | New PDF, export, compare, recent files |
-| View | Zoom, pan, centre, zoom to region, go to page, panels, palette | Side-by-side and shrink-wide modes; reveal a markup |
-| Preferences | None | Units and precision, author name |
-| History | Undo and redo, one step | Undo several steps with a check; depth in state |
-| Clip, copy, erase | None | Copy a region as an image; copy and paste markups; erase content |
-| Print, signatures, quit | None | Deliberately not planned (section 5) |
+| Reading | `kinetic_read_page`, `kinetic_search`, `kinetic_inspect_region` | Text (paged, positioned), search with quads, renders (with unsaved markups), region inspect |
+| Markups | `kinetic_read_markups`, `kinetic_markups` | Everything drawn over pages, highlights included: list with quantities and totals, bulk place (quads, quotes, points, vector shapes), edit, reshape, delete, select, copy, Quantities table and CSV |
+| Vectors | `kinetic_read_vectors` | Fills and strokes by colour, clean outlines with subtraction and union |
+| Layers, sheets, pins | `kinetic_read_*`, `kinetic_layers`, `kinetic_sheets`, `kinetic_pins` | Every Layers panel, sheet view and Pins panel operation; findings kept in the PDF |
+| Content | `kinetic_content` | Erase, cut, clip (with image), paste |
+| Workspace | `kinetic_read_workspace`, `kinetic_workspace` | New PDF, layout modes, units, author, presets |
+| Scale, navigation, files | `kinetic_control` | Verified page scales, view and palette, open and save, sequences and replay, demos |
+
+Not exposed: signing, print, quit and Assistant access (section 6); Compare and
+About/What's New (owner decisions). Adding pages from another PDF needs an app
+feature first (no reusable path).
 
 ## 3. Design
 
@@ -123,25 +122,19 @@ the Area tools. Undoable; renders of a sheet with an unsaved erasure stay refuse
 
 ## 4. Work split
 
-One checkout is shared by three agents, so each owns separate files. The
-orchestrator owns the shared files and wires each area in through one seam:
-`Command::<Area> { request }` → `App::control_<area>` → `mcp::<area>`.
+Delivered in six waves by an orchestrator and two panes sharing one checkout.
+Each area went in through one seam: `Command::<Area> { request }` →
+`App::control_<area>` → `mcp::<area>`.
 
-| Wave | Owner | Scope | Files owned |
-| --- | --- | --- | --- |
-| 0 | Orchestrator | Seams, `sequence`, MCP helper, this plan | `src/control/mod.rs`, `src/app/control.rs`, `src/control/replay.rs`, `src/mcp/mod.rs`, `docs/AUTOMATION.md`, `tests/control_live.rs` |
-| 1 | Pane `wG:p3` | Markups (3.1), absorbing `experiment` | `src/control/markups.rs`, `src/app/control/markups.rs`, `src/mcp/markups.rs`, `src/experiment/`, `src/app/control/experiment.rs`, `src/mcp/presets.rs`, `docs/automation/markups.md` |
-| 1 | Pane `wG:p2` | Vectors and verification render (3.2) | `src/control/vectors.rs`, `src/app/control/vectors.rs`, `src/mcp/vectors.rs`, `src/app/control/render.rs`, additions to `src/worker.rs` and `src/protocol.rs`, `docs/automation/vectors.md` |
-| 2 | Orchestrator | Trace-to-markups wiring; live test coverage | Shared files |
-| 2 | Panes | Structure (3.3); files and preferences (3.4) | New files per area |
-| 3–4 | Panes | Fold flat commands into areas; place from vector shapes; live test per tool; coverage manifest | Done |
-| 5 | Pane `wG:p2` | Page content: clip, cut, erase (3.6) | `src/control/content.rs`, `src/app/control/content.rs`, `src/mcp/content.rs` |
-| 5 | Pane `wG:p3` | Workspace: new PDF, layout, units, author, presets; older drawings; copy and paste (3.4) | `src/control/workspace.rs`, `src/app/control/workspace.rs`, `src/mcp/workspace.rs` |
-| 6 | Orchestrator | Merge checklist (section 5) | Shared files |
-
-Rules for every pane: edit only owned files; keep the crate compiling at each
-step; never reset, stash or check out files; report hot-file needs to the
-orchestrator instead of editing them; add unit tests beside the code.
+| Wave | Work |
+| --- | --- |
+| 0 | Seams, `sequence`, the MCP area helper, this plan |
+| 1 | Markups (3.1, absorbing the earlier experiment); vectors and verification render (3.2) |
+| 2 | Layers, sheets and pins (3.3); fill subtraction; renders with unsaved markups |
+| 3 | Flat commands folded into areas |
+| 4 | Areas placed from vector shapes; every tool in the live test; the coverage manifest |
+| 5 | Workspace (3.4), older drawings, copy; page content (clip, cut, erase) |
+| 6 | One way to read and edit annotations (`list_annotations` and `add_highlights` folded into markups); production pass; this summary |
 
 ## 5. Production bar
 

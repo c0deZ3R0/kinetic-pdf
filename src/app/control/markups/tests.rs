@@ -34,7 +34,7 @@ fn points(points: &[[f32; 2]]) -> Anchor {
 }
 
 fn item(kind: &str, page: u32, anchor: Anchor) -> Placement {
-    Placement { kind: Some(kind.into()), preset: None, page, anchor, label: String::new() }
+    Placement { kind: Some(kind.into()), preset: None, page, anchor, label: String::new(), colour: None }
 }
 
 fn square(left: f32, bottom: f32, side: f32) -> Anchor {
@@ -63,7 +63,7 @@ fn undo(app: &mut App) {
 
 fn listed(app: &mut App, request: Request) -> (Vec<contract::Item>, Option<Vec<contract::Total>>, crate::control::Paging) {
     match run(app, request).unwrap() {
-        Reply::Listed { items, totals, paging } => (items, totals, paging),
+        Reply::Listed { items, totals, paging, .. } => (items, totals, paging),
         other => panic!("not listed: {other:?}"),
     }
 }
@@ -95,7 +95,7 @@ fn list_all() -> Request {
 }
 
 fn save_preset(app: &mut App, name: &str, kind: &str, settings: serde_json::Value) -> PresetRef {
-    app.control_configure_tool(name.into(), "Tests".into(), kind.into(), Some(settings), false).unwrap();
+    app.control_save_preset(name.into(), "Tests".into(), kind.into(), Some(settings), false).unwrap();
     PresetRef { name: name.into(), group: "Tests".into() }
 }
 
@@ -114,7 +114,7 @@ fn lock_active_layer(app: &mut App) {
 fn a_mixed_batch_is_placed_as_one_undo_step_with_ids_in_order() {
     let mut app = setup();
     let slab = save_preset(&mut app, "Slab", "measure.area", serde_json::json!({"defaults": {"layer": "Pavement"}}));
-    let area = Placement { kind: None, preset: Some(slab), page: 1, anchor: square(100.0, 100.0, 50.0), label: "North".into() };
+    let area = Placement { kind: None, preset: Some(slab), page: 1, anchor: square(100.0, 100.0, 50.0), label: "North".into(), colour: None };
     let items = vec![
         area,
         item("measure.count", 1, points(&[[60.0, 60.0], [70.0, 70.0]])),
@@ -288,7 +288,7 @@ fn a_commit_restores_preset_layers_and_colours_together_on_undo_and_redo() {
         }
         let before = app.doc.as_ref().unwrap().session.layers().clone();
         let wall = save_preset(&mut app, "Wall", "draw.line", serde_json::json!({"defaults": {"layer": "Structure/Walls", "layer_colour": [0.2, 0.4, 0.6]}}));
-        let item = Placement { kind: Some("draw.line".into()), preset: Some(wall), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new() };
+        let item = Placement { kind: Some("draw.line".into()), preset: Some(wall), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
         let Reply::Previewed { preview } = run(&mut app, Request::Preview { item }).unwrap() else { panic!() };
         commit(&mut app, &preview.id).unwrap();
         let session = &mut app.doc.as_mut().unwrap().session;
@@ -314,7 +314,7 @@ fn a_preview_freezes_preset_settings_and_a_locked_layer_refuses_commit() {
     };
     app.execute_control(api::Request { command: configure(9.0, false), target: None }).unwrap();
     let preset = PresetRef { name: "Demo line".into(), group: "Tests".into() };
-    let line = Placement { kind: None, preset: Some(preset), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new() };
+    let line = Placement { kind: None, preset: Some(preset), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
     let Reply::Previewed { preview: proposal } = run(&mut app, Request::Preview { item: line }).unwrap() else { panic!() };
     app.execute_control(api::Request { command: configure(3.0, true), target: None }).unwrap();
     commit(&mut app, &proposal.id).unwrap();
@@ -383,8 +383,8 @@ fn listing_filters_measures_reports_problems_and_totals_by_preset() {
     run_ok(&mut app, api::Command::SetUnverifiedPageScale { page: 1, horizontal: 100.0, vertical: None });
     let slab = save_preset(&mut app, "Slab", "measure.area", serde_json::json!({}));
     let ids = place(&mut app, vec![
-        Placement { kind: None, preset: Some(slab.clone()), page: 1, anchor: square(100.0, 100.0, 72.0), label: "North bay".into() },
-        Placement { kind: None, preset: Some(slab), page: 1, anchor: square(250.0, 100.0, 72.0), label: "South bay".into() },
+        Placement { kind: None, preset: Some(slab.clone()), page: 1, anchor: square(100.0, 100.0, 72.0), label: "North bay".into(), colour: None },
+        Placement { kind: None, preset: Some(slab), page: 1, anchor: square(250.0, 100.0, 72.0), label: "South bay".into(), colour: None },
         item("measure.count", 1, points(&[[60.0, 60.0], [70.0, 70.0], [80.0, 80.0]])),
         item("measure.length", 2, points(&[[60.0, 60.0], [132.0, 60.0]])),
     ]);
@@ -450,6 +450,25 @@ fn run_ok(app: &mut App, command: api::Command) {
 /* ------------------------------------------------------------------ *
  * Delete, edit, reshape, select
  * ------------------------------------------------------------------ */
+
+#[test]
+fn highlights_take_quads_from_the_reads_and_a_colour_of_their_own() {
+    let mut app = setup();
+    let band = api::PdfRect { left: 60.0, bottom: 100.0, right: 200.0, top: 112.0 };
+    let quads = || Anchor::Quads { quads: vec![band] };
+    let blue = Placement { label: "Checked".into(), colour: Some([0.0, 0.0, 1.0]), ..item("highlight", 1, quads()) };
+    let ids = place(&mut app, vec![blue]);
+    let session = &app.doc.as_ref().unwrap().session;
+    let placed = &session.highlight(ids[0].parse().unwrap()).unwrap().hl;
+    assert_eq!((placed.color, placed.comment.as_str(), placed.quads.len()), ([0.0, 0.0, 1.0], "Checked", 1));
+    let refused = |app: &mut App, item| run(app, Request::Place { items: vec![item], validate_only: false }).unwrap_err().code;
+    assert_eq!(refused(&mut app, item("draw.rectangle", 1, quads())), ErrorCode::Unsupported, "quads only anchor highlights");
+    assert_eq!(refused(&mut app, Placement { colour: Some([2.0, 0.0, 0.0]), ..item("highlight", 1, quads()) }), ErrorCode::InvalidParameters);
+    let off_page = Anchor::Quads { quads: vec![api::PdfRect { left: 0.0, bottom: 0.0, right: 20.0, top: 20.0 }] };
+    assert_eq!(refused(&mut app, item("highlight", 1, off_page)), ErrorCode::InvalidParameters);
+    let backwards = Anchor::Quads { quads: vec![api::PdfRect { left: 200.0, bottom: 100.0, right: 60.0, top: 112.0 }] };
+    assert_eq!(refused(&mut app, item("highlight", 1, backwards)), ErrorCode::InvalidParameters);
+}
 
 #[test]
 fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_page() {

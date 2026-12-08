@@ -21,9 +21,11 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 
 ## Safety
 
-- **What a client can do:** the access notice lists it. A client can open PDFs; read text,
-  page images and annotations; navigate; change markups, measurements, pins, layers, page
-  scales, sheet order, and the page's own drawing (cut and erase); and save.
+- **What a client can do:** the access notice lists it. A client can open and create PDFs;
+  read text, page images, drawn shapes, annotations and recent files; navigate; change
+  markups, measurements, pins, layers, page scales, sheet order, and the page's own drawing
+  (erase, cut and clip); change units, author name and saved presets; copy markups to the
+  clipboard; and save.
 - **Never offered:**
   - signing and certification;
   - printing;
@@ -56,8 +58,8 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 |---|---|---|
 | Find a phrase across sheets | `kinetic_search` | Pages, snippets and highlight-ready `quads`. Updates the window's Find box. |
 | Read a sheet's text | `kinetic_read_page` | `detail: "lines"` or `"words"` adds boxes; `region` limits it. |
-| See part of a page | `kinetic_inspect_region` | One PNG with positioned text and annotation ids in the same crop. |
-| Highlight text | `kinetic_control` `add_highlights` | Quads from search or text lines; one undo step. |
+| See part of a page | `kinetic_inspect_region` | One PNG with positioned text and what is drawn over it (ids and bounds) in the same crop. |
+| Highlight text | `kinetic_markups` `place` | A `quads` anchor with search quads or text bounds, or a text quote; many in one undo step. |
 | Measure a drawing's coloured fills | `kinetic_read_vectors` | Find a colour, list its shapes, get clean outlines. [vectors](automation/vectors.md) |
 | Place, edit, reshape, delete or copy markups | `kinetic_markups` | Bulk, one undo step, `validate_only`; areas straight from vector shapes. [markups](automation/markups.md) |
 | Read markups and quantities | `kinetic_read_markups` | Quantities in m, m², m³ and counts, with totals. [markups](automation/markups.md) |
@@ -65,7 +67,7 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 | Layers | `kinetic_read_layers`, `kinetic_layers` | [layers](automation/layers.md) |
 | Sheets: labels, order, turns, blanks | `kinetic_read_sheets`, `kinetic_sheets` | Own undo history. [sheets](automation/sheets.md) |
 | Named points and findings kept in the PDF | `kinetic_read_pins`, `kinetic_pins` | [pins](automation/pins.md) |
-| Erase, cut, clip or paste page content | `kinetic_content` | [content](automation/content.md) |
+| Erase, cut or clip part of a page | `kinetic_content` | Ordinary undoable edits, saved with the file; after an erase, renders and vector reads of that sheet wait for a save. `paste` puts down what was cut, clipped or copied. See [content](automation/content.md). |
 | New PDF, layout, units, author, presets | `kinetic_read_workspace`, `kinetic_workspace` | [workspace](automation/workspace.md) |
 | Make a preset and use it | `kinetic_save_preset` | Returns an example next call. `kinetic_select_preset_for_user` puts a preset in the user's hand. |
 | Remember observations locally | `kinetic_findings` | Needs the user's opt-in in Assistant access; see below. |
@@ -100,9 +102,9 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
 
 - **Two kinds of box:**
   - **Placeable boxes:** text line and word `bounds`, and search `quads`. Each covers the
-    visible part of its text, lies inside the visible page, and goes straight into
-    `add_highlights`.
-  - **Extents:** annotation `bounds` say where an item's geometry is. They may be zero
+    visible part of its text, lies inside the visible page, and goes straight into a
+    highlight's `quads` anchor.
+  - **Extents:** markup `bounds` say where an item's geometry is. They may be zero
     width and may lie off the page.
 - **Off-page text:** text outside the crop box is returned with `off_page: true` and no box.
 - **`read_text` fields:**
@@ -120,7 +122,6 @@ undo history as the app's own controls. Nothing is saved unless the client asks 
   or search quads for precision.
 - **Line ids:** `p{page}-l{n}`, stable only for the same target.
 - **`search_results`:** pages of up to 1,000 (default 100).
-- **`list_annotations`:** filters by `page` and `region`; pages of up to 1,000 (default 200).
 
 ### Rendering
 
@@ -151,9 +152,8 @@ schema (from `src/control/mod.rs`) is the complete list; unknown fields are refu
 | Group | Commands |
 |---|---|
 | Document and files | `inspect`, `open` (absolute path), `save`, `save_as` (absolute path; `overwrite` explicit), `poll_operation` |
-| Reading | `read_text`, `list_annotations`, `render_page`, `find`, `search_results` |
+| Reading | `read_text`, `render_page`, `find`, `search_results` |
 | Areas | `markups`, `vectors`, `layers`, `sheets`, `pins`, `content`, `workspace`, each with `request: {operation, …}` |
-| Highlights | `add_highlights` |
 | Page scale | `get_page_scale`, `verify_page_scale`, `set_page_scale`, `set_unverified_page_scale` |
 | Navigation and window | `go_to_page`, `go_to_result`, `set_zoom`, `pan`, `centre_on`, `zoom_to_region`, `invoke`, `palette_query`, `palette_choose` |
 | Batching and demos | `sequence`, `once`, `run_demo`, `demo_status`, `cancel_demo` |

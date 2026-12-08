@@ -1,7 +1,7 @@
 //! Live MCP roundtrip - real HTTP -> bounded app queue -> egui UI -> PDF worker -> saved PDF.
 //!
 //! Also checks that positions returned by reads (text lines, search quads,
-//! annotation bounds) land back on the same text when passed to add_highlights,
+//! annotation bounds) land back on the same text when placed as highlight quads,
 //! on a rotated page whose crop box is offset from the origin, and that text
 //! beyond a crop box cutting through a line is never offered as placeable.
 //! Renders arrive as native MCP images and feed pixel anchors for markup placement.
@@ -9,8 +9,9 @@
 //! Takeoff runs from the sheet's own fills (vectors, with what is painted on top
 //! taken away) to placed areas, their totals and a render showing them unsaved,
 //! with one write each for layers, sheets and pins, a copy pasted elsewhere, and
-//! workspace preferences and presets. Every MCP tool the server lists is called
-//! at least once over HTTP.
+//! workspace preferences and presets; an erase, a cut put down elsewhere and a
+//! clip image, the erase checked again after saving and reopening. Every MCP
+//! tool the server lists is called at least once over HTTP.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
@@ -158,12 +159,26 @@ impl Live {
         read
     }
     fn highlight(&mut self, page: u32, quads: Vec<PdfRect>, comment: &str) -> String {
-        let placements = vec![kinetic_pdf::control::HighlightPlacement { page, quads }];
-        let added = self.call(Command::AddHighlights { placements, comment: comment.into(), color: [0.2, 0.8, 1.0] }, true);
-        let Some(Data::Identifiers(ids)) = added.data else {
-            panic!("missing highlight id")
-        };
+        let ids = self.place(vec![highlight_at(page, quads, comment)]).expect("placed highlight");
         ids[0].clone()
+    }
+    /// Places `items` with markups `place`: their ids, or the refusal.
+    fn place(&mut self, items: Vec<Placement>) -> Result<Vec<String>, serde_json::Value> {
+        let request = Request { command: Command::Markups { request: Markups::Place { items, validate_only: false } }, target: self.app.control_state().document };
+        let mut reply = self.rpc(serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"kinetic_control","arguments":request}}));
+        let content = reply["result"]["structuredContent"].take();
+        match serde_json::from_value::<Response>(content.clone()) {
+            Ok(Response { data: Some(Data::Markups(MarkupsReply::Placed { ids, .. })), .. }) => Ok(ids),
+            _ => Err(content),
+        }
+    }
+    /// What markups `list` shows on `page`, optionally in `region`.
+    fn markups(&mut self, page: u32, region: Option<PdfRect>) -> Vec<kinetic_pdf::control::markups::Item> {
+        let list = Markups::List { page: Some(page), region, layer: None, kinds: Vec::new(), preset: None, label: None, vertices: false, totals: None, offset: 0, limit: None };
+        let Some(Data::Markups(MarkupsReply::Listed { items, .. })) = self.call(Command::Markups { request: list }, true).data else {
+            panic!("missing markups")
+        };
+        items
     }
     fn search(&mut self, query: &str) -> Vec<kinetic_pdf::control::SearchResult> {
         let search = self.call(Command::Find { query: query.into() }, true);
@@ -175,12 +190,14 @@ impl Live {
         results
     }
     fn bounds_of(&mut self, id: &str) -> PdfRect {
-        let listed = self.call(Command::ListAnnotations { page: Some(1), region: None, offset: 0, limit: None }, true);
-        let Some(Data::Annotations { items, .. }) = listed.data else {
-            panic!("missing annotations")
-        };
+        let items = self.markups(1, None);
         items.into_iter().find(|a| a.id == id).and_then(|a| a.bounds).expect("listed highlight with bounds")
     }
+}
+
+/// A highlight placement over `quads` with a note, in a light blue.
+fn highlight_at(page: u32, quads: Vec<PdfRect>, note: &str) -> Placement {
+    Placement { kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: note.into(), colour: Some([0.2, 0.8, 1.0]) }
 }
 
 fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
@@ -188,7 +205,7 @@ fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
 }
 
 /// Positions from read_text and search results go straight back into
-/// add_highlights and cover exactly the text they came from; text outside the
+/// highlight quads and cover exactly the text they came from; text outside the
 /// crop box is readable but never offered as a place to highlight.
 fn positions_round_trip_into_highlights(live: &mut Live) {
     live.call(Command::GoToPage { page: 1 }, true);
@@ -251,20 +268,14 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     let context = &combined["structuredContent"];
     assert_eq!(context["target"],context["render"]["target"]);
     assert!(context["text"]["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
-    assert!(context["annotations"]["value"]["items"].as_array().unwrap().iter().any(|a| a["comment"] == "clipped roundtrip"));
+    assert!(context["markups"]["value"]["items"].as_array().unwrap().iter().any(|a| a["label"] == "clipped roundtrip"));
     assert_eq!(combined["content"][1]["mimeType"],"image/png");
 
-    let elsewhere = live.call(Command::ListAnnotations { page: Some(2), region: None, offset: 0, limit: None }, true);
-    let Some(Data::Annotations { items, .. }) = elsewhere.data else {
-        panic!("missing annotations")
-    };
-    let comments: Vec<_> = items.iter().map(|a| (a.comment.as_str(), a.page)).collect();
+    let items = live.markups(2, None);
+    let comments: Vec<_> = items.iter().map(|a| (a.label.as_str(), a.page)).collect();
     assert_eq!(comments, [("clipped roundtrip", Some(2))], "page filter excludes page 1 highlights");
     let far = PdfRect { left: 400.0, bottom: 40.0, right: 500.0, top: 100.0 };
-    let filtered = live.call(Command::ListAnnotations { page: Some(1), region: Some(far), offset: 0, limit: None }, true);
-    let Some(Data::Annotations { items, .. }) = filtered.data else {
-        panic!("missing annotations")
-    };
+    let items = live.markups(1, Some(far));
     assert!(items.is_empty(), "region filter excludes highlights elsewhere on the page");
     // Leave history as it was so the rest of the roundtrip is unchanged.
     for _ in 0..3 {
@@ -362,7 +373,7 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
-    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into() } } }, true);
+    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into(), colour: None } } }, true);
     let Some(Data::Markups(MarkupsReply::Previewed { preview })) = preview.data else { panic!("missing pixel preview") };
     assert_eq!(preview.quads, [PdfRect { left: 360., bottom: 470., right: 390., top: 500. }]);
     live.call(Command::Markups { request: Markups::Commit { preview: preview.id } }, true);
@@ -495,7 +506,47 @@ fn takeoff_and_structure_over_http(live: &mut Live) {
     assert_eq!(after.len(), before.len());
     let listed = tool(live, "kinetic_read_markups", json!({"operation": "list"}));
     let Data::Markups(MarkupsReply::Listed { items, .. }) = area_data(&listed) else { panic!("{listed}") };
-    assert!(items.is_empty(), "{items:?}");
+    assert!(items.iter().all(|item| item.kind == "highlight"), "only the earlier highlight is left: {items:?}");
+}
+
+/// The content area over HTTP: an erase holds renders of its sheet until saved,
+/// a clip comes back as an image, and a cut puts its piece down elsewhere.
+/// Returns the erased rectangle, checked again once the file is saved and reopened.
+fn content_over_http(live: &mut Live) -> PdfRect {
+    use kinetic_pdf::control::content::{LiftStatus, Reply as ContentReply};
+    use serde_json::json;
+    // The takeoff fills on sheet 1, clear of its text and dimensions.
+    let erased = PdfRect { left: 390.0, bottom: 90.0, right: 530.0, top: 190.0 };
+    let erase = tool(live, "kinetic_content", json!({"operation": "erase", "page": 1, "region": {"rect": erased}}));
+    assert!(matches!(area_data(&erase), Data::Content(ContentReply::Erased { .. })), "{erase}");
+    let inspect = live.rpc(json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":1}}}));
+    assert_eq!(inspect["result"]["structuredContent"]["error"]["code"], "unavailable", "an erased sheet is not rendered before saving");
+
+    // Sheet 3 shows the file's second page, cropped to x 36 to 120.
+    let piece = json!({"rect": {"left": 40.0, "bottom": 100.0, "right": 110.0, "top": 140.0}});
+    // A clip first: the cut then erases there, which holds that sheet's images too.
+    let arguments = json!({"target": live.app.control_state().document, "request": {"operation": "clip", "page": 3, "region": piece, "image": true}});
+    let clip = live.rpc(json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"kinetic_content","arguments":arguments}}));
+    assert_ne!(clip["result"]["isError"], true, "{}", clip["result"]["structuredContent"]);
+    let content = clip["result"]["content"].as_array().unwrap();
+    assert!(content.iter().any(|block| block["type"] == "image" && block["mimeType"] == "image/png"), "{content:?}");
+    let cut = tool(live, "kinetic_content", json!({"operation": "cut", "page": 3, "region": piece, "place_at": {"page": 3, "at": [75.0, 300.0]}}));
+    let Data::Content(ContentReply::Lift { status: LiftStatus::Done, placed, .. }) = area_data(&cut) else { panic!("{cut}") };
+    assert_eq!(placed.len(), 1);
+    let clips = tool(live, "kinetic_read_markups", json!({"operation": "list", "page": 3}));
+    let Data::Markups(MarkupsReply::Listed { items, .. }) = area_data(&clips) else { panic!("{clips}") };
+    assert!(items.iter().any(|item| item.id == placed[0]), "the placed piece is a markup: {items:?}");
+
+    erased
+}
+
+/// After saving and reopening, sheet 1's drawing has nothing left in `erased`.
+fn erasure_was_saved(live: &mut Live, erased: PdfRect) {
+    let list = serde_json::json!({"operation": "list", "page": 1, "filter": {"region": erased}});
+    let listed = tool(live, "kinetic_read_vectors", list);
+    let Data::Vectors(kinetic_pdf::control::vectors::Reply::Shapes { shapes, .. }) = area_data(&listed) else { panic!("{listed}") };
+    let inside = |b: &PdfRect| b.left >= erased.left && b.right <= erased.right && b.bottom >= erased.bottom && b.top <= erased.top;
+    assert!(!shapes.iter().any(|shape| inside(&shape.bounds)), "{shapes:?}");
 }
 
 #[test]
@@ -583,22 +634,15 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     // An invalid second item leaves the first unapplied. A valid two-sheet edit
     // returns two IDs and takes just one undo to return to the clean state.
     let quad = PdfRect { left: 70., bottom: 710., right: 95., top: 730. };
-    let batch = |second| Command::AddHighlights { placements: [1,second].into_iter().map(|page| kinetic_pdf::control::HighlightPlacement {page,quads:vec![quad]}).collect(), color:[1.,1.,0.],comment:String::new() };
-    let invalid = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"kinetic_control","arguments":{"command":batch(99),"target":live.app.control_state().document}}}));
-    assert_eq!(invalid["result"]["structuredContent"]["error"]["code"],"invalid_parameters");
+    let batch = |second| vec![highlight_at(1, vec![quad], ""), highlight_at(second, vec![quad], "")];
+    let invalid = live.place(batch(99)).unwrap_err();
+    assert_eq!(invalid["error"]["code"], "invalid_parameters", "{invalid}");
     assert!(!live.app.control_state().dirty);
-    let Some(Data::Identifiers(ids)) = live.call(batch(2), true).data else { panic!("missing highlight IDs") };
-    assert_eq!(ids.len(),2);
+    let ids = live.place(batch(2)).unwrap();
+    assert_eq!(ids.len(), 2);
     live.call(Command::Invoke {action: Action::Undo},true);
     assert!(!live.app.control_state().dirty);
-    live.call(
-        Command::AddHighlights {
-            placements: vec![kinetic_pdf::control::HighlightPlacement { page: 1, quads: vec![PdfRect { left: 70.0, bottom: 715.0, right: 300.0, top: 735.0 }] }],
-            comment: "MCP roundtrip".into(),
-            color: [1.0, 0.9, 0.2],
-        },
-        true,
-    );
+    live.highlight(1, vec![PdfRect { left: 70.0, bottom: 715.0, right: 300.0, top: 735.0 }], "MCP roundtrip");
     live.call(
         Command::Sheets { request: sheets::Request::InsertBlank { at: 2, size: [300.0, 400.0] } },
         true,
@@ -628,6 +672,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     let unchecked = live.call(Command::SetUnverifiedPageScale { page: 2, horizontal: 1000., vertical: None }, true);
     assert!(matches!(unchecked.data, Some(Data::PageScale(ref s)) if s.warning.as_deref().unwrap_or("").contains("not independently verified")));
     takeoff_and_structure_over_http(&mut live);
+    let erased = content_over_http(&mut live);
     let listed = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}));
     let listed: std::collections::BTreeSet<String> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
     let untested: Vec<_> = listed.difference(&live.called).collect();
@@ -657,6 +702,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     );
     live.wait(opened);
     live.read(1, TextDetail::Lines, None); // obtain the reopened sheet's crop/rotation
+    erasure_was_saved(&mut live, erased);
     let Some(Data::PageScale(scale)) = live.call(Command::GetPageScale { page: 1 }, true).data else { panic!("missing scale") };
     let ratios = scale.ratios.expect("two-axis scale survived Save As and reopening");
     assert_eq!(scale.rotation_quarters, 1);

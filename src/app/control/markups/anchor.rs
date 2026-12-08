@@ -1,7 +1,8 @@
 //! Markup anchors - turn an anchor on a displayed sheet into PDF points or bands.
 //!
 //! Page fractions follow the sheet as displayed (rotation and crop applied); text
-//! quotes become one highlight band per line from the page's selectable glyphs.
+//! quotes become one highlight band per line from the page's selectable glyphs;
+//! quads are taken as given, each a valid box.
 //! Render pixels are resolved by the caller first, since only the live app knows
 //! which render an id belongs to; vector shapes are traced by `place` itself
 //! (`trace`) and refused here. Everything resolved must lie on the visible page.
@@ -35,6 +36,7 @@ pub(super) fn resolve(anchor: &Anchor, geometry: PageGeometry, chars: Option<&[T
         Anchor::PdfPoints { points } => Resolved { points: points.clone(), quads: Vec::new() },
         Anchor::PageFractions { points } => from_fractions(points, geometry)?,
         Anchor::Text { quote, occurrence } => from_quote(quote, *occurrence, chars)?,
+        Anchor::Quads { quads } => from_quads(quads)?,
         Anchor::RenderPixels { .. } => return Err(invalid("Resolve render pixels against their render before placing")),
         Anchor::VectorShapes { .. } => {
             return Err(Error::new(ErrorCode::Unsupported, "Vector shapes only anchor new areas in place (check them with validate_only); preview and reshape take points"));
@@ -57,6 +59,15 @@ fn from_fractions(points: &[[f32; 2]], geometry: PageGeometry) -> Result<Resolve
         })
         .collect();
     Ok(Resolved { points, quads: Vec::new() })
+}
+
+/// Bands as given: each must be a finite box with width and height.
+fn from_quads(quads: &[crate::control::PdfRect]) -> Result<Resolved, Error> {
+    if quads.is_empty() {
+        return Err(invalid("Give at least one quad"));
+    }
+    let quads = quads.iter().map(|&quad| super::super::checked_rect(quad)).collect::<Result<_, _>>()?;
+    Ok(Resolved { points: Vec::new(), quads })
 }
 
 fn from_quote(quote: &str, occurrence: u32, chars: Option<&[TextChar]>) -> Result<Resolved, Error> {

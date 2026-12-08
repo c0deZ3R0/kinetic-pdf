@@ -58,15 +58,16 @@ privacy statement applies to that. No other information is sent.
 
 ## Assistant findings
 
-The optional local findings cache stores short observations, their evidence source, and optional page coordinates as plaintext under `%LOCALAPPDATA%\kinetic-pdf\assistant-findings`. It is separate from the page image cache. Enabling assistant access does not itself enable findings. Disable the findings checkbox to stop access; close Kinetic and delete the folder to clear it. In contrast, portable findings are visible page pins and become part of the shared PDF when you save it. Neither feature embeds the assistant conversation, model vectors, or page screenshots.
+The optional local findings cache stores short observations, their evidence source, and optional page coordinates as plaintext under `%LOCALAPPDATA%\kinetic-pdf\assistant-findings`. It is separate from the page image cache. Enabling assistant access does not itself enable findings. Disable the findings checkbox to stop access; close Kinetic and delete the folder to clear it. In contrast, portable findings are visible page pins, written only when you ask the assistant for one, and become part of the shared PDF when you save it. Neither feature embeds the assistant conversation, model vectors, or page screenshots.
 
 ## Optional assistant access (MCP)
 
 Assistant access starts disabled and must be enabled for each window in
 Settings. It creates an authenticated listener on your PC
-(`127.0.0.1`). A client with the session credential can read PDF text,
-annotations, document paths, layer names, tool settings and application state,
-and can control navigation, tools, document edits and saving. Kinetic PDF
+(`127.0.0.1`). A client with the session credential can read PDF text, page
+images, the page's drawn shapes, annotations, document paths, layer names, tool
+settings, preferences and recent file paths, and application state, and can
+control navigation, tools, document edits and saving. Kinetic PDF
 sends that information to the connected local client, not directly to an AI
 provider. The client may send it to its provider; that client/provider's
 privacy policy and settings govern its use. Only connect a client you trust.
@@ -77,7 +78,11 @@ save it. Your clipboard or client configuration may retain the copy. Disabling
 access or closing the window revokes the credential and prevents queued work
 from starting. An operation already started may finish. Enabling access again
 generates a new credential. A connected client can add, change and remove
-markups and measurements; changes stay unsaved until the file is saved. Demo playback uses the same local application commands and
+markups, measurements, pins and layers, rearrange pages, and erase, cut or clip
+parts of a page's own drawing (an erase is written into the page when the file
+is saved). It can also change your unit and author preferences and saved tool
+presets, and copy markups to the clipboard. Document changes stay unsaved until
+the file is saved. Demo playback uses the same local application commands and
 does not record or upload video; a recorder you choose governs any recording.
 
 ## Children

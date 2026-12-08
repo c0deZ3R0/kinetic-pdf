@@ -83,7 +83,7 @@ fn command_of(name: &str, args: Value) -> Result<(Command, Option<DocumentTarget
             if p.preset.is_some() == p.kind.is_some() {
                 return Err(ErrorData::invalid_params("Supply exactly one of preset or kind", None));
             }
-            let item = Placement { kind: p.kind, preset: p.preset, page: p.page, anchor: p.anchor, label: p.comment };
+            let item = Placement { kind: p.kind, preset: p.preset, page: p.page, anchor: p.anchor, label: p.comment, colour: None };
             (Command::Markups { request: Markups::Preview { item } }, p.target)
         }
         COMMIT => {

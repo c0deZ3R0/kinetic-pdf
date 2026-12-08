@@ -11,7 +11,7 @@
 //!
 //! PATH: src/app/control/markups/trace.rs
 //! CONSUMED BY: src/app/control/markups.rs (place)
-use super::place::{check_label, styled, Object, Planned};
+use super::place::{check_label, styled, with_colour, Object, Planned};
 use super::*;
 use crate::app::tools::ToolKey;
 use crate::control::markups::{Anchor, Placement, Traced};
@@ -77,7 +77,8 @@ impl App {
                 }
                 Err(why) => {
                     let shapes = if options.union { ids.join(", ") } else { ids[at].clone() };
-                    return Err(invalid(format!("Shape {shapes}: {}; outline it with kinetic_read_vectors to see why", why.message())));
+                    let reason = crate::app::control::vectors::outline_error(why, options.combines());
+                    return Err(invalid(format!("Shape {shapes}: {reason}")));
                 }
             }
         }
@@ -89,6 +90,7 @@ impl App {
     pub(super) fn plan_traced(&self, index: usize, item: &Placement, outlines: &Outlines) -> Result<(Vec<Planned>, Traced), Error> {
         check_label(&item.label)?;
         let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        let settings = with_colour(settings, item.colour)?;
         let ToolKey::Measure(tool) = key else {
             return Err(not_an_area());
         };
@@ -233,7 +235,7 @@ mod tests {
     fn area(ids: &[String], kind: &str, subtract_above: bool) -> Placement {
         let options = OutlineOptions { subtract_above, ..OutlineOptions::default() };
         let anchor = Anchor::VectorShapes { ids: ids.to_vec(), options };
-        Placement { kind: Some(kind.into()), preset: None, page: 1, anchor, label: "Paving".into() }
+        Placement { kind: Some(kind.into()), preset: None, page: 1, anchor, label: "Paving".into(), colour: None }
     }
 
     fn checked(reply: Reply) -> Vec<crate::control::markups::Check> {

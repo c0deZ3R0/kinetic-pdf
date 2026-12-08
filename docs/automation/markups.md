@@ -1,6 +1,8 @@
 # Markups and measurements over MCP
 
-Two tools cover the markups area. Both take `{"target": …, "request": {"operation": …}}`.
+Two tools cover everything drawn over the pages: measurements, shapes, text boxes,
+highlights, and drawings held the older way. Both take
+`{"target": …, "request": {"operation": …}}`.
 
 - **`kinetic_read_markups`** (read-only): `list` and `quantities`.
 - **`kinetic_markups`** (writes): `place`, `edit`, `reshape`, `delete`, `select`, `copy`,
@@ -12,9 +14,9 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
 
 - **Coordinates:** PDF points in unrotated user space, bottom-left origin, crop offsets
   included. `page` is the one-based displayed sheet.
-- **Ids:** measurement, shape and text-box ids look like `KPDF-…`. `edit`, `reshape`,
-  `delete`, `select` and `copy` also take the numeric ids `list_annotations` gives
-  highlights and drawings held the older way (see [Highlights and older drawings](#highlights-and-older-drawings)).
+- **Ids:** measurement, shape and text-box ids look like `KPDF-…`; highlights and older
+  drawings have numeric ids (see [Highlights and older drawings](#highlights-and-older-drawings)).
+  Every operation takes any id `list` gives.
 - **Target:** writes need the latest document target and return the new one. A
   `validate_only` batch, `list`, `quantities`, `select`, `copy` and `discard` do not.
 - **One undo step per batch.** Every item is checked first; if any item fails, nothing
@@ -26,9 +28,8 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
   a 64 KiB budget; follow `next_offset`. Batches take up to 200 items and 20,000 vertices
   in all; `delete` and `select` up to 500 ids. Labels up to 100,000 bytes.
 
-Elsewhere: highlights and older drawings are listed by `list_annotations` and highlights
-are added from text positions with `add_highlights`; pins are in [pins](pins.md), layers in
-[layers](layers.md), and pasting in [content](content.md).
+Elsewhere: pins are in [pins](pins.md), layers in [layers](layers.md), and pasting in
+[content](content.md).
 
 ## Read markups with quantities
 
@@ -38,14 +39,18 @@ are added from text positions with `add_highlights`; pins are in [pins](pins.md)
   "totals": "preset"}}}
 ```
 
-Each item has its id, page, `kind` (`area`, `count`, `box`, `text`, …), `tool`
-(`measure.area`), Name (`name`, the preset name), description (`label`), item code,
-author, layer, extent `bounds`, and `quantities` in metres, m², m³, counts and degrees.
+Each item has its id, page, `kind` (`area`, `count`, `box`, `text`, `highlight`, `drawing`,
+…), `tool` (`measure.area`, `highlight`, `draw.rectangle`), Name (`name`, the preset
+name), description (`label`; a highlight's note), item code, author, layer (absent for
+highlights and older drawings), extent `bounds` (a location, not a quad), and
+`quantities` in metres, m², m³, counts and degrees, when it measures something.
+`file_drawn` marks highlights and older drawings the file already draws. `loading: true`
+means the file's highlights and drawings are still being read; list again for all.
 `uncalibrated` means the page has no scale. `problem` is the Quantities panel's reason when
 a shape cannot be trusted (for example a self-crossing outline). Filters: `page`, `region`
 (needs `page`), `layer` (id or path), `kinds` (item or tool kinds), `preset` (exact Name)
 and `label` (case-insensitive text). `vertices: true` adds each item's points: outline
-first, then cutouts. `totals` groups every match by `preset`, `layer`, `page` or `kind`;
+first, then cutouts; a highlight's bands as four corners each. `totals` groups every match by `preset`, `layer`, `page` or `kind`;
 uncalibrated or invalid items are counted in `excluded`, not summed.
 
 ## Read the Quantities table
@@ -69,12 +74,21 @@ Rows are grouped and ordered as the user's panel shows them, including notes and
 
 Each item names a built-in `kind` from `list_tools`, a saved `preset`, or both when they
 agree. Anchors: `pdf_points`, `page_fractions` (top-left origin of the sheet as displayed),
-`render_pixels` (from `render_page`, needs the target) or `text` (a quote, highlights
-only). Points per kind: rectangle and ellipse take opposite corners; line, arrow, length,
+`render_pixels` (from `render_page`, needs the target), `text` (a quote, highlights
+only), `quads` (highlight bands, such as search `quads` or text line `bounds`) or
+`vector_shapes` (below). Points per kind: rectangle and ellipse take opposite corners; line, arrow, length,
 radius (centre first) and diameter take two ends; an area takes 3 or more vertices that
 do not cross; an angle takes arm, vertex, arm; a count takes each mark; pen and polylength
 take the path; a text box takes two corners (a callout adds the arrow tip) and its words
-as `label`; a pin takes one point. The reply lists the new ids in request order.
+as `label`; a pin takes one point; a highlight takes a quote, quads or two corners, with
+its note as `label`. `colour` (RGB 0 to 1) replaces the tool's colour. The reply lists
+the new ids in request order.
+
+```json
+{"name": "kinetic_markups", "arguments": {"target": {…}, "request": {"operation": "place",
+  "items": [{"kind": "highlight", "page": 2, "label": "Check this", "colour": [1, 0.9, 0.2],
+             "anchor": {"space": "quads", "quads": [{"left": 70, "bottom": 715, "right": 300, "top": 735}]}}]}}}
+```
 
 ### Areas from a drawing's coloured fills
 
@@ -152,8 +166,8 @@ Text boxes are moved, not redrawn.
 ## Highlights and older drawings
 
 Highlights, and drawings held the older way (read from files that keep shapes so, or
-pasted from them), have numeric ids from `list_annotations`. They change as the Quantities
-table changes them:
+pasted from them), are listed with kinds `highlight` and `drawing` and numeric ids. They
+change as the Quantities table changes them:
 
 - **`edit`:** `label` (the note) and `author` always. A highlight's `settings` may change
   only `style.stroke`, and only before the file holds it. A drawing this session made also

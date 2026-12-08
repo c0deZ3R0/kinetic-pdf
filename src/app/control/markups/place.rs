@@ -109,10 +109,11 @@ impl App {
         let sheet = self.control_page(item.page)?;
         let (resolved, geometry) = self.resolve_on_sheet(sheet, &item.anchor)?;
         let file_page = self.control_document()?.sheet_page(sheet).unwrap();
-        let quoted = matches!(item.anchor, Anchor::Text { .. });
-        if quoted && key != ToolKey::Highlight {
-            return Err(Error::new(ErrorCode::Unsupported, "A text quote can only anchor a highlight; use points for other tools"));
+        let banded = matches!(item.anchor, Anchor::Text { .. } | Anchor::Quads { .. });
+        if banded && key != ToolKey::Highlight {
+            return Err(Error::new(ErrorCode::Unsupported, "Text quotes and quads only anchor highlights; use points for other tools"));
         }
+        let settings = with_colour(settings, item.colour)?;
         let object = match key {
             ToolKey::Highlight => highlight(&resolved)?,
             ToolKey::Pin => pin(&resolved)?,
@@ -232,6 +233,18 @@ impl App {
             .map(|id| id.unwrap_or_else(|| highlight_ids.next().map_or_else(String::new, |uid| uid.to_string())))
             .collect()
     }
+}
+
+/// The tool's settings with `colour` as its stroke, when one is given.
+pub(super) fn with_colour(mut settings: ToolSettings, colour: Option<[f32; 3]>) -> Result<ToolSettings, Error> {
+    let Some(colour) = colour else {
+        return Ok(settings);
+    };
+    if !colour.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)) {
+        return Err(invalid("colour must be three RGB values from 0 to 1"));
+    }
+    settings.style.stroke = colour;
+    Ok(settings)
 }
 
 pub(super) fn check_label(label: &str) -> Result<(), Error> {

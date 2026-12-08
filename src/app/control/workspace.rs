@@ -58,7 +58,19 @@ fn remember(change: Remember) {
 }
 
 #[cfg(test)]
-fn remember(_: Remember) {}
+thread_local! {
+    /// What unit tests' preference changes would have written.
+    static REMEMBERED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(test)]
+fn remember(change: Remember) {
+    let written = match change {
+        Remember::Units(units) => format!("units {units:?}"),
+        Remember::Author(name) => format!("author {name}"),
+    };
+    REMEMBERED.with(|remembered| remembered.borrow_mut().push(written));
+}
 
 impl App {
     /// The reply, and the operation a new PDF starts.
@@ -157,7 +169,7 @@ impl App {
 
     fn save_preset(&mut self, spec: contract::SavePreset) -> Result<Reply, Error> {
         let preset = PresetRef { name: spec.name.trim().into(), group: spec.group.trim().into() };
-        let placeable = self.control_configure_tool(spec.name, spec.group, spec.kind.clone(), spec.settings, spec.replace)?;
+        let placeable = self.control_save_preset(spec.name, spec.group, spec.kind.clone(), spec.settings, spec.replace)?;
         Ok(Reply::SavedPreset { preset, kind: spec.kind, placeable })
     }
 
@@ -223,6 +235,8 @@ mod tests {
         let Reply::Preferences { units, precision, author, .. } = run(&mut app, set).unwrap() else { panic!() };
         assert_eq!((units, precision.as_str(), author.as_str()), (Units::Imperial, "1/16", "A. Surveyor"));
         assert_eq!((app.units, app.author_name()), (UnitSystem::Imperial, "A. Surveyor".to_owned()));
+        let written = REMEMBERED.with(|remembered| remembered.borrow().clone());
+        assert_eq!(written, ["units Imperial", "author A. Surveyor"], "remembered as Settings and the status bar remember them");
         let long = R::SetPreferences { units: None, author: Some("x".repeat(61)) };
         assert_eq!(run(&mut app, long).unwrap_err().code, ErrorCode::InvalidParameters);
         let two_lines = R::SetPreferences { units: None, author: Some("A\nB".into()) };

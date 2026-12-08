@@ -1,4 +1,10 @@
-//! Presentation controls reuse the same navigation and action helpers as the UI.
+//! Presentation controls - `invoke` actions, zoom, pan and centring, through the
+//! same navigation and action helpers as the UI.
+//!
+//! Undo and redo go to the sheet history in the sheet view, as Ctrl+Z does.
+//!
+//! PATH: src/app/control/views.rs
+//! CONSUMED BY: src/app/control.rs (invoke, set_zoom, pan, centre_on, zoom_to_region)
 use super::*;
 
 impl App {

@@ -87,22 +87,6 @@ pub enum Command {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// Lists highlights, markups and measurements with their geometry extents,
-    /// in pages of at most 200 items (and a response size budget).
-    ListAnnotations {
-        /// One-based displayed page; omit for every page.
-        #[serde(default)]
-        page: Option<u32>,
-        /// Requires `page`: only annotations whose bounds overlap it (PDF points).
-        #[serde(default)]
-        region: Option<PdfRect>,
-        /// Zero-based item offset; use `next_offset` from the previous response.
-        #[serde(default)]
-        offset: u32,
-        /// Maximum items (default 200, max 1000).
-        #[serde(default)]
-        limit: Option<u32>,
-    },
     /// Render a displayed sheet or detail as a PNG, with exact pixel transforms.
     /// The image shows saved appearances and live highlights, not viewer overlays.
     /// Sheets with unsaved erasures cannot be rendered.
@@ -120,7 +104,8 @@ pub enum Command {
         #[serde(default)]
         include_unsaved: bool,
     },
-    /// Search the document's text, as the Find box does. Read matches with `search_results`.
+    /// Search the document's text (1 to 4,096 bytes), as the Find box does. Read matches
+    /// with `search_results`.
     Find {
         query: String,
     },
@@ -149,12 +134,6 @@ pub enum Command {
     Content { request: content::Request },
     /// New documents, layout, units, author and saved presets. See `workspace::Request`.
     Workspace { request: workspace::Request },
-
-    // Highlights from text positions.
-    /// Highlight text with quads from search results or text lines, one placement
-    /// per page, with one shared colour and note, as one undoable edit. Change a
-    /// note later with `markups` `edit` (`label`).
-    AddHighlights { placements: Vec<HighlightPlacement>, color: [f32; 3], #[serde(default)] comment: String },
 
     // Page measurement scale.
     /// Read a displayed sheet's whole-page measurement calibration (not zoom or DPI).
@@ -204,7 +183,7 @@ pub enum Command {
     Invoke {
         action: Action,
     },
-    /// Type into the open command palette.
+    /// Type into the open command palette (up to 4,096 bytes).
     PaletteQuery {
         query: String,
     },
@@ -220,7 +199,8 @@ pub enum Command {
     /// steps stay applied and `completed` says how many. Not one undo step. `sequence`,
     /// `once`, `open` and demos cannot be nested.
     Sequence { steps: Vec<Command> },
-    /// Repeating the exact request returns its original response (last 64 writes).
+    /// Repeating the exact request returns its original response (the last 64 writes,
+    /// each up to 256 KiB).
     Once {
         key: String,
         write: Box<Command>,
@@ -275,15 +255,6 @@ pub enum TextDetail {
     Words,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct HighlightPlacement {
-    /// One-based displayed sheet. Each placement makes one highlight.
-    pub page: u32,
-    pub quads: Vec<PdfRect>,
-}
-
 /// PDF points in unrotated user space, bottom-left origin, crop offsets included.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
@@ -335,30 +306,14 @@ pub struct RenderRead {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Annotation {
-    pub id: String,
-    /// One-based displayed page: the requested page when filtered by page,
-    /// otherwise the first sheet showing it; `None` when no sheet shows it.
-    pub page: Option<usize>,
-    pub kind: String,
-    pub comment: String,
-    pub can_reshape: bool,
-    /// Extent of its geometry (highlight bands, shape box, measurement points),
-    /// rounded outward; strokes, markers and labels are not included. May have
-    /// zero width or height and may lie off the visible page, so it is a
-    /// location, not a highlight quad. Absent for an entry with no geometry.
-    #[serde(default)]
-    pub bounds: Option<PdfRect>,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SearchResult {
     pub index: usize,
     pub page: Option<usize>,
     pub matched: String,
     pub before: String,
     pub after: String,
-    /// The visible part of each line of the match, ready to pass to
-    /// `add_highlights` with `page`. Empty when the match is off the visible page.
+    /// The visible part of each line of the match, ready to place as highlight
+    /// quads (markups `place`) on `page`. Empty when the match is off the visible page.
     #[serde(default)]
     pub quads: Vec<PdfRect>,
     /// Wholly outside the visible page (crop box): nothing to highlight.
@@ -394,19 +349,12 @@ pub enum Data {
     ScaleVerification(page_scale::ScaleVerification),
     Text(text::TextRead),
     Render(RenderRead),
-    Annotations {
-        items: Vec<Annotation>,
-        complete: bool,
-        #[serde(flatten, default)]
-        paging: Paging,
-    },
     Search {
         results: Vec<SearchResult>,
         complete: bool,
         #[serde(flatten, default)]
         paging: Paging,
     },
-    Identifiers(Vec<String>),
     Demo(Option<crate::demo::Progress>),
 }
 

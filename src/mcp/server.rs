@@ -1,7 +1,11 @@
 //! Local-only authenticated transport and its lifetime.
 //!
+//! Streamable HTTP on IPv4 loopback with a fresh 32-byte bearer token per start,
+//! compared in constant time, Host/Origin restricted by the SDK, and at most 2 MiB
+//! per request. Dropping the server stops it and revokes requests still queued.
+//!
 //! PATH: src/mcp/server.rs
-//! CONSUMED BY: the assistant access settings and MCP transport tests.
+//! CONSUMED BY: src/app/control.rs and src/app/settings.rs (enable per window), tests
 use super::Handler;
 use crate::control::Client;
 use axum::{

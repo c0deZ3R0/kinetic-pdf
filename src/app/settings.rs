@@ -129,8 +129,9 @@ impl App {
             ui.set_width(420.0);
             ui.heading("Enable assistant access?");
             ui.label("A connected MCP client with the bearer token can:");
-            ui.label("• Open local PDFs and read text, page images, and annotations.");
-            ui.label("• Navigate this window; add, change and remove markups, measurements, pins and layers; set page scales; rearrange pages; cut or erase parts of a page's drawing; and save PDFs.");
+            ui.label("• Open local PDFs and read text, page images, drawn shapes, annotations and recent files.");
+            ui.label("• Navigate this window; add, change and remove markups, measurements, pins and layers; set page scales; rearrange pages; erase, cut or clip parts of a page's drawing; and save PDFs.");
+            ui.label("• Create new PDFs, change your units, author name and saved tool presets, and copy markups to the clipboard.");
             ui.add_space(8.0);
             ui.label("Only connect clients you trust. They may send PDF content to their AI provider. Keep the token private and review any changes.");
             ui.label(RichText::new("Access ends when you disable it or close this window.").small().color(MUTED));

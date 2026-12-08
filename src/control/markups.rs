@@ -1,6 +1,7 @@
 //! Markup contract - read, place, edit, reshape and delete markups and measurements.
 //!
-//! Plain request and reply data for one area: listing with quantities and totals,
+//! Plain request and reply data for one area: everything drawn over a page (measurements,
+//! shapes, text boxes, highlights and drawings held the older way). Listing with quantities and totals,
 //! bulk placement (one undo step, with `validate_only`), bulk edits and geometry
 //! changes, deletion, selection and copying for the user, the Quantities table and its CSV
 //! export, and a single-shape preview, commit and discard. Areas can be placed
@@ -33,10 +34,10 @@ pub const MAX_GROUPS: usize = 200;
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
-    /// List measurements, drawn shapes and text boxes with their quantities, in
-    /// pages of `limit` items (default 100, max 500, and a 64 KiB response budget).
-    /// Highlights and drawings imported from other programs are listed by
-    /// `list_annotations`; pins by the pins area's `list`.
+    /// List what is drawn over the pages: measurements, shapes and text boxes with
+    /// their quantities, highlights, and drawings held the older way, in pages of
+    /// `limit` items (default 100, max 500, and a 64 KiB response budget). Pins are
+    /// listed by the pins area.
     List {
         /// One-based displayed page; omit for every page.
         #[serde(default)]
@@ -47,8 +48,9 @@ pub enum Request {
         /// Layer id or path, as the layers area's `list` gives them.
         #[serde(default)]
         layer: Option<String>,
-        /// Item kinds such as `area`, `count`, `rectangle`, or tool kinds such as
-        /// `measure.area`. Any one matches; empty means all.
+        /// Item kinds such as `area`, `count`, `box`, `highlight` or `drawing` (held
+        /// the older way), or tool kinds such as `measure.area` or `draw.rectangle`.
+        /// Any one matches; empty means all.
         #[serde(default)]
         kinds: Vec<String>,
         /// Exact preset name (the Name column a saved preset writes).
@@ -90,8 +92,7 @@ pub enum Request {
         #[serde(default)]
         validate_only: bool,
     },
-    /// Delete up to 500 items by id as one undoable edit. Accepts measurement ids and
-    /// the numeric ids `list_annotations` gives highlights and imported drawings.
+    /// Delete up to 500 items by id, any kind `list` gives, as one undoable edit.
     Delete { ids: Vec<String> },
     /// Pick out up to 500 items for the user, as clicking them would; not a document
     /// edit. Items on hidden or locked layers are skipped. `reveal` scrolls to the first.
@@ -187,6 +188,9 @@ pub enum Anchor {
     /// Exact, case-sensitive quote in the page's selectable text; one-based
     /// occurrence. Highlights only.
     Text { quote: String, occurrence: u32 },
+    /// Highlight bands in PDF points, such as search `quads` or text line and word
+    /// `bounds` from the reads, each inside the visible page. Highlights only.
+    Quads { quads: Vec<PdfRect> },
     /// The outlines of filled or closed shapes that `kinetic_read_vectors` listed on
     /// this page (1 to 64 ids), traced exactly as its `outlines` gives them, so no
     /// coordinates pass through the caller. Area measurements only; `place` only
@@ -208,6 +212,7 @@ impl Anchor {
             Anchor::PdfPoints { points } | Anchor::PageFractions { points } => points.len(),
             Anchor::RenderPixels { points, .. } => points.len(),
             Anchor::Text { .. } => 0,
+            Anchor::Quads { quads } => quads.len() * 2,
             Anchor::VectorShapes { .. } => 0,
         }
     }
@@ -232,12 +237,15 @@ pub struct Placement {
     /// first), diameter: two ends. Area: outline vertices (3 or more, not crossing).
     /// Angle: arm, vertex, arm. Count: each mark. Pen, polylength: the path. Text box:
     /// opposite corners; callout: corners then arrow tip. Pin: one point.
-    /// Highlight: a text quote, or two box corners.
+    /// Highlight: a text quote, quads, or two box corners.
     pub anchor: Anchor,
-    /// Text for a text box (required); the name of a pin; otherwise the item's
-    /// description. Empty keeps the preset's description.
+    /// Text for a text box (required); the name of a pin; a highlight's note;
+    /// otherwise the item's description. Empty keeps the preset's description.
     #[serde(default)]
     pub label: String,
+    /// RGB from 0 to 1 instead of the tool's or preset's colour (its stroke).
+    #[serde(default)]
+    pub colour: Option<[f32; 3]>,
 }
 
 /// Changes to one item. Omitted fields are left as they are. A preset is applied
@@ -246,10 +254,9 @@ pub struct Placement {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
-    /// Id from `list`, or a numeric id from `list_annotations` for a highlight or a
-    /// drawing held the older way. Those take `label` (their note), `author`, and
-    /// for drawings this session made, `name`, `settings` and `preset`; a
-    /// highlight's `settings` may change only `style.stroke`.
+    /// Id from `list`. Highlights and drawings held the older way take `label`
+    /// (their note) and `author`, and for drawings this session made, `name`,
+    /// `settings` and `preset`; a highlight's `settings` may change only `style.stroke`.
     pub id: String,
     /// Apply this saved preset's style, name, description, item code and depth.
     #[serde(default)]
@@ -290,8 +297,8 @@ pub struct Edit {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Reshape {
-    /// Id from `list`, or a numeric id from `list_annotations` for a drawing this
-    /// session made the older way, which can be moved or given new points.
+    /// Id from `list`. A drawing held the older way that this session made can be
+    /// moved or given new points; highlights cannot.
     pub id: String,
     /// One-based displayed sheet showing the item; anchors are read on it.
     pub page: u32,
@@ -351,9 +358,18 @@ pub struct Quantities {
     pub uncalibrated: bool,
 }
 
+impl Quantities {
+    /// Nothing measured: highlights, older drawings and shapes that only draw.
+    pub fn is_empty(&self) -> bool {
+        *self == Quantities::default()
+    }
+}
+
 /// One listed item.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Item {
+    /// `KPDF-…` for measurements, shapes and text boxes; a number for highlights
+    /// and drawings held the older way.
     pub id: String,
     /// First displayed sheet showing it; absent when no sheet does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -373,12 +389,20 @@ pub struct Item {
     pub item_code: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub author: String,
-    /// Layer id and path.
-    pub layer: String,
-    pub layer_path: String,
+    /// Layer id and path; absent for highlights and older drawings, which have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_path: Option<String>,
+    /// The file already draws it (highlights and older drawings): its look, place
+    /// and shape stay; its note and author can change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_drawn: bool,
     /// Extent of its geometry, rounded outward; a location, not a highlight quad.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounds: Option<PdfRect>,
+    /// Absent for items that measure nothing.
+    #[serde(default, skip_serializing_if = "Quantities::is_empty")]
     pub quantities: Quantities,
     /// Why it has no trustworthy quantity, as the Quantities panel says it (for
     /// example a self-crossing outline). Absent when it measures.
@@ -480,6 +504,10 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         totals: Option<Vec<Total>>,
         paging: Paging,
+        /// True while the file's highlights and drawings are still being read; list
+        /// again for all of them.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        loading: bool,
     },
     /// New ids in request order. An item placed from vector shapes adds one id
     /// per polygon; `traced` says which ids each such item made.
@@ -524,6 +552,7 @@ mod tests {
             page: 1,
             anchor: Anchor::RenderPixels { render_id: "r".into(), points: vec![[1.0, 1.0]] },
             label: String::new(),
+            colour: None,
         };
         let preview = Request::Preview { item: pixels.clone() };
         assert!(!preview.mutates() && preview.requires_target());
