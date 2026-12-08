@@ -95,6 +95,12 @@ same guards as the UI. Deleting sheets or layers needs `confirm: true`.
 New PDF, export quantities CSV, start and leave compare, recent files; units,
 precision and author; preset delete, rename and regroup; layout modes.
 
+### 3.6 Page content (`kinetic_content`) — wave 5
+
+Clip (copy a region, with what is drawn over it, to paste as a markup), cut and
+erase a region of the page's own drawing, through the same session commands as
+the Area tools. Undoable; renders of a sheet with an unsaved erasure stay refused.
+
 ### 3.5 Cross-cutting
 
 - **Sequence:** `kinetic_control` `sequence` runs up to 64 commands against one
@@ -128,7 +134,10 @@ orchestrator owns the shared files and wires each area in through one seam:
 | 1 | Pane `wG:p2` | Vectors and verification render (3.2) | `src/control/vectors.rs`, `src/app/control/vectors.rs`, `src/mcp/vectors.rs`, `src/app/control/render.rs`, additions to `src/worker.rs` and `src/protocol.rs`, `docs/automation/vectors.md` |
 | 2 | Orchestrator | Trace-to-markups wiring; live test coverage | Shared files |
 | 2 | Panes | Structure (3.3); files and preferences (3.4) | New files per area |
-| 3 | Orchestrator | Coverage test, tool descriptions, evaluation tasks, permissions UI if approved | Shared files |
+| 3–4 | Panes | Fold flat commands into areas; place from vector shapes; live test per tool; coverage manifest | Done |
+| 5 | Pane `wG:p2` | Page content: clip, cut, erase (3.6) | `src/control/content.rs`, `src/app/control/content.rs`, `src/mcp/content.rs` |
+| 5 | Pane `wG:p3` | Workspace: new PDF, layout, units, author, presets; older drawings; copy and paste (3.4) | `src/control/workspace.rs`, `src/app/control/workspace.rs`, `src/mcp/workspace.rs` |
+| 6 | Orchestrator | Merge checklist (section 5) | Shared files |
 
 Rules for every pane: edit only owned files; keep the crate compiling at each
 step; never reset, stash or check out files; report hot-file needs to the
@@ -178,12 +187,18 @@ Merge checklist (orchestrator):
 | Signing and certification | A signature asserts a person's intent; `docs/SIGNATURES.md` safety gates assume a human at the dialog |
 | Print | Sends data to a device outside the app; the dialog stays manual |
 | Quit, and turning Assistant access on or off | The assistant must not control its own access or end the session |
-| Erasing page content | Destructive to the drawing itself; revisit with an explicit confirmation design |
+| About and What's New | Presentation only |
+| Compare | Left for now (owner decision, 8 December 2026) |
 
-## 7. Decisions needed from the owner
+## 7. Owner decisions (8 December 2026)
 
-- **Erase:** keep excluded, or allow with `confirm: true`?
-- **Compare:** read-only access to a comparison's differences is feasible; is it wanted?
+- **Erase, cut and clip page content:** exposed, with no separate confirmation.
+  They stay undoable and unsaved until the file is saved, and the access notice
+  names them.
+- **About and What's New:** not exposed.
+- **Compare:** left for now.
+- **Markup placement:** part of Assistant access; no separate opt-in.
+- **Test documents:** nothing tracked may identify a document used for testing.
 
 ## 8. Evaluation
 

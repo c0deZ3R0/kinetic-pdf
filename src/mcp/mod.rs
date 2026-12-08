@@ -16,7 +16,9 @@ mod presets;
 mod area;
 mod layers;
 mod markups;
+mod content;
 mod pins;
+mod workspace;
 mod sheets;
 mod vectors;
 use base64::{Engine, prelude::BASE64_STANDARD};
@@ -112,7 +114,7 @@ impl ServerHandler for Handler {
         inspect.annotations = Some(ToolAnnotations::new().read_only(true));
         let control = Tool::new("kinetic_control", "Render a page or crop, navigate, edit, or manage the open PDF. Pages are one-based; coordinates are unrotated PDF points (bottom-left). Writes require the latest document target. Use add_highlight with quads from kinetic_search or text bounds from kinetic_read_page.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
         Ok(ListToolsResult {
-            tools: reads::tools().into_iter().chain([region::tool(), inspect, control, findings::tool()]).chain(presets::tools()).chain(markups::tools()).chain(vectors::tools()).chain(layers::tools()).chain(sheets::tools()).chain(pins::tools()).collect(),
+            tools: reads::tools().into_iter().chain([region::tool(), inspect, control, findings::tool()]).chain(presets::tools()).chain(markups::tools()).chain(vectors::tools()).chain(layers::tools()).chain(sheets::tools()).chain(pins::tools()).chain(content::tools()).chain(workspace::tools()).collect(),
             ..Default::default()
         })
     }
@@ -129,6 +131,8 @@ impl ServerHandler for Handler {
         if markups::owns(request.name.as_ref()) { return self.markups_tool(request.name.as_ref(), arguments, &context.ct).await; }
         if layers::owns(request.name.as_ref()) { return self.layers_tool(request.name.as_ref(), arguments, &context.ct).await; }
         if sheets::owns(request.name.as_ref()) { return self.sheets_tool(request.name.as_ref(), arguments, &context.ct).await; }
+        if content::owns(request.name.as_ref()) { return self.content_tool(request.name.as_ref(), arguments, &context.ct).await; }
+        if workspace::owns(request.name.as_ref()) { return self.workspace_tool(request.name.as_ref(), arguments, &context.ct).await; }
         if pins::owns(request.name.as_ref()) { return self.pins_tool(request.name.as_ref(), arguments, &context.ct).await; }
         if vectors::owns(request.name.as_ref()) { return self.vectors_tool(request.name.as_ref(), arguments, &context.ct).await; }
         if request.name.as_ref() == "kinetic_findings" { return self.findings(arguments, &context.ct).await; }

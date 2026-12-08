@@ -12,7 +12,9 @@
 
 pub mod layers;
 pub mod markups;
+pub mod content;
 pub mod pins;
+pub mod workspace;
 pub mod sheets;
 pub mod page_scale;
 pub mod vectors;
@@ -52,6 +54,10 @@ pub enum Command {
     Sheets { request: sheets::Request },
     /// Manage pins. See `pins::Request`.
     Pins { request: pins::Request },
+    /// Copy, cut or erase part of a page's own drawing. See `content::Request`.
+    Content { request: content::Request },
+    /// New documents, layout, units, author and saved presets. See `workspace::Request`.
+    Workspace { request: workspace::Request },
     /// Read a page's drawn fills and strokes for tracing. See `vectors::Request`.
     Vectors { request: vectors::Request },
     /// Run up to 64 commands in order from one starting target; each step uses the target
@@ -405,6 +411,8 @@ pub enum Data {
     Layers(layers::Reply),
     Sheets(sheets::Reply),
     Pins(pins::Reply),
+    Content(content::Reply),
+    Workspace(workspace::Reply),
     /// One entry per completed step, in order; `error` is the step that stopped the run.
     Sequence { completed: usize, results: Vec<Option<Data>>, error: Option<Error> },
     SavedPreset { preset: markups::PresetRef, kind: String, placeable: bool },

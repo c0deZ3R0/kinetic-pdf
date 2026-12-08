@@ -18,7 +18,9 @@ mod findings;
 mod coverage;
 mod layers;
 mod markups;
+mod content;
 mod pins;
+mod workspace;
 mod sheets;
 mod tools;
 mod vectors;
@@ -285,6 +287,8 @@ impl App {
             C::Layers { request } => data = Some(self.control_layers(request)?),
             C::Sheets { request } => data = Some(self.control_sheets(request)?),
             C::Pins { request } => data = Some(self.control_pins(request)?),
+            C::Content { request } => data = Some(self.control_content(request)?),
+            C::Workspace { request } => data = Some(self.control_workspace(request)?),
             C::RememberPdfFinding { page, point, label, note, source } => {
                 data = Some(self.remember_pdf_finding(page, point, label, note, source)?);
             }
@@ -672,6 +676,8 @@ fn requires_target(command: &api::Command) -> bool {
         api::Command::Layers { request } => return request.mutates(),
         api::Command::Sheets { request } => return request.mutates(),
         api::Command::Pins { request } => return request.requires_target(),
+        api::Command::Content { request } => return request.requires_target(),
+        api::Command::Workspace { request } => return request.requires_target(),
         _ => {}
     }
     matches!(
