@@ -3,8 +3,10 @@
 //! Runs `control::markups::Request` on the UI thread through the same Session
 //! commands and guards as the UI: edits need an editable document, refuse items on
 //! hidden or locked layers, keep undo (one step per batch) and never touch PDFium.
-//! Placement, preview and commit share one core (`place`). Ids are measurement ids (`KPDF-...`); delete and select also take the
-//! numeric ids `list_annotations` gives highlights and imported drawings.
+//! Placement, preview and commit share one core (`place`); `place` also traces
+//! areas from vector shapes (`trace`). Ids are measurement ids (`KPDF-...`);
+//! delete and select also take the numeric ids `list_annotations` gives
+//! highlights and imported drawings.
 //!
 //! PATH: src/app/control/markups.rs
 //! CONSUMED BY: src/app/control.rs (dispatch of `Command::Markups`, the window's draft),
@@ -15,12 +17,13 @@ mod manage;
 mod place;
 mod preview;
 mod table;
+mod trace;
 #[cfg(test)]
 mod tests;
 
 use super::*;
 use crate::app::quantities::RowId;
-use crate::control::markups::{self as contract, Check, Reply};
+use crate::control::markups::{self as contract, Check, Reply, Traced};
 
 pub(super) use preview::Draft;
 
@@ -68,8 +71,18 @@ fn check_batch(count: usize, most: usize) -> Result<(), Error> {
 
 /// Every item's result in request order, for a `validate_only` reply.
 pub(super) fn checks(count: usize, failures: &[Failure]) -> Reply {
+    checks_traced(count, failures, Vec::new())
+}
+
+/// As `checks`, with what each valid item placed from vector shapes would make.
+fn checks_traced(count: usize, failures: &[Failure], traced: Vec<Traced>) -> Reply {
+    let mut traced = traced.into_iter().peekable();
     let items = (0..count)
-        .map(|index| Check { index, error: failures.iter().find(|(at, _)| *at == index).map(|(_, e)| e.message.clone()) })
+        .map(|index| {
+            let error = failures.iter().find(|(at, _)| *at == index).map(|(_, e)| e.message.clone());
+            let traced = traced.next_if(|t| t.index == index).filter(|_| error.is_none());
+            Check { index, error, traced }
+        })
         .collect();
     Reply::Validated { valid: failures.is_empty(), items }
 }
@@ -122,14 +135,28 @@ impl App {
             return Err(invalid(format!("A batch may have at most {} vertices; split it", contract::MAX_VERTICES)));
         }
         self.control_measurements()?;
+        let outlines = self.trace_items(&items)?;
+        let traced_vertices: usize = outlines.iter().flatten().flatten().map(trace::Outlines::vertices).sum();
+        if vertices + traced_vertices > contract::MAX_VERTICES {
+            return Err(invalid(format!("The shapes trace to {traced_vertices} vertices, more than a batch takes ({}); place fewer per batch", contract::MAX_VERTICES)));
+        }
         let mut failures = Vec::new();
         let mut planned = Vec::new();
         let mut positions = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            match self.plan_placement(item) {
-                Ok(plan) => {
-                    planned.push(plan);
-                    positions.push(index);
+        let mut traced = Vec::new();
+        for ((index, item), outlines) in items.iter().enumerate().zip(outlines) {
+            let plans = match outlines {
+                None => self.plan_placement(item).map(|plan| vec![plan]),
+                Some(Ok(outlines)) => self.plan_traced(index, item, &outlines).map(|(plans, summary)| {
+                    traced.push(summary);
+                    plans
+                }),
+                Some(Err(error)) => Err(error),
+            };
+            match plans {
+                Ok(plans) => {
+                    positions.extend(std::iter::repeat_n(index, plans.len()));
+                    planned.extend(plans);
                 }
                 Err(error) => failures.push((index, error)),
             }
@@ -143,12 +170,17 @@ impl App {
         };
         failures.sort_by_key(|(index, _)| *index);
         if validate_only {
-            return Ok(checks(items.len(), &failures));
+            return Ok(checks_traced(items.len(), &failures, traced));
         }
-        match staged {
-            Some(staged) if failures.is_empty() => Ok(Reply::Placed { ids: self.apply_staged(staged) }),
-            _ => Err(batch_failure("placed", items.len(), failures)),
+        let Some(staged) = staged.filter(|_| failures.is_empty()) else {
+            return Err(batch_failure("placed", items.len(), failures));
+        };
+        let ids = self.apply_staged(staged);
+        for summary in &mut traced {
+            let made = positions.iter().zip(&ids).filter(|(at, _)| **at == summary.index);
+            summary.ids = made.map(|(_, id)| id.clone()).collect();
         }
+        Ok(Reply::Placed { ids, traced })
     }
 
     /// The row an id names: a measurement, or a highlight or imported drawing.

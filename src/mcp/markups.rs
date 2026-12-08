@@ -3,7 +3,8 @@
 //! `kinetic_read_markups` lists markups with quantities and reads the Quantities
 //! table; `kinetic_markups` places, edits, reshapes, deletes and selects them,
 //! previews and commits single shapes, and exports the table as CSV. Maps
-//! `{target, request}` onto `control::Command::Markups` through `area::Split`.
+//! `{target, request}` onto `control::Command::Markups` through `area::Split`;
+//! placing from vector shapes waits while the page's vectors are read.
 //!
 //! PATH: src/mcp/markups.rs
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
@@ -33,7 +34,8 @@ pub(super) fn owns(name: &str) -> bool {
 
 impl Handler {
     pub(super) async fn markups_tool(&self, name: &str, args: Map<String, Value>, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
-        self.area_tool(&SPLIT, name, args, cancel, |request| control::Command::Markups { request }).await
+        let waits = control::markups::Request::reads_vectors;
+        self.area_tool_waiting(&SPLIT, name, args, cancel, waits, |request| control::Command::Markups { request }).await
     }
 }
 
@@ -53,5 +55,55 @@ mod tests {
         assert_eq!(writes.len() + 2, 11, "every operation is on exactly one tool");
         let delete = serde_json::json!({"request": {"operation": "delete", "ids": ["1"]}});
         refuses_write_on_read_tool::<control::markups::Request>(&SPLIT, delete);
+    }
+
+    /// Answers each request the app is asked in turn: `busy` for each `true`,
+    /// then `not_found`; returns how many were asked.
+    fn answer(inbox: control::Inbox, busy: Vec<bool>) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            let mut asked = 0;
+            for busy in busy {
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                let ticket = loop {
+                    if let Some(ticket) = inbox.next() {
+                        break ticket;
+                    }
+                    if std::time::Instant::now() > deadline {
+                        return asked;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                };
+                asked += 1;
+                let code = if busy { control::ErrorCode::Busy } else { control::ErrorCode::NotFound };
+                ticket.finish(Err(control::Error::new(code, "answer")));
+            }
+            asked
+        })
+    }
+
+    fn place(anchor: Value) -> Map<String, Value> {
+        let call = serde_json::json!({"request": {"operation": "place", "validate_only": true, "items": [{"kind": "measure.area", "page": 1, "anchor": anchor}]}});
+        let Value::Object(args) = call else { unreachable!() };
+        args
+    }
+
+    #[test]
+    fn placing_from_vector_shapes_waits_while_the_page_is_read_and_other_placing_does_not() {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let (client, inbox) = control::channel(|| {});
+        let handler = Handler { client };
+        let answers = answer(inbox, vec![true, true, false]);
+        let traced = place(serde_json::json!({"space": "vector_shapes", "ids": ["s"]}));
+        let result = runtime.block_on(handler.markups_tool("kinetic_markups", traced, &CancellationToken::new())).unwrap();
+        assert_eq!(answers.join().unwrap(), 3);
+        assert!(format!("{result:?}").contains("not_found"), "the answer after the waits");
+
+        let (client, inbox) = control::channel(|| {});
+        let handler = Handler { client };
+        let answers = answer(inbox, vec![true, false]);
+        let pointed = place(serde_json::json!({"space": "pdf_points", "points": [[1, 1], [2, 1], [2, 2]]}));
+        let result = runtime.block_on(handler.markups_tool("kinetic_markups", pointed, &CancellationToken::new())).unwrap();
+        assert_eq!(answers.join().unwrap(), 1, "busy goes straight back to the client");
+        assert!(format!("{result:?}").contains("busy"));
     }
 }

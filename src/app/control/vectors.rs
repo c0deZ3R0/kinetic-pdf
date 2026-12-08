@@ -490,6 +490,7 @@ impl App {
             redundant_rings: r.redundant_rings,
             slivers: r.slivers,
             sliver_area_pt2: r.sliver_area,
+            points_parted: r.points_parted,
         });
         reply
     }
@@ -756,5 +757,51 @@ mod tests {
         });
         let blank = read(&mut app, V::List { page: 4, filter: Filter::default(), offset: 0, limit: None }).unwrap();
         assert!(matches!(blank, contract::Reply::Shapes { ref shapes, .. } if shapes.is_empty()), "{blank:?}");
+    }
+
+    /// What each vector read costs on a private sample, through the control API
+    /// as a client calls it. `KINETIC_VECTORS_SAMPLE` names the PDF (only read);
+    /// the page is `page` in the JSON file `KINETIC_VECTORS_EXPECTATIONS` names
+    /// (see `tests/vectors_takeoff.rs`). Times outlines for the largest fill group
+    /// by area and the one with the most shapes.
+    /// `cargo test --locked --lib control::vectors::tests::timing -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn timing_on_a_sample() {
+        let (Ok(path), Ok(expectations)) = (std::env::var("KINETIC_VECTORS_SAMPLE"), std::env::var("KINETIC_VECTORS_EXPECTATIONS")) else {
+            return println!("KINETIC_VECTORS_SAMPLE and KINETIC_VECTORS_EXPECTATIONS not set");
+        };
+        let expectations: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(expectations).unwrap()).unwrap();
+        let page = expectations["page"].as_u64().expect("a one-based page") as u32;
+        let mut app = app_with_the_plan();
+        app.doc.as_mut().unwrap().snapshot = crate::document::Snapshot::new(std::fs::read(path).unwrap());
+        let timed = |app: &mut App, name: &str, request: V| {
+            let started = std::time::Instant::now();
+            let reply = read(app, request).unwrap();
+            println!("{name}: {:?}", started.elapsed());
+            reply
+        };
+        let list_all = |limit| V::List { page, filter: Filter::default(), offset: 0, limit: Some(limit) };
+        timed(&mut app, "first read (extraction) and a list of 100", list_all(100));
+        let contract::Reply::Summary { groups, .. } = timed(&mut app, "summary", V::Summary { page, filter: Filter::default(), offset: 0, limit: Some(200) }) else { panic!() };
+        timed(&mut app, "list of 500", list_all(500));
+        let fills: Vec<&contract::ColourGroup> = groups.iter().filter(|g| g.paint == Paint::Fill).collect();
+        println!("{} groups, {} fill groups", groups.len(), fills.len());
+        let largest = fills[0];
+        let most_shapes = fills.iter().max_by_key(|g| g.count).unwrap();
+        for group in [largest, *most_shapes] {
+            let colour = Some(ColourFilter { hex: group.colour.clone().unwrap(), tolerance: Some(2), opacity: Some(group.opacity) });
+            let filter = Filter { colour, paint: PaintFilter::Fills, ..Filter::default() };
+            let contract::Reply::Shapes { shapes, .. } = read(&mut app, V::List { page, filter, offset: 0, limit: Some(64) }).unwrap() else { panic!() };
+            let ids: Vec<String> = shapes.iter().map(|s| s.id.clone()).collect();
+            for union in [false, true] {
+                let options = OutlineOptions { subtract_above: true, union, ..OutlineOptions::default() };
+                let request = V::Outlines { page, ids: ids.clone(), options, offset: 0, max_points: Some(contract::MAX_POINTS) };
+                let name = format!("outlines of {} {} fills, subtract_above, union {union}", ids.len(), group.colour.as_deref().unwrap());
+                let contract::Reply::Outlines { outlines, next_offset, .. } = timed(&mut app, &name, request) else { panic!() };
+                let errors: Vec<&str> = outlines.iter().filter_map(|o| o.error.as_deref()).collect();
+                println!("  {} outlines, next {next_offset:?}, {} errors {:?}", outlines.len(), errors.len(), errors.first());
+            }
+        }
     }
 }

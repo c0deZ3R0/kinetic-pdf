@@ -6,6 +6,10 @@
 //! beyond a crop box cutting through a line is never offered as placeable.
 //! Renders arrive as native MCP images and feed pixel anchors for markup placement.
 //! Independent checks gate setting a rotated sheet's two scales before Save As and reopen.
+//! Takeoff runs from the sheet's own fills (vectors, with what is painted on top
+//! taken away) to placed areas, their totals and a render showing them unsaved,
+//! with one write each for layers, sheets and pins. Every MCP tool the server
+//! lists is called at least once over HTTP.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
@@ -32,6 +36,8 @@ struct Live {
     server: Server,
     auth: String,
     clock: f64,
+    /// Every tool called over HTTP, to check each listed tool is exercised.
+    called: std::collections::BTreeSet<String>,
 }
 impl Live {
     fn tick(&mut self) {
@@ -77,6 +83,9 @@ impl Live {
         }
     }
     fn rpc(&mut self, request: serde_json::Value) -> serde_json::Value {
+        if request["method"] == "tools/call" {
+            self.called.insert(request["params"]["name"].as_str().unwrap().to_owned());
+        }
         let url = self.server.url().to_string();
         let auth = self.auth.clone();
         let (tx, rx) = mpsc::channel();
@@ -369,6 +378,104 @@ fn render_and_preview_over_http(live: &mut Live) {
     assert!(!live.app.control_state().dirty);
 }
 
+/// Calls an MCP tool by name and returns its structured result, failing on a tool error.
+fn tool(live: &mut Live, name: &str, request: serde_json::Value) -> serde_json::Value {
+    let target = live.app.control_state().document;
+    let arguments = serde_json::json!({"target": target, "request": request});
+    let mut reply = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":name,"arguments":arguments}}));
+    let result = reply["result"].take();
+    assert_ne!(result["isError"], true, "{name}: {}", result["structuredContent"]);
+    result["structuredContent"].clone()
+}
+
+/// The typed `data` of an area tool's result.
+fn area_data(result: &serde_json::Value) -> Data {
+    serde_json::from_value(result["data"].clone()).unwrap()
+}
+
+/// Takeoff from a drawing's own fills, then one write each for layers, sheets
+/// and pins, every one through its task tool; each change is undone again.
+fn takeoff_and_structure_over_http(live: &mut Live) {
+    use kinetic_pdf::control::{layers, pins, vectors, RenderOmission};
+    use serde_json::json;
+    let inspected = live.rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"kinetic_inspect","arguments":{}}}));
+    assert_eq!(inspected["result"]["structuredContent"]["state"]["document"], serde_json::to_value(live.app.control_state().document).unwrap());
+
+    // Find the paving by colour, and what is painted over it.
+    let summary = tool(live, "kinetic_read_vectors", json!({"operation": "summary", "page": 1}));
+    let Data::Vectors(vectors::Reply::Summary { groups, .. }) = area_data(&summary) else { panic!("{summary}") };
+    let group = |hex: &str| groups.iter().find(|g| g.colour.as_deref() == Some(hex) && g.paint == vectors::Paint::Fill).unwrap_or_else(|| panic!("{hex}: {groups:?}"));
+    let paving = group("#ff0000").sample_ids.clone();
+    assert_eq!((group("#ff0000").area_pt2, group("#0000ff").area_pt2), (Some(9_600.0), Some(900.0)));
+    let options = json!({"subtract_above": true});
+    let outlined = tool(live, "kinetic_read_vectors", json!({"operation": "outlines", "page": 1, "ids": paving, "options": options}));
+    let Data::Vectors(vectors::Reply::Outlines { outlines, .. }) = area_data(&outlined) else { panic!("{outlined}") };
+    let showing = outlines[0].area_pt2.unwrap();
+    assert_eq!(outlines[0].before_pt2.unwrap() - outlines[0].subtracted_pt2.unwrap(), showing);
+    assert_eq!((showing, outlines[0].polygons[0].holes.len()), (8_700.0, 1));
+
+    // Place it as an area without the coordinates passing through the caller.
+    let item = json!({"kind": "measure.area", "page": 1, "label": "Paving", "anchor": {"space": "vector_shapes", "ids": paving, "options": options}});
+    let checked = tool(live, "kinetic_markups", json!({"operation": "place", "validate_only": true, "items": [item]}));
+    let Data::Markups(MarkupsReply::Validated { valid: true, items }) = area_data(&checked) else { panic!("{checked}") };
+    let would = items[0].traced.clone().unwrap();
+    assert_eq!((would.area_pt2, would.polygons), (showing, 1));
+    let placed = tool(live, "kinetic_markups", json!({"operation": "place", "items": [item]}));
+    let Data::Markups(MarkupsReply::Placed { ids, traced }) = area_data(&placed) else { panic!("{placed}") };
+    assert_eq!(traced[0].ids, ids);
+    let area_m2 = traced[0].area_m2.expect("page 1 has a verified scale");
+    assert_eq!(Some(area_m2), would.area_m2, "checking reports what placing makes");
+    let listed = tool(live, "kinetic_read_markups", json!({"operation": "list", "page": 1, "totals": "kind"}));
+    let Data::Markups(MarkupsReply::Listed { items, totals, .. }) = area_data(&listed) else { panic!("{listed}") };
+    let item = items.iter().find(|i| i.id == ids[0]).expect("the placed area is listed");
+    assert!((item.quantities.area_m2.unwrap() - area_m2).abs() < 1e-9);
+    let area_total = totals.unwrap().into_iter().find(|t| t.group == "area").expect("an area total");
+    assert!((area_total.area_m2 - area_m2).abs() < 1e-9);
+
+    // A render can show the unsaved measurement, so the assistant can check its work.
+    let region = PdfRect { left: 390., bottom: 90., right: 530., top: 190. };
+    let render = |include_unsaved| Command::RenderPage { page: 1, region: Some(region), from_render: None, dpi: Some(72.), include_unsaved };
+    let (_, without, plain) = image_result(&live.call_raw(render(false), true));
+    let (_, with, drawn) = image_result(&live.call_raw(render(true), true));
+    assert!(without.unsaved_not_shown.contains(&RenderOmission::Measurements));
+    assert!(!with.unsaved_not_shown.contains(&RenderOmission::Measurements), "{:?}", with.unsaved_not_shown);
+    assert_ne!(plain, drawn, "the render with unsaved work shows the area");
+
+    // One write each for layers, sheets and pins.
+    let layers_before = tool(live, "kinetic_read_layers", json!({"operation": "list"}));
+    let Data::Layers(layers::Reply::Listed { layers: before, .. }) = area_data(&layers_before) else { panic!("{layers_before}") };
+    let created = tool(live, "kinetic_layers", json!({"operation": "create", "name": "MCP layer"}));
+    assert!(matches!(area_data(&created), Data::Layers(layers::Reply::Created { .. })), "{created}");
+    let sheets = tool(live, "kinetic_read_sheets", json!({"operation": "list"}));
+    let Data::Sheets(sheets::Reply::Listed { sheets, .. }) = area_data(&sheets) else { panic!("{sheets}") };
+    assert_eq!(sheets.len(), 3);
+    let turned = tool(live, "kinetic_sheets", json!({"operation": "rotate", "pages": [3], "quarters": 1}));
+    assert!(matches!(area_data(&turned), Data::Sheets(sheets::Reply::Arranged { .. })), "{turned}");
+    tool(live, "kinetic_sheets", json!({"operation": "undo"}));
+    let pin = json!({"page": 1, "name": "MCP pin", "anchor": {"space": "pdf_points", "points": [[450, 300]]}});
+    let placed_pin = tool(live, "kinetic_pins", json!({"operation": "place", "items": [pin]}));
+    let Data::Pins(pins::Reply::Placed { ids: pin_ids }) = area_data(&placed_pin) else { panic!("{placed_pin}") };
+    let listed_pins = tool(live, "kinetic_read_pins", json!({"operation": "list", "page": 1}));
+    let Data::Pins(pins::Reply::Listed { pins: on_page, .. }) = area_data(&listed_pins) else { panic!("{listed_pins}") };
+    assert!(on_page.iter().any(|p| p.id == pin_ids[0] && p.name == "MCP pin"));
+    assert!(on_page.iter().any(|p| p.finding.is_some()), "findings are pins too");
+
+    // Local findings need the window's own opt-in, which no client can give.
+    let findings = live.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"kinetic_findings","arguments":{"action":{"operation":"list","page":1},"target":live.app.control_state().document}}}));
+    assert_eq!(findings["result"]["structuredContent"]["error"]["code"], "needs_confirmation", "{findings}");
+
+    // Pin, layer and area: three steps to undo.
+    for _ in 0..3 {
+        live.call(Command::Invoke { action: Action::Undo }, true);
+    }
+    let after = tool(live, "kinetic_read_layers", json!({"operation": "list"}));
+    let Data::Layers(layers::Reply::Listed { layers: after, .. }) = area_data(&after) else { panic!("{after}") };
+    assert_eq!(after.len(), before.len());
+    let listed = tool(live, "kinetic_read_markups", json!({"operation": "list"}));
+    let Data::Markups(MarkupsReply::Listed { items, .. }) = area_data(&listed) else { panic!("{listed}") };
+    assert!(items.is_empty(), "{items:?}");
+}
+
 #[test]
 fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     // Bind PDFium from its usual location before redirecting LOCALAPPDATA:
@@ -390,7 +497,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     let dimensions = "100 100 m 100 172 l 95 100 m 105 100 l 95 172 m 105 172 l S\n\
         BT /F1 10 Tf 110 136 Td (A-B 12.7 m) Tj ET\n\
         200 200 m 272 200 l 200 195 m 200 205 l 272 195 m 272 205 l S\n\
-        BT /F1 10 Tf 200 214 Td (Level 1-2: 1.27 m) Tj ET\n";
+        BT /F1 10 Tf 200 214 Td (Level 1-2: 1.27 m) Tj ET\n\
+        q 1 0 0 rg 400 100 120 80 re f 0 0 1 rg 430 120 30 30 re f Q\n";
     std::fs::write(&path, common::build_pdf_with_first_page_content(&[90, 0], &[Some([36.0, 30.0, 580.0, 750.0]), Some([36.0, 30.0, 120.0, 750.0])], &[], dimensions)).unwrap();
     let ctx = egui::Context::default();
     let app = App::new(&eframe::CreationContext::_new_kittest(ctx.clone()), None);
@@ -403,6 +511,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         server,
         auth,
         clock: 0.0,
+        called: Default::default(),
     };
     let initialized = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"roundtrip-test","version":"1"}}}));
     assert!(initialized["result"]["protocolVersion"].is_string());
@@ -501,6 +610,11 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert!(matches!(set.data, Some(Data::PageScale(ref s)) if s.warning.is_none()));
     let unchecked = live.call(Command::SetUnverifiedPageScale { page: 2, horizontal: 1000., vertical: None }, true);
     assert!(matches!(unchecked.data, Some(Data::PageScale(ref s)) if s.warning.as_deref().unwrap_or("").contains("not independently verified")));
+    takeoff_and_structure_over_http(&mut live);
+    let listed = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}));
+    let listed: std::collections::BTreeSet<String> = listed["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_owned()).collect();
+    let untested: Vec<_> = listed.difference(&live.called).collect();
+    assert!(untested.is_empty(), "MCP tools with no live call: {untested:?}");
     let saved = live.call(
         Command::SaveAs {
             path: destination.to_string_lossy().into_owned(),

@@ -19,7 +19,7 @@ use i_overlay::core::fill_rule::FillRule as OverlayFill;
 use i_overlay::core::overlay_rule::OverlayRule;
 use i_overlay::float::overlay::FloatOverlay;
 
-use super::{is_valid_area, returns_to_start, CleanError, CleanOptions, Cleaned, FillRule, Polygon, Repairs, Subpath};
+use super::{assemble, is_valid_area, returns_to_start, split_at_repeats, CleanError, CleanOptions, Cleaned, FillRule, Polygon, Repairs, Subpath};
 use crate::geom::{self, Pt};
 
 /// Grid steps per point that shapes are snapped to while combined: a
@@ -142,24 +142,75 @@ fn points(contour: &[[f64; 2]]) -> Vec<Pt> {
 
 /// The overlay's shapes as polygons, slivers dropped, each checked as an
 /// area markup's outline and cutouts are.
+///
+/// The overlay's rings may meet at single points: an outer ring pinched
+/// where two lobes touch, or two holes sharing a corner. Such a region is
+/// sound, but an area markup's rings mustn't touch. Rings are split where
+/// they meet themselves, so pinched lobes become polygons of their own, and
+/// a hole corner on another ring is moved `PART` into its hole: an area
+/// change of about a thousandth of a square point at a sharp corner.
 fn polygons_of(shapes: Shapes, options: CleanOptions, repairs: &mut Repairs) -> Result<Vec<Polygon>, CleanError> {
-    let mut polygons = Vec::with_capacity(shapes.len());
-    for shape in shapes {
-        let mut contours = shape.iter().map(|contour| points(contour));
-        let Some(outer) = contours.next() else { continue };
-        let polygon = Polygon { outer, holes: contours.collect() };
-        let area = polygon.area();
-        if area < options.min_area {
-            repairs.slivers += 1;
-            repairs.sliver_area += area.max(0.0);
-            continue;
+    let mut outers = Vec::new();
+    let mut holes = Vec::new();
+    for contour in shapes.iter().flatten() {
+        for ring in split_at_repeats(&points(contour), SAME_POINT) {
+            let area = geom::signed_area(&ring);
+            if ring.len() < 3 || area == 0.0 {
+                continue;
+            }
+            if area > 0.0 {
+                outers.push(ring);
+            } else {
+                holes.push(ring);
+            }
         }
-        if !is_valid_area(&polygon) {
-            return Err(CleanError::Unresolved);
-        }
-        polygons.push(polygon);
     }
+    repairs.points_parted += part_holes(&outers, &mut holes);
+    let polygons = assemble(outers, holes, options, repairs)?;
+    debug_assert!(polygons.iter().all(is_valid_area), "assemble checks every polygon");
     Ok(polygons)
+}
+
+/// Points closer than this are one point where the overlay's rings meet:
+/// far under its grid, which every point it gives lies on.
+const SAME_POINT: f64 = 1e-6;
+
+/// How far a hole's corner is moved into the hole to part it from another
+/// ring it touches: one grid step.
+const PART: f64 = 1.0 / GRID;
+
+/// Moves each hole corner that lies on a corner of another ring a hair into
+/// its own hole, and says how many moved.
+fn part_holes(outers: &[Vec<Pt>], holes: &mut [Vec<Pt>]) -> usize {
+    let mut parted = 0;
+    for at in 0..holes.len() {
+        let others: Vec<Pt> = outers.iter().chain(holes.iter().enumerate().filter(|(other, _)| *other != at).map(|(_, h)| h)).flatten().copied().collect();
+        let hole = &mut holes[at];
+        for corner in 0..hole.len() {
+            if others.iter().any(|p| p.dist(hole[corner]) <= SAME_POINT) {
+                hole[corner] = into_hole(hole, corner);
+                parted += 1;
+            }
+        }
+    }
+    parted
+}
+
+/// Corner `at` of `hole` moved `PART` into the hole, along the line halving
+/// the corner's angle.
+fn into_hole(hole: &[Pt], at: usize) -> Pt {
+    let n = hole.len();
+    let (before, corner, after) = (hole[(at + n - 1) % n], hole[at], hole[(at + 1) % n]);
+    let unit = |v: Pt| v * (1.0 / v.len().max(f64::MIN_POSITIVE));
+    let mut halving = unit(before - corner) + unit(after - corner);
+    if halving.len() < 1e-9 {
+        // A straight corner: across the edge instead.
+        let along = after - before;
+        halving = Pt::new(-along.y, along.x);
+    }
+    let step = unit(halving) * PART;
+    let ahead = corner + step;
+    if geom::point_in_ring(ahead, hole) { ahead } else { corner + step * -1.0 }
 }
 
 #[cfg(test)]
@@ -231,6 +282,41 @@ mod tests {
         assert_eq!(result.cleaned.area, 175.0);
         let even_odd = Region { rule: FillRule::EvenOdd, ..fill(&both) };
         assert_eq!(run(&[Part { shape: even_odd, cutters: Vec::new() }]).unwrap().cleaned.area, 150.0);
+    }
+
+    fn triangle(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> Subpath {
+        Subpath { points: [a, b, c].iter().map(|&(x, y)| Pt::new(x, y)).collect(), closed: true }
+    }
+
+    #[test]
+    fn holes_meeting_at_a_corner_are_parted_by_a_hair() {
+        // Overlays give this: two notches cut from one slab, their points
+        // meeting.
+        let slab = [rect(0.0, 0.0, 20.0, 20.0)];
+        let left = [triangle((5.0, 5.0), (5.0, 7.0), (10.0, 6.0))];
+        let right = [triangle((10.0, 6.0), (15.0, 7.0), (15.0, 5.0))];
+        let part = Part { shape: fill(&slab), cutters: vec![fill(&left), fill(&right)] };
+        let result = run(&[part]).unwrap();
+        let [polygon] = &result.cleaned.polygons[..] else { panic!("{:?}", result.cleaned) };
+        assert_eq!(polygon.holes.len(), 2);
+        assert!(is_valid_area(polygon), "the holes no longer touch");
+        assert!(result.cleaned.repairs.points_parted >= 1);
+        assert!((result.cleaned.area - 390.0).abs() < 0.01, "{}", result.cleaned.area);
+    }
+
+    #[test]
+    fn lobes_pinched_at_a_point_become_polygons_of_their_own() {
+        // Overlays give this too: a fill whose two parts touch at one corner.
+        let pinched = [rect(0.0, 0.0, 10.0, 10.0), rect(10.0, 10.0, 20.0, 20.0)];
+        let result = run(&[Part { shape: fill(&pinched), cutters: Vec::new() }]).unwrap();
+        assert_eq!((result.cleaned.polygons.len(), result.cleaned.area), (2, 200.0));
+        assert!(result.cleaned.polygons.iter().all(is_valid_area));
+        // A hole pinched against its own outline at a point.
+        let slab = [rect(0.0, 0.0, 20.0, 20.0)];
+        let notch = [triangle((0.0, 10.0), (5.0, 8.0), (5.0, 12.0))];
+        let touching = run(&[Part { shape: fill(&slab), cutters: vec![fill(&notch)] }]).unwrap();
+        assert!(touching.cleaned.polygons.iter().all(is_valid_area));
+        assert!((touching.cleaned.area - 390.0).abs() < 0.01, "{}", touching.cleaned.area);
     }
 
     #[test]

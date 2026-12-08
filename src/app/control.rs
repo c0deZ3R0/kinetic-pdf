@@ -14,6 +14,8 @@ mod reads;
 mod scale;
 mod render;
 mod findings;
+#[cfg(test)]
+mod coverage;
 mod layers;
 mod markups;
 mod pins;

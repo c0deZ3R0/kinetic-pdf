@@ -163,7 +163,8 @@ fn clip_box(clips: &Clips, set: usize) -> Option<[f32; 4]> {
 /// The area `triangles` cover, in square points.
 pub(crate) fn triangles_area(triangles: &[[[f32; 2]; 3]]) -> f32 {
     let twice: f32 = triangles.iter().map(|[a, b, c]| ((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])).abs()).sum();
-    twice / 2.0
+    // An empty sum is -0.0, which would read as a negative area.
+    twice.abs() / 2.0
 }
 
 /// The paths page `page_number` (from 1) paints in its own content, in its
@@ -262,6 +263,14 @@ mod tests {
         interpreter.draw(b"0 0 1 1 re f 2 2 1 1 re f 4 4 1 1 re f", None, Matrix::IDENTITY);
         let page = interpreter.take_paths().unwrap().finish(BTreeMap::new());
         assert_eq!((page.paths.len(), page.points, page.truncated), (2, 8, true));
+    }
+
+    #[test]
+    fn a_fill_with_no_width_paints_no_area_not_negative_area() {
+        // Drawings contain zero-width slivers, filled.
+        let page = record("0 0 m 0 11 l 0 5 l h f", None);
+        let area = page.paths[0].fill.as_ref().unwrap().area.unwrap();
+        assert!(area == 0.0 && area.is_sign_positive(), "{area}");
     }
 
     #[test]

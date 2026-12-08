@@ -3,7 +3,8 @@
 //! Page fractions follow the sheet as displayed (rotation and crop applied); text
 //! quotes become one highlight band per line from the page's selectable glyphs.
 //! Render pixels are resolved by the caller first, since only the live app knows
-//! which render an id belongs to. Everything resolved must lie on the visible page.
+//! which render an id belongs to; vector shapes are traced by `place` itself
+//! (`trace`) and refused here. Everything resolved must lie on the visible page.
 //!
 //! PATH: src/app/control/markups/anchor.rs
 //! CONSUMED BY: src/app/control/markups/place.rs (placement core)
@@ -35,6 +36,9 @@ pub(super) fn resolve(anchor: &Anchor, geometry: PageGeometry, chars: Option<&[T
         Anchor::PageFractions { points } => from_fractions(points, geometry)?,
         Anchor::Text { quote, occurrence } => from_quote(quote, *occurrence, chars)?,
         Anchor::RenderPixels { .. } => return Err(invalid("Resolve render pixels against their render before placing")),
+        Anchor::VectorShapes { .. } => {
+            return Err(Error::new(ErrorCode::Unsupported, "Vector shapes only anchor new areas in place (check them with validate_only); preview and reshape take points"));
+        }
     };
     check_on_page(&resolved, geometry)?;
     Ok(resolved)

@@ -252,6 +252,8 @@ pub struct Repairs {
     /// Polygons under 0.1 pt² dropped, and their area in all.
     pub slivers: usize,
     pub sliver_area_pt2: f64,
+    /// Hole corners moved 1/1024 pt into their hole where two rings met at a point.
+    pub points_parted: usize,
 }
 
 /// Most colours `subtract_colours` takes.

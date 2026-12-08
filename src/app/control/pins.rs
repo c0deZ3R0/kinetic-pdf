@@ -93,7 +93,7 @@ impl App {
             .map(|item| markups::Placement { kind: Some("pin".into()), preset: item.preset, page: item.page, anchor: item.anchor, label: item.name })
             .collect();
         match self.place_markups(placements, validate_only)? {
-            markups::Reply::Placed { ids } => Ok(Reply::Placed { ids }),
+            markups::Reply::Placed { ids, .. } => Ok(Reply::Placed { ids }),
             checked => validated(checked),
         }
     }

@@ -134,7 +134,7 @@ fn reply_of(name: &str, response: control::Response) -> Result<Value, Error> {
             let next = json!({"name": COMMIT, "arguments": {"preview_id": preview.id, "target": target}});
             json!({"preview_id": preview.id, "target": target, "preview": preview, "next_call": next})
         }
-        (COMMIT, Some(Data::Markups(Reply::Placed { ids }))) => json!({"committed": true, "ids": ids, "target": target}),
+        (COMMIT, Some(Data::Markups(Reply::Placed { ids, .. }))) => json!({"committed": true, "ids": ids, "target": target}),
         _ => return Err(Error::new(ErrorCode::Failed, "Unexpected preset operation response")),
     })
 }

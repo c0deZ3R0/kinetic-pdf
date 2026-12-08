@@ -64,7 +64,7 @@ impl App {
         let staged = self.stage_placements(vec![draft.planned.clone()]).map_err(|mut errors| errors.remove(0).1)?;
         self.control.draft = None;
         let ids = self.apply_staged(staged);
-        Ok(Reply::Placed { ids })
+        Ok(Reply::Placed { ids, traced: Vec::new() })
     }
 
     pub(super) fn discard_markup(&mut self) -> Reply {

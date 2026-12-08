@@ -1,7 +1,7 @@
 //! Vector reads end to end - a generated takeoff sheet read through a document
 //! revision's cache, as the assistant tools read it.
 //!
-//! The fixture is the shape of a real pavement takeoff: fills of several
+//! The fixture has what takeoff drawings commonly contain: fills of several
 //! subpaths, some closed only by returning to their start, moves that go
 //! nowhere, a ring that crosses itself by a hair, a driveway drawn over a
 //! footpath, a legend swatch in the plan's colour, and the same red at two

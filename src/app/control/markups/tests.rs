@@ -43,7 +43,7 @@ fn square(left: f32, bottom: f32, side: f32) -> Anchor {
 
 fn place(app: &mut App, items: Vec<Placement>) -> Vec<String> {
     match run(app, Request::Place { items, validate_only: false }).unwrap() {
-        Reply::Placed { ids } => ids,
+        Reply::Placed { ids, .. } => ids,
         other => panic!("not placed: {other:?}"),
     }
 }
@@ -370,7 +370,7 @@ fn a_highlight_from_two_corners_previews_as_its_band() {
     let mut app = setup();
     let proposal = preview(&mut app, "highlight", points(&[[90.0, 80.0], [60.0, 60.0]]));
     assert_eq!(proposal.quads, [api::PdfRect { left: 60.0, bottom: 60.0, right: 90.0, top: 80.0 }]);
-    let Reply::Placed { ids } = commit(&mut app, &proposal.id).unwrap() else { panic!() };
+    let Reply::Placed { ids, .. } = commit(&mut app, &proposal.id).unwrap() else { panic!() };
     let uid: u64 = ids[0].parse().unwrap();
     let quads = &app.doc.as_ref().unwrap().session.highlight(uid).unwrap().hl.quads;
     assert_eq!(quads[0], PdfBox { left: 60.0, bottom: 60.0, right: 90.0, top: 80.0 });

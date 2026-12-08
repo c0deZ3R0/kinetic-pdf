@@ -4,6 +4,7 @@
 //! task-oriented tools and the general control schema, and forwards calls
 //! through the bounded control queue. Render calls briefly poll for a PNG
 //! attachment without blocking the UI or including image bytes in metadata.
+//! Area tools share `area` (read/write pair, `{target, dirty, data}` replies).
 //!
 //! PATH: src/mcp/mod.rs
 //! CONSUMED BY: src/mcp/server.rs (HTTP transport), src/app (enables per window)
@@ -26,6 +27,15 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+/// An area tool's reply: `{target, dirty, data}`, or `{error}` flagged as a tool error.
+fn area_reply(result: control::Result) -> CallToolResponse {
+    match result {
+        Ok(r) => CallToolResult::structured(serde_json::json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data})),
+        Err(e) => CallToolResult::structured_error(serde_json::json!({"error": e})),
+    }
+    .into()
+}
+
 #[derive(Clone)]
 struct Handler {
     client: control::Client,
@@ -37,11 +47,7 @@ impl Handler {
     /// The full window state is left to `kinetic_inspect` to keep replies small.
     pub(super) async fn area(&self, command: control::Command, target: Option<control::DocumentTarget>, cancel: &CancellationToken) -> CallToolResponse {
         let deadline = Instant::now() + Duration::from_secs(30);
-        match self.submit(control::Request { command, target }, deadline, cancel).await {
-            Ok(r) => CallToolResult::structured(serde_json::json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data})),
-            Err(e) => CallToolResult::structured_error(serde_json::json!({"error": e})),
-        }
-        .into()
+        area_reply(self.submit(control::Request { command, target }, deadline, cancel).await)
     }
 
     async fn submit(&self, request: control::Request, deadline: Instant, cancel: &CancellationToken) -> control::Result {

@@ -108,9 +108,16 @@ outline and cutouts. Each outline names the shapes it covers in `ids`.
 - `subtract_above`: takes away fills painted later than each shape where they
   cover it. For example, a footpath less the driveways drawn over it, even when
   they share edges exactly. Strokes are never taken away.
-- `subtract_colours`: with `subtract_above`, take away only fills in these
-  colours (up to 8). Each entry is a colour filter, so `opacity` tells the same
-  colour at different opacities apart.
+- `subtract_below`: also take away fills in `subtract_colours` painted
+  *earlier*. Translucent fills don't hide what is beneath them, so painting order
+  doesn't always say which item wins: a translucent material can be drawn
+  over a separately measured item that should still be taken out of it.
+  Requires `subtract_colours`, because what lies beneath includes the page
+  background.
+- `subtract_colours`: take away only fills in these colours (up to 8). Each
+  entry is a colour filter, so `opacity` tells the same colour at different
+  opacities apart.
+- The chosen ids never cut each other.
 - `union`: merge every id into one outline, so touching shapes of one material
   become one polygon. It also resolves a single shape whose own rings overlap.
   With `union`, leave `offset` at 0.
@@ -150,6 +157,13 @@ from `next_offset`, an index into `ids`.
 - **Painting order:** `list` and `summary` give each fill's area as drawn, even
   where a later fill covers it. Use `outlines` with `subtract_above` for what
   shows.
+- **Duplicate shapes:** some drawings paint shapes twice. Counts and painted
+  totals in `list` and `summary` include both copies; `union` outlines count the
+  area once. With `subtract_above` and no colour limit, the earlier copy is
+  `covered` by the later one.
+- **Rings that touch at a point:** pinched lobes are returned as separate
+  polygons. Holes touching another ring at a corner have that corner moved
+  1/1024 pt into the hole (`repairs.points_parted`).
 - **Unsaved erasures:** a sheet with an unsaved erasure is refused with
   `unavailable` until saved. Its file content still holds what was erased.
 - **Large pages:** a page is read up to 200,000 paths or 4,000,000 points.

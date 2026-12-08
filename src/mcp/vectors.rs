@@ -20,7 +20,7 @@ pub(super) const READ: &str = "kinetic_read_vectors";
 /// How long a call waits for a page's vectors to be read.
 const WAIT: Duration = Duration::from_secs(25);
 /// How often it asks again meanwhile.
-const RETRY: Duration = Duration::from_millis(150);
+const RETRY: Duration = Duration::from_millis(50);
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -35,7 +35,7 @@ pub(super) fn tools() -> Vec<Tool> {
     let schema = serde_json::from_value(schemars::schema_for!(Call).to_value()).expect("object schema");
     let mut read = Tool::new(
         READ,
-        "Read the filled and stroked shapes a sheet's own drawing paints (not text, images or annotations), in unrotated PDF points. summary groups them by fill or stroke colour and opacity with counts, total area (pt², and m² where the sheet has a scale), bounds and sample ids: start there to find a colour. list gives each shape's id, colours, bounds, area or length and drawing order, filtered by region, colour, paint or size; exclude legend swatches by rectangle. outlines returns clean simple polygons for chosen ids with areas before and after; options take away fills painted on top (subtract_above, optionally by colour) or merge shapes (union). Does not change the PDF.",
+        "Read the filled and stroked shapes a sheet's own drawing paints (not text, images or annotations), in unrotated PDF points. summary groups them by fill or stroke colour and opacity with counts, total area (pt², and m² where the sheet has a scale), bounds and sample ids: start there to find a colour. list gives each shape's id, colours, bounds, area or length and drawing order, filtered by region, colour, paint or size; exclude legend swatches by rectangle. outlines returns clean simple polygons for chosen ids with areas before and after; options take away fills painted on top (subtract_above) or beneath (subtract_below, by colour), or merge shapes (union). Does not change the PDF.",
         Arc::new(schema),
     );
     read.annotations = Some(ToolAnnotations::new().read_only(true));

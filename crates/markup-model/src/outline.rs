@@ -93,6 +93,9 @@ pub struct Repairs {
     /// Polygons under `CleanOptions::min_area`, and their area in all.
     pub slivers: usize,
     pub sliver_area: f64,
+    /// Hole corners moved a hair into their hole, where two rings met at
+    /// a single point (`combine`).
+    pub points_parted: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]

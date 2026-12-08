@@ -8,7 +8,7 @@
 //! a batch is one undo step. Nothing here applies a command.
 //!
 //! PATH: src/app/control/markups/place.rs
-//! CONSUMED BY: src/app/control/markups.rs (place), src/app/control/markups/preview.rs
+//! CONSUMED BY: src/app/control/markups.rs (place), src/app/control/markups/{preview,trace}.rs
 use super::anchor::{self, Resolved};
 use super::*;
 use crate::app::tools::{ToolKey, ToolSettings};
@@ -107,9 +107,7 @@ impl App {
 
     /// Checks one placement and builds what it makes, without editing.
     pub(super) fn plan_placement(&self, item: &Placement) -> Result<Planned, Error> {
-        if item.label.len() > MOST_LABEL {
-            return Err(invalid("A label may be at most 100,000 bytes"));
-        }
+        check_label(&item.label)?;
         let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
         let sheet = self.control_page(item.page)?;
         let (resolved, geometry) = self.resolve_on_sheet(sheet, &item.anchor)?;
@@ -239,10 +237,17 @@ impl App {
     }
 }
 
+pub(super) fn check_label(label: &str) -> Result<(), Error> {
+    if label.len() > MOST_LABEL {
+        return Err(invalid("A label may be at most 100,000 bytes"));
+    }
+    Ok(())
+}
+
 /// Settings, label and the shared validity check on a new shape: a measurement
 /// whose quantities can't be trusted (a crossing outline, a cutout outside its
 /// area) is refused with the reason the Quantities panel would show.
-fn styled(mut shape: markup_model::Markup, settings: &ToolSettings, label: &str) -> Result<markup_model::Markup, Error> {
+pub(super) fn styled(mut shape: markup_model::Markup, settings: &ToolSettings, label: &str) -> Result<markup_model::Markup, Error> {
     settings.apply(&mut shape);
     if !label.is_empty() && shape.kind != markup_model::MarkupKind::Text {
         shape.meta.label = label.to_owned();

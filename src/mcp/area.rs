@@ -5,8 +5,9 @@
 //! request enum: arguments are `{target, request}`, each tool's schema lists only
 //! its own operations, and a call for the other tool's operation is refused before
 //! it reaches the app. Replies are `{target, dirty, data}` from `Handler::area`.
-//! Vectors has a single read tool that waits while a page is read, so it keeps
-//! its own wrapper in `vectors.rs`.
+//! Requests that need a page's vector shapes wait while the app answers `busy`
+//! (`Handler::submit_waiting`) rather than handing the wait to the client.
+//! The vectors read tool still has its own copy of that loop in `vectors.rs`.
 //!
 //! PATH: src/mcp/area.rs
 //! CONSUMED BY: src/mcp/{markups,layers,sheets,pins}.rs
@@ -15,6 +16,11 @@ use control::DocumentTarget;
 use rmcp::schemars::{self, JsonSchema};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{Map, Value};
+
+/// How long a call waits for a page's vectors to be read.
+const WAIT: Duration = Duration::from_secs(25);
+/// How often it asks again meanwhile.
+const RETRY: Duration = Duration::from_millis(150);
 
 /// Arguments of every area tool: the target and one area request.
 #[derive(Deserialize, JsonSchema)]
@@ -82,6 +88,24 @@ impl Split {
 }
 
 impl Handler {
+    /// Submits `request`, asking again while the app answers `busy`, for up to
+    /// 25 seconds. Only for requests that wait on background reads: a `busy`
+    /// answer means nothing was done, so asking again is safe.
+    pub(super) async fn submit_waiting(&self, request: control::Request, cancel: &CancellationToken) -> control::Result {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            match self.submit(request.clone(), deadline, cancel).await {
+                Err(e) if e.code == control::ErrorCode::Busy && Instant::now() + RETRY < deadline => {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(RETRY) => {}
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+
     /// Runs a call to one of `split`'s tools as the area command `command` makes.
     pub(super) async fn area_tool<R: DeserializeOwned + Serialize>(
         &self,
@@ -93,6 +117,25 @@ impl Handler {
     ) -> Result<CallToolResponse, ErrorData> {
         let (request, target) = split.parse(name, args)?;
         Ok(self.area(command(request), target, cancel).await)
+    }
+
+    /// As `area_tool`, waiting while the app reads what `waits` says the
+    /// request needs.
+    pub(super) async fn area_tool_waiting<R: DeserializeOwned + Serialize>(
+        &self,
+        split: &Split,
+        name: &str,
+        args: Map<String, Value>,
+        cancel: &CancellationToken,
+        waits: impl FnOnce(&R) -> bool,
+        command: impl FnOnce(R) -> control::Command,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let (request, target) = split.parse(name, args)?;
+        if !waits(&request) {
+            return Ok(self.area(command(request), target, cancel).await);
+        }
+        let request = control::Request { command: command(request), target };
+        Ok(area_reply(self.submit_waiting(request, cancel).await))
     }
 }
 

@@ -3,7 +3,8 @@
 //! Plain request and reply data for one area: listing with quantities and totals,
 //! bulk placement (one undo step, with `validate_only`), bulk edits and geometry
 //! changes, deletion, selection for the user, the Quantities table and its CSV
-//! export, and a single-shape preview, commit and discard. Coordinates are PDF
+//! export, and a single-shape preview, commit and discard. Areas can be placed
+//! straight from a drawing's vector shapes. Coordinates are PDF
 //! points in unrotated user space, bottom-left origin, crop offsets included.
 //! Every list and batch is bounded by the limits below. No app state lives here.
 //!
@@ -136,6 +137,15 @@ impl Request {
 
     /// Writes, plus anything anchored on a render id: those ids are bound to the
     /// document they were rendered from, so the caller must name it.
+    /// Whether answering needs a page's vector shapes, which are read in the
+    /// background the first time: the app answers `busy` until then.
+    pub fn reads_vectors(&self) -> bool {
+        match self {
+            Request::Place { items, .. } => items.iter().any(|item| matches!(item.anchor, Anchor::VectorShapes { .. })),
+            _ => false,
+        }
+    }
+
     pub fn requires_target(&self) -> bool {
         let render_anchor = |item: &Placement| matches!(item.anchor, Anchor::RenderPixels { .. });
         match self {
@@ -172,15 +182,28 @@ pub enum Anchor {
     /// Exact, case-sensitive quote in the page's selectable text; one-based
     /// occurrence. Highlights only.
     Text { quote: String, occurrence: u32 },
+    /// The outlines of filled or closed shapes that `kinetic_read_vectors` listed on
+    /// this page (1 to 64 ids), traced exactly as its `outlines` gives them, so no
+    /// coordinates pass through the caller. Area measurements only; `place` only
+    /// (not `preview`). Each polygon becomes one area with its holes as cutouts.
+    VectorShapes {
+        ids: Vec<String>,
+        /// As for `outlines`: take away fills painted on top, limit that by colour,
+        /// or merge every id into one outline.
+        #[serde(default)]
+        options: super::vectors::OutlineOptions,
+    },
 }
 
 impl Anchor {
-    /// Points the anchor supplies, for batch vertex limits. A text quote has none.
+    /// Points the anchor supplies, for batch vertex limits. A text quote has none,
+    /// and vector shapes are counted once traced.
     pub fn vertex_count(&self) -> usize {
         match self {
             Anchor::PdfPoints { points } | Anchor::PageFractions { points } => points.len(),
             Anchor::RenderPixels { points, .. } => points.len(),
             Anchor::Text { .. } => 0,
+            Anchor::VectorShapes { .. } => 0,
         }
     }
 }
@@ -401,6 +424,26 @@ pub struct Check {
     pub index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// For a valid item placed from vector shapes: what it would make.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub traced: Option<Traced>,
+}
+
+/// The areas one `vector_shapes` item makes or would make.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct Traced {
+    /// Zero-based position in the request.
+    pub index: usize,
+    /// The new areas' ids, one per polygon; empty when only checked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    pub polygons: usize,
+    /// Square PDF points, as `kinetic_read_vectors` `outlines` reports them.
+    pub area_pt2: f64,
+    /// Square metres as Kinetic measures them with the page's scale; absent
+    /// where the page has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_m2: Option<f64>,
 }
 
 /// A checked placement shown to the user as a guide.
@@ -426,8 +469,13 @@ pub enum Reply {
         totals: Option<Vec<Total>>,
         paging: Paging,
     },
-    /// New ids in request order.
-    Placed { ids: Vec<String> },
+    /// New ids in request order. An item placed from vector shapes adds one id
+    /// per polygon; `traced` says which ids each such item made.
+    Placed {
+        ids: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        traced: Vec<Traced>,
+    },
     Edited { ids: Vec<String> },
     Reshaped { ids: Vec<String> },
     Deleted { ids: Vec<String> },
@@ -481,7 +529,7 @@ mod tests {
 
     #[test]
     fn replies_leave_out_what_an_item_does_not_have() {
-        let reply = Reply::Placed { ids: vec!["KPDF-1".into()] };
+        let reply = Reply::Placed { ids: vec!["KPDF-1".into()], traced: Vec::new() };
         assert_eq!(serde_json::to_value(reply).unwrap(), serde_json::json!({"result": "placed", "ids": ["KPDF-1"]}));
         let quantities = Quantities { area_m2: Some(2.0), ..Quantities::default() };
         assert_eq!(serde_json::to_value(quantities).unwrap(), serde_json::json!({"area_m2": 2.0}));

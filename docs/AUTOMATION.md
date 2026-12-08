@@ -18,7 +18,7 @@ Treat the copied credential as a password; keep it out of repositories and recor
 | Find a named item across the drawing set | `kinetic_search {"query":"GRID LINE C"}` | Use the matching page and quads directly. Search updates the window's Find query. |
 | Read a known sheet | `kinetic_read_page {"page":3}` | Ask for `detail:"lines"` or `"words"` only when positions matter; use `region` for dense details. |
 | Inspect a visual feature | `kinetic_inspect_region {"page":3}` | Returns a PNG, pixel transforms, up to 32 positioned text lines and up to 24 existing annotations with IDs/bounds in the same crop. Supply `region` (PDF points) or `from_render` (pixel crop on an earlier render) for detail. These are not IDs for arbitrary PDF graphics. |
-| Measure a drawing's coloured fills | `kinetic_read_vectors` `summary`, then `outlines` for chosen ids | Find the colour, list its shapes (exclude legend swatches by region), get clean polygons. See [vectors](automation/vectors.md). |
+| Measure a drawing's coloured fills | `kinetic_read_vectors` `summary`, then `outlines` for chosen ids | Find the colour, list its shapes (exclude legend swatches by region), get clean polygons, then place them as areas with a `vector_shapes` anchor. See [vectors](automation/vectors.md) and [markups](automation/markups.md#areas-from-a-drawings-coloured-fills). |
 | Place, edit or delete many markups | `kinetic_markups` `place` / `edit` / `reshape` / `delete` | One call, one undo step; `validate_only` checks without changing anything. See [markups](automation/markups.md). |
 | Read measured quantities | `kinetic_read_markups` `list` with `totals`, or `quantities` | Areas, lengths and counts as Kinetic measures them, grouped by preset, layer or page. |
 | Organise markups into layers | `kinetic_read_layers` `list`, then `kinetic_layers` `create` / `update` / `move` | Layers by id or path such as `Pavement/Asphalt`; move markups with `kinetic_markups` `edit`. See [layers](automation/layers.md). |
@@ -379,10 +379,14 @@ powershell -ExecutionPolicy Bypass -File packaging/make-msix.ps1
 `tests/control_live.rs` exercises actual authenticated HTTP, the live egui app/queue,
 PDF worker, text/search, positions from text lines and search hits round-tripping into
 highlights on a rotated page with an offset crop box, text and matches beyond a crop
-box that cuts through a line, blank insertion, Unicode labels,
-Save As, structural reload, file reopening, and the actual PowerShell demo runner. Library tests cover stale targets,
+box that cuts through a line, blank insertion, Unicode labels, takeoff from a sheet's fills
+to placed areas, their totals and an unsaved render, layer, sheet and pin writes,
+Save As, structural reload, file reopening, and the actual PowerShell demo runner. It
+fails if any tool the server lists is not called. Library tests cover stale targets,
 queue bounds/expiry, revoked queued requests, credentials/origins, retries, operation
-failure, demo timing/readiness/cancellation, and placement geometry/undo.
+failure, demo timing/readiness/cancellation, and placement geometry/undo. A coverage
+test (`src/app/control/coverage.rs`) fails when a palette action or document command
+has no recorded assistant decision: mapped, not exposed with a reason, or planned.
 
 The package remains a full-trust desktop app with its existing `runFullTrust` capability;
 see [Microsoft's packaged desktop runtime explanation](https://learn.microsoft.com/en-us/windows/msix/desktop/desktop-to-uwp-behind-the-scenes).

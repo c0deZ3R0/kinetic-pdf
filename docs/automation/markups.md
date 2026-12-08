@@ -75,6 +75,37 @@ do not cross; an angle takes arm, vertex, arm; a count takes each mark; pen and 
 take the path; a text box takes two corners (a callout adds the arrow tip) and its words
 as `label`; a pin takes one point. The reply lists the new ids in request order.
 
+### Areas from a drawing's coloured fills
+
+Place areas straight from the shapes `kinetic_read_vectors` found, without copying
+coordinates:
+
+```json
+{"name": "kinetic_markups", "arguments": {"target": {…}, "request": {
+  "operation": "place", "validate_only": true, "items": [
+    {"preset": {"group": "Pavement", "name": "Footpath"}, "page": 2, "label": "Footpath",
+     "anchor": {"space": "vector_shapes", "ids": ["v12-3fa9c01e", "v14-3fa9c01e"],
+                "options": {"subtract_above": true}}}]}}}
+```
+
+- **Same outlines as `outlines`:** `ids` (1 to 64) and `options` (`subtract_above`,
+  `subtract_below`, `subtract_colours`, `union`) mean what they do there, so the area
+  placed is the area that read reports.
+- **One area per polygon:** holes become cutouts. Without `union` each id gives its own
+  outline; with it, touching shapes merge.
+- **Check first:** with `validate_only` each valid item reports `traced`: `polygons`,
+  `area_pt2` and `area_m2` (with the page's scale; absent without one). Compare totals
+  before placing. Applied, the reply's `traced` lists the ids each item made; a batch is
+  still one undo step.
+- **Area measurements only** (`measure.area` or an area preset, which may add a depth).
+  Other tools are refused: drawings have no closed-outline tool, and highlights cover text.
+  `preview` and `reshape` do not take vector shapes; check with `validate_only`.
+- **Refusals per item:** a shape whose outline has an error (an open stroke, rings that
+  overlap without `union`, nothing left after subtraction) or that runs off the visible
+  page fails its item with the reason. Traced vertices count towards the batch's 20,000.
+- **Waiting:** a page's vectors are read the first time they are needed; the tool waits
+  up to 25 seconds while that happens rather than answering `busy`.
+
 ## Preview, commit, discard
 
 ```json
