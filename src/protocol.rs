@@ -1,14 +1,36 @@
 //! Messages exchanged by the UI, worker and rendering services.
-//! Domain values live in `domain`; only rendering replies carry UI textures.
+//! Domain values live in `domain`. Viewer rendering replies carry textures;
+//! assistant raster replies carry an encoded image with its pixel grid.
 //!
 //! PATH: src/protocol.rs
 //! CONSUMED BY: app, worker, rendering services and integration tests.
 
 use std::path::PathBuf;
+use std::sync::{Arc, atomic::AtomicBool};
 use eframe::egui::TextureHandle;
 
 use crate::domain::{Changes, Highlight, Markup, Measurements, PageGeometry, SearchHit, TextChar};
-use crate::raster::Tile;
+use crate::raster::{Tile, assistant};
+
+pub struct AssistantRender {
+    pub id: u64,
+    pub generation: u64,
+    pub file: u64,
+    pub page: usize,
+    pub turns: u8,
+    /// Synthetic geometry when the page has no file backing yet.
+    pub blank: Option<PageGeometry>,
+    pub region: Option<assistant::Region>,
+    pub dpi: Option<f64>,
+    /// Only this page's highlight adds, deletes and note edits.
+    pub highlights: Changes,
+    pub cancelled: Arc<AtomicBool>,
+}
+
+pub struct AssistantImage {
+    pub plan: assistant::Plan,
+    pub png: Arc<[u8]>,
+}
 
 /// UI thread -> worker. `generation` ties a request to one opened document, so
 /// work for a file that has since been replaced is dropped.
@@ -26,6 +48,8 @@ pub enum Request {
     /// page as drawn `full` pixels in size (as displayed), of which only
     /// `region` -- x, y, width, height in those pixels -- is rendered.
     RenderRegion { generation: u64, page: usize, full: [u32; 2], region: [u32; 4] },
+    /// Off-screen crop, regardless of the viewer's wanted pages.
+    AssistantRender(Box<AssistantRender>),
     /// Drawing ahead of a zoom the user may be about to make: the whole page
     /// at `scale`, done only when nothing else is waiting. The reply is a
     /// `Rendered` like any other, or `RenderSkipped`. Without render helpers it
@@ -101,6 +125,7 @@ pub enum Reply {
     RenderSkipped { generation: u64, page: usize },
     /// pdfium could not draw the page; the UI stops asking for it.
     RenderFailed { generation: u64, page: usize, error: String },
+    AssistantRendered { id: u64, result: Result<AssistantImage, crate::control::Error> },
     /// `pages` are the pages the save changed, and `highlights` and `markups`
     /// everything now on them. A save doesn't move annotations on any other
     /// page, so those stay as they were. `redrawn` are the pages whose drawing

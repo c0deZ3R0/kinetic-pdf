@@ -11,7 +11,8 @@
 //!
 //! Whenever a page is loaded for its text (display, control reads, search), its
 //! highlights and geometry are read from the same load and sent first, so the
-//! UI never holds text positions without the page's visible box.
+//! UI never holds text positions without the page's visible box. Explicit
+//! assistant renders also publish geometry here and never use view textures.
 //!
 //! PATH: src/worker.rs
 //! CONSUMED BY: app and protocol integration tests.
@@ -39,6 +40,8 @@ use crate::domain::{Markup, Measurements, PageGeometry, PageNotes, SearchHit, Te
 use crate::protocol::{Reply, Request};
 use crate::raster::Tile;
 use crate::selection;
+
+mod assistant;
 
 /// A search stops collecting after this many matches; a one-letter query in
 /// a long document would otherwise produce more than anyone could step through.
@@ -680,6 +683,7 @@ fn run(
     let mut print_copy: Option<(u64,u64,bool,Vec<u8>)> = None;
     let mut search: Option<SearchJob> = None;
     let mut jobs: Vec<Job> = Vec::new();
+    let mut assistant_job: Option<Box<crate::protocol::AssistantRender>> = None;
 
     loop {
         let (moving, keep_open) = wanted.lock().map(|w| (w.moving, !w.skip_drawing_ahead)).unwrap_or((false, true));
@@ -688,7 +692,7 @@ fn run(
         }
         let scanning = loaded.as_ref().is_some_and(|l| l.unscanned > 0);
         let mut batch = Vec::new();
-        if jobs.is_empty() && search.is_none() && !(scanning && !moving) {
+        if jobs.is_empty() && assistant_job.is_none() && search.is_none() && !(scanning && !moving) {
             // Nothing to get on with: wait for a request -- or, if the
             // highlight scan is waiting for the view to settle, not for long.
             let request = if scanning {
@@ -845,6 +849,15 @@ fn run(
                 Request::RenderRegion { generation, page, full, region } => {
                     if loaded.as_ref().is_some_and(|l| l.generation == generation) {
                         queue(&mut jobs, Job::Region { page, full, region, annotations: draws_annotations(page) });
+                    }
+                }
+                Request::AssistantRender(job) => {
+                    if !job.is_cancelled() {
+                        if assistant_job.as_ref().is_some_and(|pending| !pending.is_cancelled()) {
+                            send(Reply::AssistantRendered { id: job.id, result: Err(crate::control::Error::new(crate::control::ErrorCode::Busy, "An assistant render is pending")) });
+                        } else {
+                            assistant_job = Some(job);
+                        }
                     }
                 }
 
@@ -1083,14 +1096,35 @@ fn run(
         // again, so a new scroll position counts after at most one job; a
         // render in progress checks for itself. The highlight scan only runs
         // when no page is waiting.
-        match loaded.as_mut() {
-            Some(l) => match next_job(&mut jobs, l.generation, &wanted, &send) {
-                Some(job) => do_job(job, l, &ctx, &send, &is_wanted, cache.as_deref()),
-                // Read fresh: the view may have started moving since.
-                None if l.unscanned > 0 && !wanted.lock().map(|w| w.moving).unwrap_or(false) => scan_step(l, &send),
-                None => {}
-            },
-            None => jobs.clear(),
+        let foreground = if let Some(l) = loaded.as_mut() {
+            if let Some(job) = next_job(&mut jobs, l.generation, &wanted, &send) {
+                do_job(job, l, &ctx, &send, &is_wanted, cache.as_deref());
+                true
+            } else { false }
+        } else {
+            jobs.clear();
+            false
+        };
+        if !foreground {
+            if let Some(job) = assistant_job.take() {
+                if !job.is_cancelled() {
+                    let l = loaded.as_ref().filter(|l| l.generation == job.generation && l.snapshot.file() == job.file);
+                    let result = match l {
+                        Some(l) => assistant::render(pdfium, l.snapshot.bytes(), &job),
+                        None => Err(crate::control::Error::new(crate::control::ErrorCode::StaleDocument, "The file changed before rendering")),
+                    };
+                    // Use the same page-geometry handoff as text extraction.
+                    // These pixels came from an unstripped copy, not a notes scan.
+                    if let (Some(l), Ok(image)) = (l, &result) {
+                        if job.blank.is_none() && !job.is_cancelled() {
+                            send(highlights_reply(job.generation, job.page, PageNotes::default(), Some(image.plan.geometry), l.unscanned == 0));
+                        }
+                    }
+                    send(Reply::AssistantRendered { id: job.id, result });
+                }
+            } else if let Some(l) = loaded.as_mut().filter(|l| l.unscanned > 0 && !wanted.lock().map(|w| w.moving).unwrap_or(false)) {
+                scan_step(l, &send);
+            }
         }
         let finished = match (search.as_mut(), loaded.as_mut()) {
             (Some(job), Some(l)) if l.generation == job.generation => search_step(job, l, &send),

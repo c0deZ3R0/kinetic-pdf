@@ -104,6 +104,20 @@ impl PageGeometry {
         (b.left + u * b.width(), b.top - v * b.height())
     }
 
+    /// The same inverse for off-screen raster transforms, where subtracting
+    /// fractional crop edges or deriving a one-pixel step must not round to f32.
+    pub(crate) fn from_view_f64(&self, fx: f64, fy: f64) -> [f64; 2] {
+        let (u, v) = match self.rotation % 4 {
+            0 => (fx, fy),
+            1 => (fy, 1.0 - fx),
+            2 => (1.0 - fx, 1.0 - fy),
+            _ => (1.0 - fy, fx),
+        };
+        let b = self.bounds;
+        let (l, r, bot, t) = (f64::from(b.left), f64::from(b.right), f64::from(b.bottom), f64::from(b.top));
+        [l + u * (r - l), t - v * (t - bot)]
+    }
+
     /// The same page turned `turns` further quarter-turns clockwise: a sheet
     /// the user has turned but the file has not yet been written with.
     ///

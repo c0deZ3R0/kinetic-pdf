@@ -5,8 +5,11 @@
 //! Edge, Preview, any PDF viewer. That also means highlights made elsewhere
 //! show up here.
 //!
-//! Everything in this file runs on the worker thread, the only thread that
-//! touches pdfium.
+//! PDFium work stays on the worker thread. Saves and off-screen assistant
+//! renders share the per-page annotation edits; rendering never saves them.
+//!
+//! PATH: src/annots.rs
+//! CONSUMED BY: PDF worker, render helper and PDFium integration tests.
 
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -290,57 +293,58 @@ pub fn save(pdfium: &Pdfium, bytes: &[u8], changes: &Changes) -> Result<Saved, S
 
 /// Applies everything but new markups, and says which pages lost a markup.
 fn apply(doc: &PdfDocument, changes: &Changes) -> Result<BTreeSet<usize>, String> {
-    let now = Utc::now();
     let mut redrawn = BTreeSet::new();
+    let now = Utc::now();
     for p in changes.edited_pages() {
         let mut page = doc.pages().get(p as PdfPageIndex).map_err(err)?;
-        let annots = page.annotations_mut();
-
-        // Edits first, while every key still points where it did when read.
-        for edit in changes.edits.iter().filter(|e| e.key.page == p) {
-            let mut annot = annots.get(edit.key.index).map_err(err)?;
-            annot.set_contents(&edit.comment).map_err(err)?;
-            // Whose it is, which the table can retype: written with the note
-            // since the file keeps the pair on the annotation.
-            annot.set_creator(&edit.author).map_err(err)?;
-            annot.set_modification_date(now).map_err(err)?;
+        if apply_page(&mut page, p, changes, now)? {
+            redrawn.insert(p);
         }
+    }
+    Ok(redrawn)
+}
 
-        // Highest index first, so removing one doesn't shift the rest.
-        let mut deletes: Vec<usize> =
-            changes.deletes.iter().filter(|k| k.page == p).map(|k| k.index).collect();
-        deletes.sort_unstable_by(|a, b| b.cmp(a));
-        deletes.dedup();
-        for index in deletes {
-            let annot = annots.get(index).map_err(err)?;
-            let kind = annot.annotation_type();
-            let markup = markup_kind(kind).is_some();
-            if markup || matches!(kind, PdfPageAnnotationType::Highlight) {
-                annots.delete_annotation(annot).map_err(err)?;
-            }
-            if markup {
-                redrawn.insert(p);
-            }
-        }
+/// Edits one loaded page in memory; returns whether it lost a saved markup.
+pub(crate) fn apply_page(page: &mut PdfPage, p: usize, changes: &Changes, now: chrono::DateTime<Utc>) -> Result<bool, String> {
+    let annots = page.annotations_mut();
+    let mut redrawn = false;
 
-        for add in changes.adds.iter().filter(|a| a.page == p && !a.quads.is_empty()) {
-            let mut h = annots.create_highlight_annotation().map_err(err)?;
-            h.set_stroke_color(to_pdf_color(add.color)).map_err(err)?;
-            for q in &add.quads {
-                // Per-quad point order is upper-left, upper-right, lower-left,
-                // lower-right -- the order other PDF programs write and expect.
-                let quad = PdfQuadPoints::new_from_values(
-                    q.left, q.top, q.right, q.top, q.left, q.bottom, q.right, q.bottom,
-                );
-                h.attachment_points_mut().create_attachment_point_at_end(quad).map_err(err)?;
-            }
-            let b = bounds(&add.quads);
-            h.set_bounds(PdfRect::new_from_values(b.bottom, b.left, b.top, b.right)).map_err(err)?;
-            h.set_contents(&add.comment).map_err(err)?;
-            h.set_creator(&changes.author).map_err(err)?;
-            h.set_creation_date(now).map_err(err)?;
-            h.set_modification_date(now).map_err(err)?;
+    // Edits first, while every key still points where it did when read.
+    for edit in changes.edits.iter().filter(|e| e.key.page == p) {
+        let mut annot = annots.get(edit.key.index).map_err(err)?;
+        annot.set_contents(&edit.comment).map_err(err)?;
+        annot.set_creator(&edit.author).map_err(err)?;
+        annot.set_modification_date(now).map_err(err)?;
+    }
+
+    // Highest index first, so removing one doesn't shift the rest.
+    let mut deletes: Vec<usize> = changes.deletes.iter().filter(|k| k.page == p).map(|k| k.index).collect();
+    deletes.sort_unstable_by(|a, b| b.cmp(a));
+    deletes.dedup();
+    for index in deletes {
+        let annot = annots.get(index).map_err(err)?;
+        let kind = annot.annotation_type();
+        let markup = markup_kind(kind).is_some();
+        if markup || matches!(kind, PdfPageAnnotationType::Highlight) {
+            annots.delete_annotation(annot).map_err(err)?;
         }
+        redrawn |= markup;
+    }
+
+    for add in changes.adds.iter().filter(|a| a.page == p && !a.quads.is_empty()) {
+        let mut h = annots.create_highlight_annotation().map_err(err)?;
+        h.set_stroke_color(to_pdf_color(add.color)).map_err(err)?;
+        for q in &add.quads {
+            // Per-quad point order: upper-left, upper-right, lower-left, lower-right.
+            let quad = PdfQuadPoints::new_from_values(q.left, q.top, q.right, q.top, q.left, q.bottom, q.right, q.bottom);
+            h.attachment_points_mut().create_attachment_point_at_end(quad).map_err(err)?;
+        }
+        let b = bounds(&add.quads);
+        h.set_bounds(PdfRect::new_from_values(b.bottom, b.left, b.top, b.right)).map_err(err)?;
+        h.set_contents(&add.comment).map_err(err)?;
+        h.set_creator(&changes.author).map_err(err)?;
+        h.set_creation_date(now).map_err(err)?;
+        h.set_modification_date(now).map_err(err)?;
     }
     Ok(redrawn)
 }

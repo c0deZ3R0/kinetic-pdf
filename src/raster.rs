@@ -1,4 +1,9 @@
-//! Page image tiling and thumbnail utilities shared by rendering services.
+//! Raster utilities - viewer tiles and thumbnails, plus assistant render geometry.
+//!
+//! PATH: src/raster.rs
+//! CONSUMED BY: worker, pool, app and raster integration tests.
+
+pub mod assistant;
 
 use eframe::egui::TextureHandle;
 
