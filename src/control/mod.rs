@@ -1,8 +1,16 @@
-//! Transport-independent requests to the live application.
-//! The app remains the sole owner of document and presentation state.
+//! Control contract - transport-independent requests to the live application.
+//!
+//! Request/response types for MCP and replay scripts. The app remains the sole
+//! owner of document and presentation state. Every coordinate is PDF points in
+//! unrotated user space, bottom-left origin, crop offsets included; reads return
+//! boxes in the same form write commands accept.
+//!
+//! PATH: src/control/mod.rs
+//! CONSUMED BY: src/mcp (schema, transport), src/app/control (execution), src/demo
 
 mod queue;
 pub(crate) mod replay;
+pub mod text;
 pub use queue::{channel, Client, Inbox, Ticket};
 #[cfg(feature = "mcp")]
 use rmcp::schemars;
@@ -59,10 +67,34 @@ pub enum Command {
     PollOperation {
         id: u64,
     },
+    /// Reads one page's selectable text. Defaults to plain text in pages of
+    /// 20,000 characters; follow `next_offset` for the rest.
     ReadText {
         page: u32,
+        /// `text` (plain string), `lines` (lines with ids and boxes) or
+        /// `words` (lines with a box per word).
+        #[serde(default)]
+        detail: TextDetail,
+        /// Only glyphs whose centres lie in this rectangle (PDF points).
+        #[serde(default)]
+        region: Option<PdfRect>,
+        /// Zero-based start: characters for `text`, lines for `lines`/`words`.
+        #[serde(default)]
+        offset: u32,
+        /// Maximum characters (`text`: default 20000, max 100000) or lines
+        /// (`lines`: default 200, `words`: default 100, max 1000).
+        #[serde(default)]
+        limit: Option<u32>,
     },
-    ListAnnotations,
+    /// Lists highlights, markups and measurements with their bounds.
+    ListAnnotations {
+        /// One-based displayed page; omit for every page.
+        #[serde(default)]
+        page: Option<u32>,
+        /// Requires `page`: only annotations whose bounds overlap it (PDF points).
+        #[serde(default)]
+        region: Option<PdfRect>,
+    },
     ListLayers,
     CreateLayer {
         name: String,
@@ -177,7 +209,18 @@ pub enum Action {
     Quantities,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum TextDetail {
+    #[default]
+    Text,
+    Lines,
+    Words,
+}
+
+/// PDF points in unrotated user space, bottom-left origin, crop offsets included.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PdfRect {
@@ -218,6 +261,9 @@ pub struct Annotation {
     pub kind: String,
     pub comment: String,
     pub can_reshape: bool,
+    /// The area it covers; absent for an entry with no geometry.
+    #[serde(default)]
+    pub bounds: Option<PdfRect>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct SearchResult {
@@ -226,6 +272,9 @@ pub struct SearchResult {
     pub matched: String,
     pub before: String,
     pub after: String,
+    /// One band per line of the match, ready to pass to `add_highlight`.
+    #[serde(default)]
+    pub quads: Vec<PdfRect>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -239,11 +288,7 @@ pub enum Data {
     },
     /// Uses Kinetic's existing tool-file configuration schema.
     ToolSchema(serde_json::Value),
-    Text {
-        page: usize,
-        text: String,
-        truncated: bool,
-    },
+    Text(text::TextRead),
     Annotations {
         items: Vec<Annotation>,
         complete: bool,

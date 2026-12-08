@@ -3,6 +3,9 @@
 //!
 //! The worker must be the only thing in a test process that loads pdfium, so
 //! test documents are written out by hand rather than generated with pdfium.
+//!
+//! PATH: tests/common/mod.rs
+//! CONSUMED BY: integration tests under tests/ (worker, arrange, printing, control_live)
 
 #![allow(dead_code)]
 
@@ -52,6 +55,13 @@ pub fn build_pdf(pages: usize, highlights: &[Spec]) -> Vec<u8> {
 
 /// `build_pdf`, with page `i` given `/Rotate rotations[i]`.
 pub fn build_pdf_rotated(rotations: &[i32], highlights: &[Spec]) -> Vec<u8> {
+    build_pdf_cropped(rotations, None, highlights)
+}
+
+/// `build_pdf_rotated`, with every page given `/CropBox crop` when set: a
+/// visible box that does not start at the user-space origin.
+pub fn build_pdf_cropped(rotations: &[i32], crop: Option<[f32; 4]>, highlights: &[Spec]) -> Vec<u8> {
+    let crop = crop.map_or(String::new(), |[l, b, r, t]| format!(" /CropBox [{l} {b} {r} {t}]"));
     let pages = rotations.len();
     let mut objects: Vec<(usize, String)> = Vec::new();
     let mut next = 4;
@@ -109,7 +119,7 @@ pub fn build_pdf_rotated(rotations: &[i32], highlights: &[Spec]) -> Vec<u8> {
         objects.push((
             page_id,
             format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]{rotate} \
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792]{crop}{rotate} \
                  /Resources << /Font << /F1 3 0 R >> >> /Contents {contents_id} 0 R{annots} >>"
             ),
         ));

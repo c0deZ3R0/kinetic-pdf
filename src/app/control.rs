@@ -337,27 +337,40 @@ impl App {
                     return Err(Error::new(ErrorCode::Failed, "The save could not start"));
                 }
             }
-            C::ReadText { page } => {
+            C::ReadText {
+                page,
+                detail,
+                region,
+                offset,
+                limit,
+            } => {
                 self.control_idle()?;
                 let sheet = self.control_page(page)?;
+                let options = api::text::Options {
+                    detail,
+                    region: region.map(checked_rect).transpose()?,
+                    offset,
+                    limit,
+                };
+                api::text::checked_limit(&options)?;
                 let doc = self.doc.as_ref().unwrap();
                 let file_page = doc.sheet_page(sheet).unwrap();
+                let geometry = doc.sheet_geometry(sheet);
                 if !doc.in_file(file_page) {
-                    data = Some(api::Data::Text {
-                        page: page as usize,
-                        text: String::new(),
-                        truncated: false,
-                    });
-                } else if let Some(chars) = doc.text.get(&file_page) {
-                    let text = doc
-                        .selectable_text(file_page)
-                        .map(|t| t.iter().map(|c| c.ch).take(100000).collect())
-                        .unwrap_or_else(|| chars.iter().map(|c| c.ch).take(100000).collect());
-                    data = Some(api::Data::Text {
-                        page: page as usize,
-                        text,
-                        truncated: chars.len() > 100000,
-                    });
+                    data = Some(api::Data::Text(api::text::read(
+                        page as usize,
+                        None,
+                        geometry,
+                        options,
+                    )?));
+                } else if let Some(chars) = doc.selectable_text(file_page) {
+                    // Erasures are already removed, matching what selection offers.
+                    data = Some(api::Data::Text(api::text::read(
+                        page as usize,
+                        Some(&chars),
+                        geometry,
+                        options,
+                    )?));
                 } else {
                     self.control.operation_slot()?;
                     self.tx
@@ -371,36 +384,71 @@ impl App {
                     operation = Some(self.control.begin(Wait::Text(file_page), doc.generation));
                 }
             }
-            C::ListAnnotations => {
+            C::ListAnnotations { page, region } => {
                 self.want_measurements();
+                if region.is_some() && page.is_none() {
+                    return Err(invalid("A region filter needs a page"));
+                }
+                let region = region.map(checked_rect).transpose()?;
+                let only = page.map(|p| self.control_page(p)).transpose()?;
                 let doc = self.control_document()?;
+                let only = only.and_then(|sheet| doc.sheet_page(sheet));
                 let position = |page| doc.first_sheet_showing(page).map_or(0, |p| p + 1);
-                let mut items: Vec<_> = doc
-                    .session
-                    .highlights()
-                    .iter()
-                    .map(|e| api::Annotation {
-                        id: e.uid.to_string(),
-                        page: position(e.hl.page),
-                        kind: "highlight".into(),
-                        comment: e.hl.comment.clone(),
-                        can_reshape: false,
+                let union = |quads: &[PdfBox]| {
+                    quads.iter().copied().reduce(|a, b| PdfBox {
+                        left: a.left.min(b.left),
+                        bottom: a.bottom.min(b.bottom),
+                        right: a.right.max(b.right),
+                        top: a.top.max(b.top),
+                    })
+                };
+                let mut found: Vec<(usize, Option<PdfBox>, api::Annotation)> = Vec::new();
+                let mut add = |file_page: usize, bounds: Option<PdfBox>, id: String, kind: String, comment: String, can_reshape: bool| {
+                    found.push((
+                        file_page,
+                        bounds,
+                        api::Annotation {
+                            id,
+                            page: position(file_page),
+                            kind,
+                            comment,
+                            can_reshape,
+                            bounds: None,
+                        },
+                    ))
+                };
+                for e in doc.session.highlights() {
+                    add(e.hl.page, union(&e.hl.quads), e.uid.to_string(), "highlight".into(), e.hl.comment.clone(), false);
+                }
+                for e in doc.session.markups() {
+                    let b = Some(e.markup.bounds).filter(|b| !b.is_empty());
+                    add(e.markup.page, b, e.uid.to_string(), e.markup.kind.label().into(), e.markup.comment.clone(), e.markup.key.is_none());
+                }
+                for (m, _) in doc.session.measures().iter() {
+                    let b = m.geometry.bounds().map(|r| PdfBox {
+                        left: r.min.x as f32,
+                        bottom: r.min.y as f32,
+                        right: r.max.x as f32,
+                        top: r.max.y as f32,
+                    });
+                    add(m.page as usize, b, m.id.to_nm(), format!("{:?}", m.kind), m.meta.label.clone(), true);
+                }
+                let items = found
+                    .into_iter()
+                    .filter(|(file_page, bounds, _)| {
+                        only.is_none_or(|p| p == *file_page)
+                            && region.is_none_or(|r| {
+                                bounds.is_some_and(|b| {
+                                    b.left <= r.right && b.right >= r.left && b.bottom <= r.top && b.top >= r.bottom
+                                })
+                            })
+                    })
+                    .map(|(file_page, bounds, mut item)| {
+                        let geometry = doc.geometry.get(file_page).copied().flatten();
+                        item.bounds = bounds.map(|b| api::text::export(b, geometry));
+                        item
                     })
                     .collect();
-                items.extend(doc.session.markups().iter().map(|e| api::Annotation {
-                    id: e.uid.to_string(),
-                    page: position(e.markup.page),
-                    kind: e.markup.kind.label().into(),
-                    comment: e.markup.comment.clone(),
-                    can_reshape: e.markup.key.is_none(),
-                }));
-                items.extend(doc.session.measures().iter().map(|(m, _)| api::Annotation {
-                    id: m.id.to_nm(),
-                    page: position(m.page as usize),
-                    kind: format!("{:?}", m.kind),
-                    comment: m.meta.label.clone(),
-                    can_reshape: true,
-                }));
                 data = Some(api::Data::Annotations {
                     items,
                     complete: doc.highlights_done && doc.measurements == MeasureRead::Ready,
@@ -552,6 +600,13 @@ impl App {
                             matched: hit.matched.clone(),
                             before: hit.before.clone(),
                             after: hit.after.clone(),
+                            quads: hit
+                                .quads
+                                .iter()
+                                .map(|&q| {
+                                    api::text::export(q, doc.geometry.get(hit.page).copied().flatten())
+                                })
+                                .collect(),
                         })
                         .collect(),
                 });
@@ -1117,6 +1172,77 @@ mod tests {
                 .code,
             ErrorCode::Busy
         );
+    }
+
+    #[test]
+    fn read_positions_round_trip_into_highlights_on_rotated_cropped_pages() {
+        let (mut app, _) = app_with_a_document();
+        let glyphs = |s: &str, x: f32, y: f32| {
+            s.chars()
+                .enumerate()
+                .map(|(i, ch)| TextChar {
+                    ch,
+                    bounds: Some(PdfBox { left: x + 7.0 * i as f32, bottom: y, right: x + 7.0 * (i + 1) as f32, top: y + 14.0 }),
+                    ink_bounds: None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut chars = glyphs("GRID C", 100.0, 700.0);
+        chars.push(TextChar { ch: '\n', bounds: None, ink_bounds: None });
+        // Runs off the visible box's right edge at 570.
+        chars.extend(glyphs("EDGE", 545.0, 400.0));
+        for rotation in 0..4 {
+            let doc = app.doc.as_mut().unwrap();
+            doc.geometry[0] = Some(PageGeometry {
+                rotation,
+                bounds: PdfBox { left: 30.0, bottom: 40.0, right: 570.0, top: 760.0 },
+            });
+            doc.text.insert(0, chars.clone());
+            let read = run(
+                &mut app,
+                api::Command::ReadText { page: 1, detail: api::TextDetail::Words, region: None, offset: 0, limit: None },
+            )
+            .unwrap();
+            let Some(api::Data::Text(read)) = read.data else { panic!("missing text") };
+            assert_eq!(read.page_bounds, Some(api::PdfRect { left: 30.0, bottom: 40.0, right: 570.0, top: 760.0 }));
+            let texts: Vec<_> = read.lines.iter().map(|l| l.text.as_str()).collect();
+            assert_eq!(texts, ["GRID C", "EDGE"]);
+            assert_eq!(read.lines[1].bounds.right, 570.0, "clamped so add_highlight accepts it");
+            let words = read.lines[0].words.clone().unwrap();
+            for quads in [vec![read.lines[0].bounds], vec![read.lines[1].bounds], vec![words[1].bounds]] {
+                let added = run(
+                    &mut app,
+                    api::Command::AddHighlight { page: 1, quads: quads.clone(), comment: String::new(), color: [1.0, 1.0, 0.0] },
+                )
+                .unwrap();
+                let Some(api::Data::Identifiers(ids)) = added.data else { panic!("missing id") };
+                let doc = app.doc.as_ref().unwrap();
+                let stored = &doc.session.highlight(ids[0].parse().unwrap()).unwrap().hl.quads;
+                let expected = if quads[0] == words[1].bounds { "C" } else if quads[0] == read.lines[0].bounds { "GRID C" } else { "EDGE" };
+                assert_eq!(crate::selection::text_in_quads(&chars, stored), expected);
+                let listed = run(&mut app, api::Command::ListAnnotations { page: Some(1), region: Some(quads[0]) }).unwrap();
+                let Some(api::Data::Annotations { items, .. }) = listed.data else { panic!("missing annotations") };
+                let item = items.iter().find(|a| a.id == ids[0]).expect("listed by page and region");
+                assert_eq!(item.bounds, Some(quads[0]));
+            }
+        }
+        let empty = run(&mut app, api::Command::ListAnnotations { page: Some(2), region: None }).unwrap();
+        assert!(matches!(empty.data, Some(api::Data::Annotations { items, .. }) if items.is_empty()));
+        assert!(run(&mut app, api::Command::ListAnnotations { page: None, region: Some(api::PdfRect { left: 0.0, bottom: 0.0, right: 1.0, top: 1.0 }) }).is_err());
+        app.doc.as_mut().unwrap().text.insert(1, vec![TextChar { ch: ' ', bounds: None, ink_bounds: None }]);
+        let scanned = run(&mut app, api::Command::ReadText { page: 2, detail: api::TextDetail::Text, region: None, offset: 0, limit: None }).unwrap();
+        let Some(api::Data::Text(scanned)) = scanned.data else { panic!("missing text") };
+        assert_eq!(scanned.text_layer, api::text::TextLayer::None);
+    }
+
+    #[test]
+    fn requests_without_new_read_fields_keep_working() {
+        let request: api::Request = serde_json::from_value(serde_json::json!({"command":{"command":"read_text","page":1},"target":null})).unwrap();
+        assert!(matches!(request.command, api::Command::ReadText { detail: api::TextDetail::Text, region: None, offset: 0, limit: None, .. }));
+        let request: api::Request = serde_json::from_value(serde_json::json!({"command":{"command":"list_annotations"},"target":null})).unwrap();
+        assert!(matches!(request.command, api::Command::ListAnnotations { page: None, region: None }));
+        let unknown = serde_json::from_value::<api::Request>(serde_json::json!({"command":{"command":"read_text","page":1,"detial":"lines"},"target":null}));
+        assert!(unknown.is_err(), "unknown fields are still rejected");
     }
 
     #[test]

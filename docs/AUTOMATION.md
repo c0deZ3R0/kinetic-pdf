@@ -86,8 +86,52 @@ command or completion by the user in the app; they cannot bypass the file-operat
 `configure_tool` uses the existing tool-file settings model: list tools/schema first,
 patch known settings, and explicitly set `replace` to update an existing name/group.
 Names/groups identify saved tools. Tool preferences are persisted by the normal UI;
-document writes are persisted only by save. Read-text results are limited to 100,000
-characters. Annotations and search responses report whether their lazy read is complete.
+document writes are persisted only by save. Annotations and search responses report
+whether their lazy read is complete.
+
+### Reading text with positions
+
+Every box a read returns is a `PdfRect` in the same space the write commands accept
+(PDF points, unrotated user space, bottom-left origin, crop offsets included), rounded
+outward to 0.01 pt and clamped to the visible page once its geometry has loaded. Pass
+it straight back; do not convert it for the page's rotation.
+
+`read_text` takes `page` and these optional fields (omitting them keeps the old request):
+
+| Field | Meaning |
+|---|---|
+| `detail` | `text` (default): a plain string. `lines`: `lines[]` with `id`, `text`, `bounds`. `words`: the same lines, each with `words[]` of `text` and `bounds`. |
+| `region` | Only glyphs whose centres lie in this rectangle. Lines cut by it are marked `clipped`; with `detail: text` the result is the clipped lines joined by newlines. |
+| `offset` | Zero-based start: characters for `text`, lines for `lines`/`words`. |
+| `limit` | `text`: default 20,000 characters, max 100,000. `lines`: default 200 lines; `words`: default 100 lines; max 1,000. |
+
+The response (`data.kind: "text"`) carries `text_layer` (`selectable` or `none`),
+`page_bounds` (the visible crop box, once known), `total` (characters or lines after the
+region filter), `offset` and `truncated`. When truncated it also has `next_offset` and
+a `note` saying to repeat the request with that offset. A page with no selectable text
+reports `text_layer: "none"`, omits `text`, and explains in `note` that it may be
+scanned or drawn as outlines; no OCR is performed. Blank pages inserted this session
+say so in the same way.
+
+Line ids are `p{page}-l{n}`, numbered over the whole page in PDFium's text order, so
+they do not change with `region`, `detail` or paging. They are stable only for the same
+document target; re-read after any edit, undo or arrangement change. Nothing accepts a
+line id as input yet; use its `bounds` as a highlight quad.
+
+Grouping is deliberately simple, with no paragraph, column or table analysis. Lines
+follow PDFium's text order and split at its line breaks, at gaps wider than 1.5 glyph
+sizes, and where consecutive glyphs share neither a row nor a column. Words split at
+whitespace. Consequences: on rotated pages lines may arrive bottom-to-top or in another
+order than they read on screen; a label PDFium stores as separate runs can come back as
+several lines; tightly kerned labels a short distance apart can join; text at an
+angle gets an axis-aligned box that covers more than its glyphs. Erased text is
+excluded. Text outside the crop box is included, with bounds outside `page_bounds`.
+
+`search_results` gives each hit `quads` (one band per line of the match), and
+`list_annotations` gives each item `bounds`. So "find this label and highlight it" is
+`find`, `search_results`, then `add_highlight` with the hit's page and quads.
+`list_annotations` also accepts an optional one-based `page`, and a `region` (which
+requires `page`) keeping items whose bounds overlap it.
 
 ### Asynchronous work and retries
 
@@ -180,7 +224,8 @@ powershell -ExecutionPolicy Bypass -File packaging/make-msix.ps1
 ```
 
 `tests/control_live.rs` exercises actual authenticated HTTP, the live egui app/queue,
-PDF worker, text/search, rotated-page highlighting, blank insertion, Unicode labels,
+PDF worker, text/search, positions from text lines and search hits round-tripping into
+highlights on a rotated page with an offset crop box, blank insertion, Unicode labels,
 Save As, structural reload, file reopening, and the actual PowerShell demo runner. Library tests cover stale targets,
 queue bounds/expiry, revoked queued requests, credentials/origins, retries, operation
 failure, demo timing/readiness/cancellation, and experimental geometry/undo.

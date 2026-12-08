@@ -1,4 +1,11 @@
-//! MCP is an adapter to `control`, not an owner of application state.
+//! MCP handler - exposes the control contract as MCP tools.
+//!
+//! An adapter to `control`, not an owner of application state: lists the
+//! inspect/control tools with the generated request schema and forwards calls
+//! through the bounded control queue.
+//!
+//! PATH: src/mcp/mod.rs
+//! CONSUMED BY: src/mcp/server.rs (HTTP transport), src/app (enables per window)
 mod server;
 use crate::control;
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
@@ -23,7 +30,7 @@ impl ServerHandler for Handler {
         let schema = rmcp::schemars::schema_for!(control::Request).to_value();
         let mut inspect = Tool::new("kinetic_inspect", "Inspect the connected Kinetic PDF window and get the document target for subsequent commands.", Arc::new(serde_json::from_value(serde_json::json!({"type":"object","properties":{},"additionalProperties":false})).unwrap()));
         inspect.annotations = Some(ToolAnnotations::new().read_only(true));
-        let control = Tool::new("kinetic_control", "Control this Kinetic PDF window. Pages are one-based displayed sheets. Supply the target returned by inspect to guard against a changed document. Inspect after errors before retrying writes.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
+        let control = Tool::new("kinetic_control", "Control this Kinetic PDF window. Pages are one-based displayed sheets. Coordinates are PDF points (unrotated user space, bottom-left origin); boxes returned by read_text (detail lines/words), search_results and list_annotations can be passed unchanged to add_highlight. Long reads are paged: follow next_offset. Supply the target returned by inspect to guard against a changed document. Inspect after errors before retrying writes.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
         Ok(ListToolsResult {
             tools: vec![inspect, control],
             ..Default::default()
