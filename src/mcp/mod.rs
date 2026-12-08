@@ -29,10 +29,17 @@ use std::{sync::Arc, time::Duration};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-/// An area tool's reply: `{target, dirty, data}`, or `{error}` flagged as a tool error.
+/// An area tool's reply: `{target, dirty, data}` (with `operation` while one is still
+/// running), or `{error}` flagged as a tool error.
 fn area_reply(result: control::Result) -> CallToolResponse {
     match result {
-        Ok(r) => CallToolResult::structured(serde_json::json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data})),
+        Ok(r) => {
+            let mut reply = serde_json::json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data});
+            if let Some(operation) = r.operation.filter(|op| op.status == control::OperationStatus::Pending) {
+                reply["operation"] = serde_json::json!(operation);
+            }
+            CallToolResult::structured(reply)
+        }
         Err(e) => CallToolResult::structured_error(serde_json::json!({"error": e})),
     }
     .into()
@@ -49,7 +56,20 @@ impl Handler {
     /// The full window state is left to `kinetic_inspect` to keep replies small.
     pub(super) async fn area(&self, command: control::Command, target: Option<control::DocumentTarget>, cancel: &CancellationToken) -> CallToolResponse {
         let deadline = Instant::now() + Duration::from_secs(30);
-        area_reply(self.submit(control::Request { command, target }, deadline, cancel).await)
+        let result = match self.submit(control::Request { command, target }, deadline, cancel).await {
+            Ok(started) if started.operation.is_some() => self.finish(started, deadline, cancel).await,
+            other => other,
+        };
+        area_reply(result)
+    }
+
+    /// Waits for the operation a reply started, keeping the reply's data, so the
+    /// client gets one answer rather than an id to poll (unless time runs out).
+    async fn finish(&self, started: control::Response, deadline: Instant, cancel: &CancellationToken) -> control::Result {
+        let data = started.data.clone();
+        let mut done = self.wait_operation(started, deadline, cancel).await?;
+        done.data = data;
+        Ok(done)
     }
 
     async fn submit(&self, request: control::Request, deadline: Instant, cancel: &CancellationToken) -> control::Result {
@@ -101,7 +121,7 @@ fn cancelled() -> control::Error {
 
 impl ServerHandler for Handler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use kinetic_search for a phrase across sheets, kinetic_read_page for a known sheet. For visual tasks use kinetic_inspect_region to get the image, text and annotations together. Reuse the returned target for edits; apply reviewed highlights across sheets in one add_highlights command. For takeoff from a drawing's coloured fills use kinetic_read_vectors (summary to find the colour, list to pick shapes, outlines for clean polygons). For many shapes use kinetic_markups (place, edit, reshape, delete) and read results with kinetic_read_markups; preview_markup is for one shape the user should see first. Use kinetic_layers to organise layers, kinetic_sheets to list, label or rearrange sheets (with its own undo) and kinetic_pins for named points; each has a read-only kinetic_read_ tool. For custom Kinetic tools: save_preset → preview_markup → commit_markup. Skip save for an existing preset; select_preset_for_user is only for manual drawing. {} Use remember_pdf_finding only for user-requested portable notes. Never save automatically.", findings::INSTRUCTIONS))
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(format!("Use kinetic_search for a phrase across sheets, kinetic_read_page for a known sheet. For visual tasks use kinetic_inspect_region to get the image, text and annotations together. Reuse the returned target for edits; apply reviewed highlights across sheets in one add_highlights command. For takeoff from a drawing's coloured fills use kinetic_read_vectors (summary to find the colour, list to pick shapes, outlines for clean polygons). For many shapes use kinetic_markups (place, edit, reshape, delete) and read results with kinetic_read_markups; preview_markup is for one shape the user should see first. Use kinetic_layers to organise layers, kinetic_sheets to list, label or rearrange sheets (with its own undo) and kinetic_pins for named points; each has a read-only kinetic_read_ tool. For custom Kinetic tools: save_preset → preview_markup → commit_markup. Skip save for an existing preset; select_preset_for_user is only for manual drawing. {} Use kinetic_pins remember only for findings the user asks to keep in the PDF. Never save automatically.", findings::INSTRUCTIONS))
     }
 
     async fn list_tools(
@@ -112,7 +132,7 @@ impl ServerHandler for Handler {
         let schema = rmcp::schemars::schema_for!(control::Request).to_value();
         let mut inspect = Tool::new("kinetic_inspect", "Inspect the connected Kinetic PDF window and get the document target for subsequent commands.", Arc::new(serde_json::from_value(serde_json::json!({"type":"object","properties":{},"additionalProperties":false})).unwrap()));
         inspect.annotations = Some(ToolAnnotations::new().read_only(true));
-        let control = Tool::new("kinetic_control", "Render a page or crop, navigate, edit, or manage the open PDF. Pages are one-based; coordinates are unrotated PDF points (bottom-left). Writes require the latest document target. Use add_highlight with quads from kinetic_search or text bounds from kinetic_read_page.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
+        let control = Tool::new("kinetic_control", "Render a page or crop, navigate, edit, or manage the open PDF. Pages are one-based; coordinates are unrotated PDF points (bottom-left). Writes require the latest document target. Use add_highlights with quads from kinetic_search or text bounds from kinetic_read_page.", Arc::new(serde_json::from_value(schema).map_err(|e| ErrorData::internal_error(e.to_string(), None))?));
         Ok(ListToolsResult {
             tools: reads::tools().into_iter().chain([region::tool(), inspect, control, findings::tool()]).chain(presets::tools()).chain(markups::tools()).chain(vectors::tools()).chain(layers::tools()).chain(sheets::tools()).chain(pins::tools()).chain(content::tools()).chain(workspace::tools()).collect(),
             ..Default::default()

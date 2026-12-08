@@ -15,6 +15,14 @@
 //! has the file parsed for the pages, reading a placed clip back on one of
 //! its own -- and a clip on screen is drawn from shapes sent up once, so
 //! moving or resizing it only changes the matrix it's drawn through.
+//!
+//! The Cut and Erase tools share the same path (`lift_as`), which automation
+//! calls with the tool it wants; a lift automation waits for can put its piece
+//! down once it's on the clipboard (`Clipping::then`).
+//!
+//! PATH: src/app/clip.rs
+//! CONSUMED BY: the page view's area tools (src/app/pages.rs), page content
+//! control (src/app/control/content.rs)
 
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
@@ -174,6 +182,42 @@ pub(super) struct Clipping {
     /// A polygon being clicked round, on a sheet: its corners so far, in the
     /// user space of the page the sheet shows.
     pub(super) placing: Option<(usize, Vec<(f32, f32)>)>,
+    /// For automation: the lift being waited for, by number, and where to put
+    /// its piece down once it's on the clipboard.
+    pub(super) then: Option<Then>,
+    /// What became of the last lift automation started.
+    pub(super) outcome: Option<Outcome>,
+    /// Numbers automation's lifts.
+    pub(super) lifts: u64,
+}
+
+/// What to do once automation's lift is done.
+pub(super) struct Then {
+    pub(super) lift: u64,
+    /// The sheet to put it down on, and its middle there as seen (`put_down`):
+    /// `None` for where it came from.
+    pub(super) place: Option<(usize, Option<[f32; 2]>)>,
+}
+
+/// What came of a lift automation started: the size of the piece, in points,
+/// and the rows of it put down, or why it couldn't be lifted.
+pub(super) struct Outcome {
+    pub(super) lift: u64,
+    pub(super) result: Result<([f64; 2], Vec<RowId>), String>,
+}
+
+/// What starting a lift did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Lift {
+    /// Nothing: no document, no geometry for the sheet yet, or a box
+    /// narrower than `LEAST_SIDE` as seen.
+    Nothing,
+    /// Erased, with nothing to lift.
+    Erased,
+    /// Lifting, on another thread; erased first for a cut.
+    Started,
+    /// A thread to lift it on couldn't be started.
+    Failed,
 }
 
 impl App {
@@ -274,8 +318,15 @@ impl App {
     /// the clipboard when it's done: the box round them, or with `outline`
     /// only what's inside the polygon they make, the rest of the box clear.
     fn lift(&mut self, sheet: usize, points: &[(f32, f32)], outline: bool) {
-        let Some(doc) = self.doc.as_ref() else { return };
-        let (Some(page), Some(g)) = (doc.sheet_page(sheet), doc.sheet_geometry(sheet)) else { return };
+        let tool = self.clipping.tool.unwrap_or(AreaTool::Clip);
+        self.lift_as(tool, sheet, points, outline);
+    }
+
+    /// What `lift` does, with `tool` -- and what the Cut and Erase tools do
+    /// for automation, which says which tool rather than holding one.
+    pub(super) fn lift_as(&mut self, tool: AreaTool, sheet: usize, points: &[(f32, f32)], outline: bool) -> Lift {
+        let Some(doc) = self.doc.as_ref() else { return Lift::Nothing };
+        let (Some(page), Some(g)) = (doc.sheet_page(sheet), doc.sheet_geometry(sheet)) else { return Lift::Nothing };
         // The box as it was seen: the sheet's own left, right, top and bottom,
         // however it and its page are turned.
         let (across, down) = sheet_points(&g);
@@ -286,7 +337,7 @@ impl App {
         }
         let size = [(right - left) * across, (bottom - top) * down];
         if size[0] < LEAST_SIDE || size[1] < LEAST_SIDE {
-            return;
+            return Lift::Nothing;
         }
         let to_clip = affine(
             |x, y| {
@@ -297,7 +348,6 @@ impl App {
             g.bounds.width().max(1.0),
             g.bounds.height().max(1.0),
         );
-        let tool = self.clipping.tool.unwrap_or(AreaTool::Clip);
         // The area on the page, in its user space: the polygon as clicked, or
         // the box's four corners, which a quarter-turned sheet keeps square.
         let region: Vec<[f32; 2]> = match outline {
@@ -316,10 +366,10 @@ impl App {
                 doc.session.apply(Command::Erase(crate::domain::Erasure { page, region, layer }));
             }
             if tool == AreaTool::Erase {
-                return;
+                return Lift::Erased;
             }
         }
-        let Some(doc) = self.doc.as_ref() else { return };
+        let Some(doc) = self.doc.as_ref() else { return Lift::Nothing };
         let outline = outline.then(|| seen.iter().map(|&(fx, fy)| [(fx - left) * across, (bottom - fy) * down]).collect());
         let (reply, lifting) = mpsc::channel();
         // A clip is a picture of everything there; a cut is the drawing that
@@ -343,12 +393,40 @@ impl App {
             };
             if std::thread::Builder::new().name("clip".into()).spawn(run).is_err() {
                 self.toast("Couldn't start clipping.".to_owned());
-                return;
+                return Lift::Failed;
             }
         }
         let placed = ([across, down], [[left * across, bottom * down], [right * across, bottom * down], [right * across, top * down], [left * across, top * down]]);
+        // A lift replaces the one before; automation waiting on that one is told.
+        if let Some(then) = self.clipping.then.take() {
+            self.clipping.outcome = Some(Outcome { lift: then.lift, result: Err("Another clip or cut replaced it before it finished".to_owned()) });
+        }
         self.clipping.lifting = Some((tool, placed, lifting));
         self.toast(if clipping { "Clipping…" } else { "Cutting…" }.to_owned());
+        Lift::Started
+    }
+
+    /// Whether a clip or cut is being lifted now.
+    pub(super) fn is_lifting(&self) -> bool {
+        self.clipping.lifting.is_some()
+    }
+
+    /// Finishes automation's lift, if it's the one waited for: puts the
+    /// piece down as asked and keeps what came of it.
+    fn settle_lift(&mut self, result: Result<Copied, String>) {
+        let Some(then) = self.clipping.then.take() else { return };
+        let result = result.map(|copied| {
+            let size = copied.items.iter().find_map(|item| match item {
+                super::copying::Item::Measure(m) => m.extras.clip.as_ref().map(|art| art.size),
+                super::copying::Item::Drawing(_) => None,
+            });
+            let rows = match then.place {
+                Some((sheet, at)) => self.put_down(copied, sheet, at),
+                None => Vec::new(),
+            };
+            (size.unwrap_or_default(), rows)
+        });
+        self.clipping.outcome = Some(Outcome { lift: then.lift, result });
     }
 
     /// Once a frame: takes a clip lifted since the last, onto the clipboard,
@@ -361,16 +439,20 @@ impl App {
                 Ok(Ok(lifted)) => {
                     self.clipping.lifting = None;
                     crate::worker::trace(format_args!("clip: kept {} of {} painted, {} bytes", lifted.kept, lifted.kept + lifted.dropped, lifted.art.pdf.len()));
-                    self.hold(Copied::clip(lifted.art, sheet, corners));
+                    let copied = Copied::clip(lifted.art, sheet, corners);
+                    self.hold(copied.clone());
                     self.toast(done.to_owned());
+                    self.settle_lift(Ok(copied));
                 }
                 Ok(Err(error)) => {
                     self.clipping.lifting = None;
                     self.toast(format!("Couldn't clip that: {error}"));
+                    self.settle_lift(Err(error));
                 }
                 Err(TryRecvError::Disconnected) => {
                     self.clipping.lifting = None;
                     self.toast("Couldn't clip that.".to_owned());
+                    self.settle_lift(Err("The lift stopped without a result".to_owned()));
                 }
                 Err(TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(50)),
             }

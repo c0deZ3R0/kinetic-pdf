@@ -52,7 +52,7 @@ mod tests {
         let writes = operations(&write);
         assert!(writes.contains(&"place".to_owned()) && writes.contains(&"commit".to_owned()));
         assert!(!writes.contains(&"list".to_owned()));
-        assert_eq!(writes.len() + 2, 11, "every operation is on exactly one tool");
+        assert_eq!(writes.len() + 2, 12, "every operation is on exactly one tool");
         let delete = serde_json::json!({"request": {"operation": "delete", "ids": ["1"]}});
         refuses_write_on_read_tool::<control::markups::Request>(&SPLIT, delete);
     }

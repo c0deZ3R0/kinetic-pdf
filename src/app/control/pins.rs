@@ -5,7 +5,7 @@
 //! bounds follow the same rules as any placed markup. Changes and removals apply
 //! the Pins panel's rule (`pins::pin_change_refused`) to every pin first, then
 //! hand the Session one `SetPins`, so a batch is one undo step. Findings are pins
-//! and keep working through `remember_pdf_finding` and `list_pdf_findings`.
+//! and are written with `remember` (`findings`).
 //!
 //! PATH: src/app/control/pins.rs
 //! CONSUMED BY: src/app/control.rs (dispatch of `Command::Pins`)
@@ -35,15 +35,16 @@ impl App {
     pub(super) fn control_pins(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
         use contract::Request as R;
         let reply = match request {
-            R::List { page, offset, limit } => self.list_pins(page, offset, limit)?,
+            R::List { page, findings_only, offset, limit } => self.list_pins(page, findings_only, offset, limit)?,
             R::Place { items, validate_only } => self.place_pins(items, validate_only)?,
             R::Update { items, validate_only } => self.update_pins(items, validate_only)?,
             R::Remove { ids } => self.remove_pins(ids)?,
+            R::Remember { page, point, label, note, source } => Reply::Remembered { id: self.remember_finding(page, point, label, note, source)? },
         };
         Ok(api::Data::Pins(reply))
     }
 
-    fn list_pins(&mut self, page: Option<u32>, offset: u32, limit: Option<u32>) -> Result<Reply, Error> {
+    fn list_pins(&mut self, page: Option<u32>, findings_only: bool, offset: u32, limit: Option<u32>) -> Result<Reply, Error> {
         let limit = limit.unwrap_or(DEFAULT_PINS);
         if limit == 0 || limit > MAX_PINS {
             return Err(invalid(format!("limit must be between 1 and {MAX_PINS}")));
@@ -53,7 +54,8 @@ impl App {
         let doc = self.control_document()?;
         let file_page = sheet.and_then(|sheet| doc.sheet_page(sheet));
         let layers = doc.session.layers();
-        let mut pins: Vec<&Pin> = doc.session.pins().iter().filter(|pin| file_page.is_none_or(|page| pin.page == page)).collect();
+        let shown = |pin: &&Pin| file_page.is_none_or(|page| pin.page == page) && (!findings_only || pin.finding.is_some());
+        let mut pins: Vec<&Pin> = doc.session.pins().iter().filter(shown).collect();
         // Displayed order, as the Pins panel lists them; stable within a page.
         pins.sort_by_key(|pin| doc.first_sheet_showing(pin.page).unwrap_or(usize::MAX));
         let row = |at: usize| {
@@ -235,7 +237,7 @@ mod tests {
     }
 
     fn listed(app: &mut App, page: Option<u32>) -> Vec<contract::Pin> {
-        match run(app, Request::List { page, offset: 0, limit: None }).unwrap() {
+        match run(app, Request::List { page, findings_only: false, offset: 0, limit: None }).unwrap() {
             Reply::Listed { pins, .. } => pins,
             other => panic!("not listed: {other:?}"),
         }
@@ -269,23 +271,22 @@ mod tests {
     #[test]
     fn findings_are_pins_and_still_work() {
         let mut app = setup();
-        let finding = api::Command::RememberPdfFinding {
-            page: 1,
-            point: [50.0, 60.0],
-            label: "Legend".into(),
-            note: "Asphalt is grey".into(),
-            source: crate::pins::Source::VisualInspection,
+        let finding = |note: &str| Request::Remember { page: 1, point: [50.0, 60.0], label: "Legend".into(), note: note.into(), source: crate::pins::Source::VisualInspection };
+        place(&mut app, vec![pin_at(1, 10.0, 20.0, "Not a finding")]);
+        let Reply::Remembered { id: first } = run(&mut app, finding("Draft")).unwrap() else { panic!() };
+        let Reply::Remembered { id } = run(&mut app, finding("Asphalt is grey")).unwrap() else { panic!() };
+        assert_eq!(id, first, "the same page and label update the finding");
+        let only = |app: &mut App| match run(app, Request::List { page: Some(1), findings_only: true, offset: 0, limit: None }).unwrap() {
+            Reply::Listed { pins, .. } => pins,
+            other => panic!("{other:?}"),
         };
-        let target = app.control_state().document;
-        app.execute_control(api::Request { command: finding, target }).unwrap();
-        let pins = listed(&mut app, Some(1));
+        let pins = only(&mut app);
+        assert_eq!(pins.len(), 1);
         assert_eq!(pins[0].finding.as_ref().unwrap().note, "Asphalt is grey");
         let id = pins[0].id.clone();
         run(&mut app, Request::Update { items: vec![Update { point: Some([70.0, 80.0]), ..change(&id) }], validate_only: false }).unwrap();
-        let target = app.control_state().document;
-        let response = app.execute_control(api::Request { command: api::Command::ListPdfFindings { page: 1, offset: 0 }, target }).unwrap();
-        let Some(api::Data::PdfFindings { pins, .. }) = response.data else { panic!() };
-        assert_eq!(pins[0].position, [70.0, 80.0]);
+        assert_eq!(only(&mut app)[0].point, [70.0, 80.0]);
+        assert_eq!(run(&mut app, finding("")).unwrap_err().code, ErrorCode::InvalidParameters);
     }
 
     #[test]

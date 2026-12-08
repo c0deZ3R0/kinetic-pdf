@@ -4,8 +4,9 @@
 //! preset or a settings patch validated as presets are), layer, depth and slope, as
 //! the details panel does. Depth follows the Quantities table's rule. Reshapes
 //! replace points, move, add or remove cutouts and add count marks, checked with
-//! the same rules as placement (`place::check_shape`). Every item in a batch is
-//! checked before any is applied; the batch is one undo step.
+//! the same rules as placement (`place::check_shape`). Highlights and drawings
+//! held the older way go through `older`. Every item in a batch is checked before
+//! any is applied; the batch is one undo step.
 //!
 //! PATH: src/app/control/markups/edit.rs
 //! CONSUMED BY: src/app/control/markups.rs (edit, reshape)
@@ -92,15 +93,19 @@ impl App {
         self.control_measurements()?;
         let mut failures = Vec::new();
         let mut edited = Vec::new();
+        let mut older = Vec::new();
         for (index, item) in items.iter().enumerate() {
-            let result = if items[..index].iter().any(|earlier| earlier.id == item.id) {
-                Err(invalid("This id is already edited earlier in the batch; merge the changes"))
-            } else {
-                self.edited(item)
+            if items[..index].iter().any(|earlier| earlier.id == item.id) {
+                failures.push((index, invalid("This id is already edited earlier in the batch; merge the changes")));
+                continue;
+            }
+            let result = match self.row_of(&item.id) {
+                Ok(RowId::Measure(_)) => self.edited(item).map(|change| edited.push(change)),
+                Ok(row) => self.edited_older(row, item).map(|commands| older.extend(commands)),
+                Err(error) => Err(error),
             };
-            match result {
-                Ok(change) => edited.push(change),
-                Err(error) => failures.push((index, error)),
+            if let Err(error) = result {
+                failures.push((index, error));
             }
         }
         if validate_only {
@@ -109,8 +114,9 @@ impl App {
         if !failures.is_empty() {
             return Err(batch_failure("edited", items.len(), failures));
         }
-        let ids = edited.iter().map(|(m, _)| m.id.to_nm()).collect();
-        let commands = self.with_layer_moves(edited);
+        let ids = items.into_iter().map(|item| item.id).collect();
+        let mut commands = self.with_layer_moves(edited);
+        commands.extend(older);
         self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));
         Ok(Reply::Edited { ids })
     }
@@ -135,6 +141,10 @@ impl App {
         if let Some(name) = &item.name {
             checked_text(name, "name")?;
             m.meta.name = name.clone();
+        }
+        if let Some(author) = &item.author {
+            checked_text(author, "author")?;
+            m.meta.author = author.clone();
         }
         if let Some(code) = &item.item_code {
             checked_text(code, "item_code")?;
@@ -207,10 +217,14 @@ impl App {
             let result = if items[..index].iter().any(|earlier| earlier.id == item.id) {
                 Err(invalid("This id is already reshaped earlier in the batch; one change per item"))
             } else {
-                self.reshaped(item)
+                match self.row_of(&item.id) {
+                    Ok(RowId::Measure(_)) => self.reshaped(item).map(|m| Command::ChangeMeasure(Box::new(m))),
+                    Ok(row) => self.reshaped_older(row, item),
+                    Err(error) => Err(error),
+                }
             };
             match result {
-                Ok(m) => reshaped.push(m),
+                Ok(command) => reshaped.push(command),
                 Err(error) => failures.push((index, error)),
             }
         }
@@ -220,9 +234,8 @@ impl App {
         if !failures.is_empty() {
             return Err(batch_failure("reshaped", items.len(), failures));
         }
-        let ids = reshaped.iter().map(|m| m.id.to_nm()).collect();
-        let commands = reshaped.into_iter().map(|m| Command::ChangeMeasure(Box::new(m))).collect();
-        self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));
+        let ids = items.into_iter().map(|item| item.id).collect();
+        self.doc.as_mut().unwrap().session.apply(Command::Batch(reshaped));
         Ok(Reply::Reshaped { ids })
     }
 

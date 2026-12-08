@@ -308,12 +308,9 @@ fn a_commit_restores_preset_layers_and_colours_together_on_undo_and_redo() {
 #[test]
 fn a_preview_freezes_preset_settings_and_a_locked_layer_refuses_commit() {
     let mut app = setup();
-    let configure = |width: f64, replace| api::Command::ConfigureTool {
-        name: "Demo line".into(),
-        group: "Tests".into(),
-        kind: "draw.line".into(),
-        settings: Some(serde_json::json!({"style": {"width": width}})),
-        replace,
+    let configure = |width: f64, replace| {
+        let spec = api::workspace::SavePreset { name: "Demo line".into(), group: "Tests".into(), kind: "draw.line".into(), settings: Some(serde_json::json!({"style": {"width": width}})), replace };
+        api::Command::Workspace { request: api::workspace::Request::SavePreset(spec) }
     };
     app.execute_control(api::Request { command: configure(9.0, false), target: None }).unwrap();
     let preset = PresetRef { name: "Demo line".into(), group: "Tests".into() };
@@ -455,6 +452,29 @@ fn run_ok(app: &mut App, command: api::Command) {
  * ------------------------------------------------------------------ */
 
 #[test]
+fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_page() {
+    use crate::control::content::{PlaceAt, Request as Content};
+    let mut app = setup();
+    let ids = place(&mut app, vec![
+        item("measure.area", 1, square(100.0, 100.0, 50.0)),
+        item("measure.count", 1, points(&[[200.0, 200.0]])),
+        item("highlight", 1, points(&[[100.0, 400.0], [200.0, 420.0]])),
+        item("measure.count", 2, points(&[[200.0, 200.0]])),
+    ]);
+    let Reply::Copied { ids: copied } = run(&mut app, Request::Copy { ids: ids[..2].to_vec() }).unwrap() else { panic!() };
+    assert_eq!(copied, ids[..2]);
+    assert_eq!(measures(&app), 3, "copying is not an edit");
+    let paste = Content::Paste { place_at: PlaceAt { page: 2, at: Some([300.0, 300.0]) } };
+    run_ok(&mut app, api::Command::Content { request: paste });
+    let on_page_two = app.doc.as_ref().unwrap().session.measures().iter().filter(|(m, _)| m.page == 1).count();
+    assert_eq!(on_page_two, 3, "both copies land on the second page");
+
+    let refused = |app: &mut App, ids: Vec<String>| run(app, Request::Copy { ids }).unwrap_err().code;
+    assert_eq!(refused(&mut app, vec![ids[2].clone()]), ErrorCode::Unsupported, "highlights follow their text");
+    assert_eq!(refused(&mut app, vec![ids[0].clone(), ids[3].clone()]), ErrorCode::InvalidParameters, "one page at a time");
+}
+
+#[test]
 fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
     let mut app = setup();
     let ids = place(&mut app, vec![
@@ -476,7 +496,7 @@ fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
 }
 
 fn edit(id: &str) -> Edit {
-    Edit { id: id.into(), preset: None, settings: None, label: None, name: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
+    Edit { id: id.into(), preset: None, settings: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
 }
 
 #[test]

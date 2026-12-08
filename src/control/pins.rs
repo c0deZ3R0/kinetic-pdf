@@ -2,8 +2,9 @@
 //!
 //! Plain request and reply data for the pins area. A pin is a named point on a
 //! page of the file, shown in the Pins panel and saved in the PDF. Placement runs
-//! the markups placement core (as `kind: "pin"`); findings written by
-//! `remember_pdf_finding` are pins too and are listed here with their note.
+//! the markups placement core (as `kind: "pin"`). Findings (a note with its
+//! evidence, kept in the PDF at the user's request) are pins too: `remember`
+//! writes one and `list` shows its note.
 //! Points are PDF points in unrotated user space, bottom-left origin.
 //!
 //! PATH: src/control/pins.rs
@@ -34,6 +35,9 @@ pub enum Request {
     List {
         #[serde(default)]
         page: Option<u32>,
+        /// Only pins that carry a finding.
+        #[serde(default)]
+        findings_only: bool,
         #[serde(default)]
         offset: u32,
         #[serde(default)]
@@ -55,6 +59,20 @@ pub enum Request {
     },
     /// Remove up to 200 pins by id as one undoable edit. Pins on locked layers are refused.
     Remove { ids: Vec<String> },
+    /// Keep a finding in the PDF as a pin, only when the user asks for one. The
+    /// same page and label updates the finding already there. Up to 128 findings
+    /// and 64 KiB in a document. One undoable edit.
+    Remember {
+        /// One-based displayed page.
+        page: u32,
+        /// PDF points on the visible page.
+        point: [f32; 2],
+        /// The pin's name, 1 to 128 bytes.
+        label: String,
+        /// What was found, 1 to 512 bytes.
+        note: String,
+        source: crate::pins::Source,
+    },
 }
 
 impl Request {
@@ -64,7 +82,7 @@ impl Request {
     pub fn mutates(&self) -> bool {
         match self {
             Request::Place { validate_only, .. } | Request::Update { validate_only, .. } => !validate_only,
-            Request::Remove { .. } => true,
+            Request::Remove { .. } | Request::Remember { .. } => true,
             Request::List { .. } => false,
         }
     }
@@ -154,6 +172,8 @@ pub enum Reply {
     Placed { ids: Vec<String> },
     Updated { ids: Vec<String> },
     Removed { ids: Vec<String> },
+    /// The finding's pin, new or updated.
+    Remembered { id: String },
     /// The batch was only checked. `valid` is true when every item passes.
     Validated { valid: bool, items: Vec<Check> },
 }

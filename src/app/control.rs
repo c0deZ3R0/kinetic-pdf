@@ -288,11 +288,11 @@ impl App {
             C::Sheets { request } => data = Some(self.control_sheets(request)?),
             C::Pins { request } => data = Some(self.control_pins(request)?),
             C::Content { request } => data = Some(self.control_content(request)?),
-            C::Workspace { request } => data = Some(self.control_workspace(request)?),
-            C::RememberPdfFinding { page, point, label, note, source } => {
-                data = Some(self.remember_pdf_finding(page, point, label, note, source)?);
+            C::Workspace { request } => {
+                let (reply, started) = self.control_workspace(request)?;
+                data = Some(reply);
+                operation = started;
             }
-            C::ListPdfFindings { page, offset } => data = Some(self.list_pdf_findings(page, offset)?),
             C::Once { .. } => unreachable!("replay wrapper is handled before target validation"),
             C::RunDemo { script } => {
                 self.control_start_demo(script)?;
@@ -337,19 +337,7 @@ impl App {
                 self.go_to_page(page as usize - 1);
             }
             C::Open { path } => {
-                self.control_idle()?;
-                if self.has_unsaved_work() {
-                    return Err(Error::new(
-                        ErrorCode::NeedsConfirmation,
-                        "Save or resolve unsaved work in the app before opening another file",
-                    ));
-                }
-                if self.has_unsealed_drafts() {
-                    return Err(Error::new(
-                        ErrorCode::NeedsConfirmation,
-                        "Finish or discard the signature drafts in the app before opening another file",
-                    ));
-                }
+                self.control_may_replace_document()?;
                 let path = checked_path(&path, true)?;
                 self.control.operation_slot()?;
                 self.open(path);
@@ -419,38 +407,6 @@ impl App {
             }
             C::SetPageScale { page, verification_id } => data = Some(self.control_set_scale(page, &verification_id)?),
             C::SetUnverifiedPageScale { page, horizontal, vertical } => data = Some(self.control_set_printed_scale(page, horizontal, vertical)?),
-            C::ListTools => data = Some(self.control_tools()),
-            C::ToolSchema => {
-                data = Some(api::Data::ToolSchema(
-                    serde_json::from_str(&super::tools::Tools::schema_json())
-                        .map_err(|e| Error::new(ErrorCode::Failed, e.to_string()))?,
-                ))
-            }
-            C::SavePreset(spec) => {
-                let preset = api::markups::PresetRef { name: spec.name.trim().into(), group: spec.group.trim().into() };
-                let placeable = self.control_configure_tool(spec.name, spec.group, spec.kind.clone(), spec.settings, spec.replace)?;
-                data = Some(api::Data::SavedPreset { preset, kind: spec.kind, placeable });
-            }
-            C::ConfigureTool {
-                name,
-                group,
-                kind,
-                settings,
-                replace,
-            } => {
-                self.control_configure_tool(name, group, kind, settings, replace)?;
-                data = Some(self.control_tools());
-            }
-            C::SelectTool { kind } => {
-                self.control_idle()?;
-                self.control_document()?;
-                self.control_select_tool(&kind)?;
-            }
-            C::SelectSavedTool { name, group } => {
-                self.control_idle()?;
-                self.control_document()?;
-                self.control_select_saved(&name, &group)?;
-            }
             C::SetZoom { zoom } => {
                 self.control_idle()?;
                 self.control_document()?;
@@ -528,31 +484,10 @@ impl App {
             }
             C::PaletteChoose { label } => {
                 self.control_editable()?;
-                self.choose_palette_label(&label).map_err(invalid)?;
-            }
-            C::AddHighlight { page, quads, comment, color } => {
-                data = Some(self.control_highlights(vec![api::HighlightPlacement { page, quads }], comment, color)?);
+                self.choose_palette_label(&label, palette_action_allowed).map_err(invalid)?;
             }
             C::AddHighlights { placements, comment, color } => {
                 data = Some(self.control_highlights(placements, comment, color)?);
-            }
-            C::EditNote { id, comment } => {
-                self.control_editable()?;
-                if comment.len() > 100000 {
-                    return Err(invalid("Note is too long"));
-                }
-                let doc = self.doc.as_mut().unwrap();
-                let color = doc
-                    .session
-                    .highlight(id)
-                    .map(|h| h.hl.color)
-                    .or_else(|| doc.session.markup(id).map(|m| m.markup.color))
-                    .ok_or_else(|| Error::new(ErrorCode::NotFound, "Annotation ID not found"))?;
-                doc.session.apply(Command::EditNote {
-                    uid: id,
-                    comment,
-                    color,
-                });
             }
         }
         self.ctx.request_repaint();
@@ -631,6 +566,18 @@ impl App {
             )),
         }
     }
+    /// Whether another document may replace this one: the app is idle and nothing
+    /// unsaved or unsealed would be lost. Shared by `open` and a new PDF.
+    fn control_may_replace_document(&self) -> std::result::Result<(), Error> {
+        self.control_idle()?;
+        if self.has_unsaved_work() {
+            return Err(Error::new(ErrorCode::NeedsConfirmation, "Save or resolve unsaved work in the app before opening another file"));
+        }
+        if self.has_unsealed_drafts() {
+            return Err(Error::new(ErrorCode::NeedsConfirmation, "Finish or discard the signature drafts in the app before opening another file"));
+        }
+        Ok(())
+    }
     fn control_layer(&self, id: &str) -> std::result::Result<markup_model::LayerId, Error> {
         let id = markup_model::LayerId::from_nm(id).ok_or_else(|| invalid("Invalid layer ID"))?;
         if self.control_document()?.session.layers().get(id).is_none() {
@@ -669,6 +616,17 @@ fn checked_path(path: &str, existing: bool) -> std::result::Result<PathBuf, Erro
     }
     Ok(path)
 }
+/// Palette actions an assistant may choose. File operations have their own
+/// commands with explicit paths and confirmations; printing, quitting, signing,
+/// compare and acting on what the user has picked out stay with the user.
+fn palette_action_allowed(action: actions::Action) -> bool {
+    use actions::Action as A;
+    !matches!(
+        action,
+        A::NewPdf | A::Open | A::Save | A::SaveAs | A::Print | A::ExportCsv | A::Quit | A::Compare | A::Signatures | A::Paste | A::PasteInPlace | A::DeletePicked
+    )
+}
+
 fn requires_target(command: &api::Command) -> bool {
     match command {
         api::Command::Markups { request } => return request.requires_target(),
@@ -682,15 +640,13 @@ fn requires_target(command: &api::Command) -> bool {
     }
     matches!(
         command,
-        api::Command::RememberPdfFinding { .. } | api::Command::ListPdfFindings { .. } | api::Command::RenderPage { .. }
+        api::Command::RenderPage { .. }
             | api::Command::Save
             | api::Command::SaveAs { .. }
             | api::Command::VerifyPageScale { .. }
             | api::Command::SetPageScale { .. }
             | api::Command::SetUnverifiedPageScale { .. }
             | api::Command::AddHighlights { .. }
-            | api::Command::AddHighlight { .. }
-            | api::Command::EditNote { .. }
             | api::Command::Invoke {
                 action: api::Action::Undo | api::Action::Redo
             }
@@ -923,13 +879,11 @@ mod tests {
     fn configured_tools_can_be_selected_through_the_visible_quick_access_menu() {
         let (mut app, _) = app_with_a_document();
         app.tools = super::super::tools::Tools::default();
-        let config = || api::Command::ConfigureTool {
-            name: "Demo pen".into(),
-            group: "Demo".into(),
-            kind: "draw.pen".into(),
-            settings: Some(serde_json::json!({"style":{"width":3.0,"stroke":[0.1,0.2,0.3]}})),
-            replace: false,
+        let preset = |name: &str, settings| {
+            let spec = api::workspace::SavePreset { name: name.into(), group: "Demo".into(), kind: "draw.pen".into(), settings: Some(settings), replace: false };
+            api::Command::Workspace { request: api::workspace::Request::SavePreset(spec) }
         };
+        let config = || preset("Demo pen", serde_json::json!({"style":{"width":3.0,"stroke":[0.1,0.2,0.3]}}));
         run(&mut app, config()).unwrap();
         assert_eq!(
             run(&mut app, config()).unwrap_err().code,
@@ -965,29 +919,25 @@ mod tests {
             3.0
         );
         assert!(!app.palette.open);
-        assert!(run(
-            &mut app,
-            api::Command::ConfigureTool {
-                name: "Bad".into(),
-                group: String::new(),
-                kind: "draw.pen".into(),
-                settings: Some(serde_json::json!({"style":{"widht":1}})),
-                replace: false
-            }
-        )
-        .is_err());
-        assert!(run(
-            &mut app,
-            api::Command::ConfigureTool {
-                name: "Bad".into(),
-                group: String::new(),
-                kind: "draw.pen".into(),
-                settings: Some(serde_json::json!({"style":{"width":-1}})),
-                replace: false
-            }
-        )
-        .is_err());
+        assert!(run(&mut app, preset("Bad", serde_json::json!({"style":{"widht":1}}))).is_err());
+        assert!(run(&mut app, preset("Bad", serde_json::json!({"style":{"width":-1}}))).is_err());
         assert_eq!(app.tools.saved_count(), 1);
+    }
+
+    #[test]
+    fn the_palette_keeps_file_writes_printing_and_quitting_from_assistants() {
+        let (mut app, _) = app_with_a_document();
+        for label in ["Quit", "Print…", "Save As…", "Open PDF..."] {
+            run(&mut app, api::Command::Invoke { action: api::Action::CommandPalette }).unwrap();
+            run(&mut app, api::Command::PaletteQuery { query: label.into() }).unwrap();
+            let refused = run(&mut app, api::Command::PaletteChoose { label: label.into() }).unwrap_err();
+            assert_eq!(refused.code, ErrorCode::InvalidParameters, "{label}");
+            assert!(app.palette.open, "{label}: nothing ran");
+            run(&mut app, api::Command::Invoke { action: api::Action::CloseMenus }).unwrap();
+        }
+        run(&mut app, api::Command::Invoke { action: api::Action::CommandPalette }).unwrap();
+        run(&mut app, api::Command::PaletteQuery { query: "Fit width".into() }).unwrap();
+        run(&mut app, api::Command::PaletteChoose { label: "Fit width".into() }).unwrap();
     }
 
     #[test]

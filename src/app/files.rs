@@ -1,8 +1,9 @@
 //! Creating unsigned documents and choosing ordinary Save As destinations.
 //!
 //! PATH: src/app/files.rs
-//! CONSUMED BY: app file actions; SaveAs respects persistent read-only policy
-//! and active signing/drawing; New preserves unsealed drafts until discard consent.
+//! CONSUMED BY: app file actions and the workspace control area (blank PDFs);
+//! SaveAs respects persistent read-only policy and active signing/drawing; New
+//! preserves unsealed drafts until discard consent.
 use super::*;
 
 pub(super) struct NewPdfDialog {
@@ -148,13 +149,20 @@ impl App {
     }
 
     pub(super) fn create_pdf(&mut self, size: [f32; 2], pages: u16) {
+        if let Err(error) = self.open_blank_pdf(size, pages) {
+            self.toast(error);
+        }
+    }
+
+    /// Writes a blank PDF of `pages` pages of `size` points to a temporary folder
+    /// and opens it untitled. Shared by the New PDF dialog and assistant control.
+    pub(super) fn open_blank_pdf(&mut self, size: [f32; 2], pages: u16) -> Result<(), String> {
         if pages == 0
             || size
                 .iter()
                 .any(|v| !v.is_finite() || *v <= 0.0 || *v > 14400.0)
         {
-            self.toast("Choose a valid page size and at least one page".into());
-            return;
+            return Err("Choose a valid page size and at least one page".into());
         }
         let create = || -> Result<tempfile::TempDir, String> {
             use pdf_content::lopdf::{dictionary, Document, Object};
@@ -173,14 +181,11 @@ impl App {
                 .map_err(|e| e.to_string())?;
             Ok(dir)
         };
-        match create() {
-            Ok(dir) => {
-                let path = dir.path().join("Untitled.pdf");
-                self.temporary_documents.push(dir);
-                self.open(path);
-            }
-            Err(error) => self.toast(format!("Could not create PDF: {error}")),
-        }
+        let dir = create().map_err(|error| format!("Could not create PDF: {error}"))?;
+        let path = dir.path().join("Untitled.pdf");
+        self.temporary_documents.push(dir);
+        self.open(path);
+        Ok(())
     }
 
     pub(super) fn save_as(&mut self) {

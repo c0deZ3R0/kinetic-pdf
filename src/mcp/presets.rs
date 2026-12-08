@@ -1,7 +1,7 @@
 //! MCP tools for saved presets and single-shape placement.
 //!
-//! `kinetic_save_preset` and `kinetic_select_preset_for_user` manage the user's
-//! saved tools; `kinetic_preview_markup` and `kinetic_commit_markup` place one shape
+//! `kinetic_save_preset` and `kinetic_select_preset_for_user` save and take up the
+//! user's presets through the workspace area (`control::workspace`); `kinetic_preview_markup` and `kinetic_commit_markup` place one shape
 //! through the markups area's preview and commit (`control::markups`). Selecting a
 //! preset and applying it to the document are independent. All calls go through
 //! the UI queue; nothing here touches the document.
@@ -10,6 +10,7 @@
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
 use super::*;
 use control::markups::{Anchor, Placement, PresetRef, Reply, Request as Markups};
+use control::workspace::{Reply as WorkspaceReply, Request as Workspace};
 use control::{Command, Data, DocumentTarget, Error, ErrorCode, Request};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -58,7 +59,7 @@ fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
 
 pub(super) fn tools() -> [Tool; 4] {
     [
-        tool::<control::SavePreset>(SAVE, "Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. Returns its preset reference, placement capability, and an example next call."),
+        tool::<control::workspace::SavePreset>(SAVE, "Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. Returns its preset reference, placement capability, and an example next call."),
         tool::<Select>(SELECT, "Select a saved preset for the human to draw with. Does not place a mark. Do not call this before preview_markup."),
         tool::<Preview>(PREVIEW, "Preview one markup using a saved preset or built-in tool, without selecting it or changing the PDF. Replaces any previous preview. For many shapes use kinetic_markups place."),
         tool::<Commit>(COMMIT, "Apply the preview as one undoable edit. Pass its preview_id and target unchanged. Does not save the PDF."),
@@ -72,10 +73,10 @@ fn parse<T: for<'de> Deserialize<'de>>(args: Value) -> Result<T, ErrorData> {
 /// The command a call runs, and the target it runs against.
 fn command_of(name: &str, args: Value) -> Result<(Command, Option<DocumentTarget>), ErrorData> {
     Ok(match name {
-        SAVE => (Command::SavePreset(parse(args)?), None),
+        SAVE => (Command::Workspace { request: Workspace::SavePreset(parse(args)?) }, None),
         SELECT => {
             let Select { preset } = parse(args)?;
-            (Command::SelectSavedTool { name: preset.name, group: preset.group }, None)
+            (Command::Workspace { request: Workspace::SelectPreset { preset } }, None)
         }
         PREVIEW => {
             let p: Preview = parse(args)?;
@@ -128,8 +129,8 @@ fn reply_of(name: &str, response: control::Response) -> Result<Value, Error> {
     let target = response.state.document;
     let page = response.state.current_page;
     Ok(match (name, response.data) {
-        (SAVE, Some(Data::SavedPreset { preset, kind, placeable })) => saved_reply(preset, kind, placeable, target, page),
-        (SELECT, None) => json!({"selected_for_user": true, "target": target}),
+        (SAVE, Some(Data::Workspace(WorkspaceReply::SavedPreset { preset, kind, placeable }))) => saved_reply(preset, kind, placeable, target, page),
+        (SELECT, Some(Data::Workspace(WorkspaceReply::Selected))) => json!({"selected_for_user": true, "target": target}),
         (PREVIEW, Some(Data::Markups(Reply::Previewed { preview }))) => {
             let next = json!({"name": COMMIT, "arguments": {"preview_id": preview.id, "target": target}});
             json!({"preview_id": preview.id, "target": target, "preview": preview, "next_call": next})

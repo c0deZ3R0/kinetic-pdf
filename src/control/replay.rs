@@ -57,14 +57,9 @@ pub(crate) fn fingerprint(key: &str, request: &Request) -> Result<Vec<u8>, Error
         request.command,
         Command::Save
             | Command::SaveAs { .. }
-            | Command::SavePreset(_)
-            | Command::ConfigureTool { .. }
-            | Command::RememberPdfFinding { .. }
             | Command::SetPageScale { .. }
             | Command::SetUnverifiedPageScale { .. }
             | Command::AddHighlights { .. }
-            | Command::AddHighlight { .. }
-            | Command::EditNote { .. }
     ) {
         return Err(invalid("Replay wrapper supports explicit writes only; nested wrappers and presentation actions are unsupported"));
     }

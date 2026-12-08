@@ -3,24 +3,19 @@
 //! Maps its arguments onto `control::Command::Vectors` and returns
 //! `{target, dirty, data}` as the other area tools do. A page's vectors are read
 //! in the background the first time they're asked for; while the app answers
-//! `busy`, the tool asks again for up to 25 seconds rather than handing the
-//! wait to the client.
+//! `busy`, the tool asks again for up to 25 seconds (`Handler::submit_waiting`)
+//! rather than handing the wait to the client.
 //!
 //! PATH: src/mcp/vectors.rs
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
 use super::*;
 use control::vectors::Request as Vectors;
-use control::{DocumentTarget, ErrorCode};
+use control::DocumentTarget;
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value};
 
 pub(super) const READ: &str = "kinetic_read_vectors";
-
-/// How long a call waits for a page's vectors to be read.
-const WAIT: Duration = Duration::from_secs(25);
-/// How often it asks again meanwhile.
-const RETRY: Duration = Duration::from_millis(50);
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -49,31 +44,16 @@ pub(super) fn owns(name: &str) -> bool {
 impl Handler {
     pub(super) async fn vectors_tool(&self, _name: &str, args: Map<String, Value>, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
         let call: Call = serde_json::from_value(Value::Object(args)).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
-        let deadline = Instant::now() + WAIT;
-        let command = control::Command::Vectors { request: call.request };
-        let result = loop {
-            let request = control::Request { command: command.clone(), target: call.target.clone() };
-            match self.submit(request, deadline, cancel).await {
-                Err(e) if e.code == ErrorCode::Busy && Instant::now() + RETRY < deadline => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break Err(cancelled()),
-                        _ = tokio::time::sleep(RETRY) => {}
-                    }
-                }
-                other => break other,
-            }
-        };
-        let response = match result {
-            Ok(r) => CallToolResult::structured(json!({"target": r.state.document, "dirty": r.state.dirty, "data": r.data})),
-            Err(e) => CallToolResult::structured_error(json!({"error": e})),
-        };
-        Ok(response.into())
+        let request = control::Request { command: control::Command::Vectors { request: call.request }, target: call.target };
+        Ok(area_reply(self.submit_waiting(request, cancel).await))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use control::ErrorCode;
+    use serde_json::json;
 
     #[test]
     fn the_tool_is_read_only_and_parses_strictly() {

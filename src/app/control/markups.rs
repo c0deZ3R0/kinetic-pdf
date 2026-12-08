@@ -14,6 +14,7 @@ mod anchor;
 mod edit;
 mod list;
 mod manage;
+mod older;
 mod place;
 mod preview;
 mod table;
@@ -117,6 +118,7 @@ impl App {
             R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
             R::Delete { ids } => self.delete_markups(ids)?,
             R::Select { ids, reveal } => self.select_markups(ids, reveal)?,
+            R::Copy { ids } => self.copy_markups(ids)?,
             R::Quantities { offset, limit } => self.quantity_table(offset, limit)?,
             R::ExportCsv { path, overwrite } => self.export_quantity_csv(&path, overwrite)?,
             R::Preview { item } => self.preview_markup(item)?,

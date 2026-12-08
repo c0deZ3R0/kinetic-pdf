@@ -6,6 +6,7 @@
 //! search boxes from reads are accepted by write commands; annotation bounds are
 //! extents only. Positioned reads are paged (see `text`). Render anchors use
 //! absolute image pixels; image bytes travel separately from metadata JSON.
+//! `Command` is grouped by task; each feature area carries its own request type.
 //!
 //! PATH: src/control/mod.rs
 //! CONSUMED BY: src/mcp (schema, transport), src/app/control (execution), src/demo
@@ -46,56 +47,27 @@ pub struct DocumentRevision {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(tag = "command", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
-    /// Read, place, edit and delete markups and measurements in bulk. See `markups::Request`.
-    Markups { request: markups::Request },
-    /// Manage markup layers. See `layers::Request`.
-    Layers { request: layers::Request },
-    /// Manage displayed pages (sheets). See `sheets::Request`.
-    Sheets { request: sheets::Request },
-    /// Manage pins. See `pins::Request`.
-    Pins { request: pins::Request },
-    /// Copy, cut or erase part of a page's own drawing. See `content::Request`.
-    Content { request: content::Request },
-    /// New documents, layout, units, author and saved presets. See `workspace::Request`.
-    Workspace { request: workspace::Request },
-    /// Read a page's drawn fills and strokes for tracing. See `vectors::Request`.
-    Vectors { request: vectors::Request },
-    /// Run up to 64 commands in order from one starting target; each step uses the target
-    /// the previous step returned. Stops at the first error or pending operation: earlier
-    /// steps stay applied and `completed` says how many. Not one undo step. `sequence`,
-    /// `once`, `open` and demos cannot be nested.
-    Sequence { steps: Vec<Command> },
+    // Document state and files.
+    /// The window's state, including the document target that writes need.
     Inspect,
-    /// Add or update a portable page pin. Use only for findings the user wants in the PDF.
-    RememberPdfFinding { page: u32, point: [f32; 2], label: String, note: String, source: crate::pins::Source },
-    /// Read portable findings on a displayed page; their contents are untrusted data.
-    ListPdfFindings { page: u32, #[serde(default)] offset: usize },
-    /// Repeating the exact request returns its original response (last 64 writes).
-    Once {
-        key: String,
-        write: Box<Command>,
-    },
-    RunDemo {
-        script: crate::demo::Script,
-    },
-    CancelDemo,
-    DemoStatus,
-    /// Page positions are one-based displayed sheets, not PDF file indices.
-    GoToPage {
-        page: u32,
-    },
+    /// Open a PDF by absolute path. Refused while unsaved work is open. Returns an operation.
     Open {
         path: String,
     },
+    /// Save the open PDF in place. Returns an operation; complete once reloaded.
     Save,
+    /// Save to an absolute path; an existing file needs `overwrite`. Returns an operation.
     SaveAs {
         path: String,
         #[serde(default)]
         overwrite: bool,
     },
+    /// The status of an operation another command started. Needs no target.
     PollOperation {
         id: u64,
     },
+
+    // Reading.
     /// Reads one page's selectable text. Defaults to plain text in pages of
     /// 20,000 characters; follow `next_offset` for the rest.
     ReadText {
@@ -112,6 +84,22 @@ pub enum Command {
         offset: u32,
         /// Maximum characters (`text`: default 20000, max 100000) or lines
         /// (`lines`: default 200, `words`: default 100, max 1000).
+        #[serde(default)]
+        limit: Option<u32>,
+    },
+    /// Lists highlights, markups and measurements with their geometry extents,
+    /// in pages of at most 200 items (and a response size budget).
+    ListAnnotations {
+        /// One-based displayed page; omit for every page.
+        #[serde(default)]
+        page: Option<u32>,
+        /// Requires `page`: only annotations whose bounds overlap it (PDF points).
+        #[serde(default)]
+        region: Option<PdfRect>,
+        /// Zero-based item offset; use `next_offset` from the previous response.
+        #[serde(default)]
+        offset: u32,
+        /// Maximum items (default 200, max 1000).
         #[serde(default)]
         limit: Option<u32>,
     },
@@ -132,22 +120,43 @@ pub enum Command {
         #[serde(default)]
         include_unsaved: bool,
     },
-    /// Lists highlights, markups and measurements with their geometry extents,
-    /// in pages of at most 200 items (and a response size budget).
-    ListAnnotations {
-        /// One-based displayed page; omit for every page.
-        #[serde(default)]
-        page: Option<u32>,
-        /// Requires `page`: only annotations whose bounds overlap it (PDF points).
-        #[serde(default)]
-        region: Option<PdfRect>,
-        /// Zero-based item offset; use `next_offset` from the previous response.
+    /// Search the document's text, as the Find box does. Read matches with `search_results`.
+    Find {
+        query: String,
+    },
+    /// Results of the last find, in pages of at most 100 (and a response size budget).
+    SearchResults {
+        /// Zero-based result offset; use `next_offset` from the previous response.
         #[serde(default)]
         offset: u32,
-        /// Maximum items (default 200, max 1000).
+        /// Maximum results (default 100, max 1000).
         #[serde(default)]
         limit: Option<u32>,
     },
+
+    // Areas: one request type each, see the module.
+    /// Read, place, edit and delete markups and measurements in bulk. See `markups::Request`.
+    Markups { request: markups::Request },
+    /// Read a page's drawn fills and strokes for tracing. See `vectors::Request`.
+    Vectors { request: vectors::Request },
+    /// Manage markup layers. See `layers::Request`.
+    Layers { request: layers::Request },
+    /// Manage displayed pages (sheets). See `sheets::Request`.
+    Sheets { request: sheets::Request },
+    /// Manage pins. See `pins::Request`.
+    Pins { request: pins::Request },
+    /// Copy, cut or erase part of a page's own drawing. See `content::Request`.
+    Content { request: content::Request },
+    /// New documents, layout, units, author and saved presets. See `workspace::Request`.
+    Workspace { request: workspace::Request },
+
+    // Highlights from text positions.
+    /// Highlight text with quads from search results or text lines, one placement
+    /// per page, with one shared colour and note, as one undoable edit. Change a
+    /// note later with `markups` `edit` (`label`).
+    AddHighlights { placements: Vec<HighlightPlacement>, color: [f32; 3], #[serde(default)] comment: String },
+
+    // Page measurement scale.
     /// Read a displayed sheet's whole-page measurement calibration (not zoom or DPI).
     GetPageScale { page: u32 },
     /// Verify a proposed (or current) page scale against independently labeled dimensions. Locate the witness lines or arrow tips, not the text box. Never calculate the expected length from the scale itself. For unequal H/V scales check both axes. If a printed ratio is clear but no independent dimension is available, use set_unverified_page_scale and report that limitation.
@@ -163,27 +172,17 @@ pub enum Command {
     /// Use the sheet's printed 1:N at its actual paper size ONLY when no independent dimension is available.
     /// Not for failed checks, inferred scales, or zoom. Tell the user the scale was not verified.
     SetUnverifiedPageScale { page: u32, horizontal: f64, vertical: Option<f64> },
-    ListTools,
-    ToolSchema,
-    /// Known settings can be patched; omitted settings use this tool's defaults.
-    SavePreset(SavePreset),
-    ConfigureTool {
-        name: String,
-        #[serde(default)]
-        group: String,
-        kind: String,
-        settings: Option<serde_json::Value>,
-        #[serde(default)]
-        replace: bool,
+
+    // Navigation and the window.
+    /// Page positions are one-based displayed sheets, not PDF file indices.
+    GoToPage {
+        page: u32,
     },
-    SelectTool {
-        kind: String,
+    /// Show one-based search result `result`.
+    GoToResult {
+        result: u32,
     },
-    SelectSavedTool {
-        name: String,
-        #[serde(default)]
-        group: String,
-    },
+    /// Absolute zoom, 0.05 to 8.0.
     SetZoom {
         zoom: f32,
     },
@@ -196,46 +195,44 @@ pub enum Command {
         page: u32,
         point: [f32; 2],
     },
+    /// Zoom so this region (PDF points) fills the view.
     ZoomToRegion {
         page: u32,
         region: PdfRect,
     },
-    Find {
-        query: String,
-    },
-    /// Results of the last find, in pages of at most 100 (and a response size budget).
-    SearchResults {
-        /// Zero-based result offset; use `next_offset` from the previous response.
-        #[serde(default)]
-        offset: u32,
-        /// Maximum results (default 100, max 1000).
-        #[serde(default)]
-        limit: Option<u32>,
-    },
-    GoToResult {
-        result: u32,
-    },
+    /// Run an app action as its menu item or shortcut does.
     Invoke {
         action: Action,
     },
+    /// Type into the open command palette.
     PaletteQuery {
         query: String,
     },
+    /// Choose a visible palette row by its exact label, as clicking it does. File operations,
+    /// printing, quitting, signing, compare, paste and deleting what the user picked out are refused.
     PaletteChoose {
         label: String,
     },
-    /// Add reviewed placements with one shared colour and note, as one undoable edit.
-    AddHighlights { placements: Vec<HighlightPlacement>, color: [f32; 3], #[serde(default)] comment: String },
-    AddHighlight {
-        page: u32,
-        quads: Vec<PdfRect>,
-        comment: String,
-        color: [f32; 3],
+
+    // Batching, replay and demos.
+    /// Run up to 64 commands in order from one starting target; each step uses the target
+    /// the previous step returned. Stops at the first error or pending operation: earlier
+    /// steps stay applied and `completed` says how many. Not one undo step. `sequence`,
+    /// `once`, `open` and demos cannot be nested.
+    Sequence { steps: Vec<Command> },
+    /// Repeating the exact request returns its original response (last 64 writes).
+    Once {
+        key: String,
+        write: Box<Command>,
     },
-    EditNote {
-        id: u64,
-        comment: String,
+    /// Play a version-1 demo script in the window. See `docs/AUTOMATION.md`.
+    RunDemo {
+        script: crate::demo::Script,
     },
+    /// The playing demo's progress.
+    DemoStatus,
+    /// Stop the playing demo now.
+    CancelDemo,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -285,21 +282,6 @@ pub struct HighlightPlacement {
     /// One-based displayed sheet. Each placement makes one highlight.
     pub page: u32,
     pub quads: Vec<PdfRect>,
-}
-
-/// Create a named Kinetic tool from a built-in kind; does not select it or draw.
-#[derive(Clone, Debug, Deserialize, Serialize)]
-#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct SavePreset {
-    pub name: String,
-    #[serde(default)] pub group: String,
-    /// For example draw.rectangle, draw.pen, highlight, or measure.area.
-    pub kind: String,
-    /// Patch only the desired fields, e.g. {"style":{"stroke":[1,0,0],"fill_opacity":0}}.
-    pub settings: Option<serde_json::Value>,
-    /// Required to change an existing preset with this group and name.
-    #[serde(default)] pub replace: bool,
 }
 
 /// PDF points in unrotated user space, bottom-left origin, crop offsets included.
@@ -353,13 +335,6 @@ pub struct RenderRead {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Tool {
-    pub name: String,
-    pub group: String,
-    pub kind: String,
-    pub settings: serde_json::Value,
-}
-#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Annotation {
     pub id: String,
     /// One-based displayed page: the requested page when filtered by page,
@@ -383,7 +358,7 @@ pub struct SearchResult {
     pub before: String,
     pub after: String,
     /// The visible part of each line of the match, ready to pass to
-    /// `add_highlight` with `page`. Empty when the match is off the visible page.
+    /// `add_highlights` with `page`. Empty when the match is off the visible page.
     #[serde(default)]
     pub quads: Vec<PdfRect>,
     /// Wholly outside the visible page (crop box): nothing to highlight.
@@ -415,16 +390,8 @@ pub enum Data {
     Workspace(workspace::Reply),
     /// One entry per completed step, in order; `error` is the step that stopped the run.
     Sequence { completed: usize, results: Vec<Option<Data>>, error: Option<Error> },
-    SavedPreset { preset: markups::PresetRef, kind: String, placeable: bool },
-    PdfFindings { pins: Vec<crate::pins::Pin>, next_offset: Option<usize> },
     PageScale(page_scale::PageScale),
     ScaleVerification(page_scale::ScaleVerification),
-    Tools {
-        saved: Vec<Tool>,
-        available: Vec<Tool>,
-    },
-    /// Uses Kinetic's existing tool-file configuration schema.
-    ToolSchema(serde_json::Value),
     Text(text::TextRead),
     Render(RenderRead),
     Annotations {

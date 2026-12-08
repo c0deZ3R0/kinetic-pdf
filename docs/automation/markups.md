@@ -3,7 +3,7 @@
 Two tools cover the markups area. Both take `{"target": …, "request": {"operation": …}}`.
 
 - **`kinetic_read_markups`** (read-only): `list` and `quantities`.
-- **`kinetic_markups`** (writes): `place`, `edit`, `reshape`, `delete`, `select`,
+- **`kinetic_markups`** (writes): `place`, `edit`, `reshape`, `delete`, `select`, `copy`,
   `export_csv`, `preview`, `commit`, `discard`.
 
 The same requests run through `kinetic_control` as `{"command": "markups", "request": …}`.
@@ -12,10 +12,11 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
 
 - **Coordinates:** PDF points in unrotated user space, bottom-left origin, crop offsets
   included. `page` is the one-based displayed sheet.
-- **Ids:** measurement, shape and text-box ids look like `KPDF-…`. `delete` and `select`
-  also accept the numeric ids that `list_annotations` gives highlights and imported drawings.
+- **Ids:** measurement, shape and text-box ids look like `KPDF-…`. `edit`, `reshape`,
+  `delete`, `select` and `copy` also take the numeric ids `list_annotations` gives
+  highlights and drawings held the older way (see [Highlights and older drawings](#highlights-and-older-drawings)).
 - **Target:** writes need the latest document target and return the new one. A
-  `validate_only` batch, `list`, `quantities`, `select` and `discard` do not.
+  `validate_only` batch, `list`, `quantities`, `select`, `copy` and `discard` do not.
 - **One undo step per batch.** Every item is checked first; if any item fails, nothing
   changes and the error names each failing item (`Item 3: …`). Use `validate_only: true`
   to get a per-item report without editing.
@@ -25,9 +26,9 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
   a 64 KiB budget; follow `next_offset`. Batches take up to 200 items and 20,000 vertices
   in all; `delete` and `select` up to 500 ids. Labels up to 100,000 bytes.
 
-What this area does not cover: highlights and drawings imported from other programs are
-listed by `list_annotations` and noted with `add_highlight`/`edit_note`; pins are in
-[pins](pins.md) and layers in [layers](layers.md).
+Elsewhere: highlights and older drawings are listed by `list_annotations` and highlights
+are added from text positions with `add_highlights`; pins are in [pins](pins.md), layers in
+[layers](layers.md), and pasting in [content](content.md).
 
 ## Read markups with quantities
 
@@ -130,7 +131,7 @@ shown; it is refused if the document or active layer changed. `discard` drops it
 Fields, applied in this order: `preset` (its style, Name, description and item code; it
 must draw the same kind), `settings` (a patch in the `save_preset` settings schema, such
 as `{"style": {"stroke": [0, 0, 1], "width": 2}}`; only the fields given change, and the
-patch is validated as presets are), then `label`, `name`, `item_code`, `layer` (id or
+patch is validated as presets are), then `label`, `name`, `author`, `item_code`, `layer` (id or
 path; both layers must be visible and unlocked), `depth_m` (areas: makes a volume; `0`
 clears it) and `slope_degrees` (lengths and areas, 0 to 89; `0` clears it). Depth, slope
 and layer are refused inside `settings`; use their own fields.
@@ -148,6 +149,20 @@ its cutouts), `move` (`by` in points), `add_cutout`, `remove_cutout` (`number`, 
 and `add_marks` (counts). The result must stay on the page and pass the placement rules.
 Text boxes are moved, not redrawn.
 
+## Highlights and older drawings
+
+Highlights, and drawings held the older way (read from files that keep shapes so, or
+pasted from them), have numeric ids from `list_annotations`. They change as the Quantities
+table changes them:
+
+- **`edit`:** `label` (the note) and `author` always. A highlight's `settings` may change
+  only `style.stroke`, and only before the file holds it. A drawing this session made also
+  takes `name`, `settings` and `preset`.
+- **`reshape`:** a drawing this session made can `move` or `replace` its points. Highlights
+  follow their text: delete and place a new one.
+- **Refused:** anything the file already draws keeps its look, place and shape; those
+  changes are refused with that reason. Layer, item code, depth and slope do not apply.
+
 ## Delete
 
 ```json
@@ -164,6 +179,17 @@ Text boxes are moved, not redrawn.
 
 Picks the items out as clicking them would and, with `reveal`, scrolls to the first. Not
 a document edit; the reply lists what was picked.
+
+## Copy
+
+```json
+{"name": "kinetic_markups", "arguments": {"request": {"operation": "copy", "ids": ["KPDF-…"]}}}
+```
+
+Puts up to 500 items from one page on the clipboard, as Ctrl+C does. Put them down with
+`kinetic_content` `paste` on any page, at a point or where they were. Measurements,
+shapes and drawings this session made can be copied; highlights and drawings the file
+holds cannot. Not a document edit.
 
 ## Export the Quantities table
 

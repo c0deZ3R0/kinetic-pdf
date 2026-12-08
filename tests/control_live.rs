@@ -1,15 +1,16 @@
 //! Live MCP roundtrip - real HTTP -> bounded app queue -> egui UI -> PDF worker -> saved PDF.
 //!
 //! Also checks that positions returned by reads (text lines, search quads,
-//! annotation bounds) land back on the same text when passed to add_highlight,
+//! annotation bounds) land back on the same text when passed to add_highlights,
 //! on a rotated page whose crop box is offset from the origin, and that text
 //! beyond a crop box cutting through a line is never offered as placeable.
 //! Renders arrive as native MCP images and feed pixel anchors for markup placement.
 //! Independent checks gate setting a rotated sheet's two scales before Save As and reopen.
 //! Takeoff runs from the sheet's own fills (vectors, with what is painted on top
 //! taken away) to placed areas, their totals and a render showing them unsaved,
-//! with one write each for layers, sheets and pins. Every MCP tool the server
-//! lists is called at least once over HTTP.
+//! with one write each for layers, sheets and pins, a copy pasted elsewhere, and
+//! workspace preferences and presets. Every MCP tool the server lists is called
+//! at least once over HTTP.
 //!
 //! PATH: tests/control_live.rs
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
@@ -157,7 +158,8 @@ impl Live {
         read
     }
     fn highlight(&mut self, page: u32, quads: Vec<PdfRect>, comment: &str) -> String {
-        let added = self.call(Command::AddHighlight { page, quads, comment: comment.into(), color: [0.2, 0.8, 1.0] }, true);
+        let placements = vec![kinetic_pdf::control::HighlightPlacement { page, quads }];
+        let added = self.call(Command::AddHighlights { placements, comment: comment.into(), color: [0.2, 0.8, 1.0] }, true);
         let Some(Data::Identifiers(ids)) = added.data else {
             panic!("missing highlight id")
         };
@@ -186,7 +188,7 @@ fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
 }
 
 /// Positions from read_text and search results go straight back into
-/// add_highlight and cover exactly the text they came from; text outside the
+/// add_highlights and cover exactly the text they came from; text outside the
 /// crop box is readable but never offered as a place to highlight.
 fn positions_round_trip_into_highlights(live: &mut Live) {
     live.call(Command::GoToPage { page: 1 }, true);
@@ -394,9 +396,10 @@ fn area_data(result: &serde_json::Value) -> Data {
 }
 
 /// Takeoff from a drawing's own fills, then one write each for layers, sheets
-/// and pins, every one through its task tool; each change is undone again.
+/// and pins, a copy pasted elsewhere, and the workspace, every one through its
+/// task tool; each document change is undone again.
 fn takeoff_and_structure_over_http(live: &mut Live) {
-    use kinetic_pdf::control::{layers, pins, vectors, RenderOmission};
+    use kinetic_pdf::control::{content, layers, pins, vectors, workspace, RenderOmission};
     use serde_json::json;
     let inspected = live.rpc(json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"kinetic_inspect","arguments":{}}}));
     assert_eq!(inspected["result"]["structuredContent"]["state"]["document"], serde_json::to_value(live.app.control_state().document).unwrap());
@@ -460,12 +463,31 @@ fn takeoff_and_structure_over_http(live: &mut Live) {
     assert!(on_page.iter().any(|p| p.id == pin_ids[0] && p.name == "MCP pin"));
     assert!(on_page.iter().any(|p| p.finding.is_some()), "findings are pins too");
 
+    // Copy the area and paste it elsewhere on the page, as Ctrl+C and Ctrl+V do.
+    let copied = tool(live, "kinetic_markups", json!({"operation": "copy", "ids": ids}));
+    assert!(matches!(area_data(&copied), Data::Markups(MarkupsReply::Copied { .. })), "{copied}");
+    let pasted = tool(live, "kinetic_content", json!({"operation": "paste", "place_at": {"page": 1, "at": [300, 500]}}));
+    let Data::Content(content::Reply::Pasted { placed }) = area_data(&pasted) else { panic!("{pasted}") };
+    assert_eq!(placed.len(), 1);
+
+    // The workspace: preferences, layout and presets, none of which edit the document.
+    let before_workspace = live.app.control_state().document;
+    let preferences = tool(live, "kinetic_read_workspace", json!({"operation": "preferences"}));
+    assert!(matches!(area_data(&preferences), Data::Workspace(workspace::Reply::Preferences { .. })), "{preferences}");
+    tool(live, "kinetic_workspace", json!({"operation": "set_layout", "side_by_side": true}));
+    tool(live, "kinetic_workspace", json!({"operation": "set_layout", "side_by_side": false}));
+    tool(live, "kinetic_workspace", json!({"operation": "save_preset", "name": "Paving", "group": "Live", "kind": "measure.area", "settings": null}));
+    let renamed = tool(live, "kinetic_workspace", json!({"operation": "rename_preset", "preset": {"group": "Live", "name": "Paving"}, "group": "Takeoff"}));
+    assert!(matches!(area_data(&renamed), Data::Workspace(workspace::Reply::Renamed { .. })), "{renamed}");
+    tool(live, "kinetic_workspace", json!({"operation": "delete_preset", "preset": {"group": "Takeoff", "name": "Paving"}, "confirm": true}));
+    assert_eq!(live.app.control_state().document, before_workspace);
+
     // Local findings need the window's own opt-in, which no client can give.
     let findings = live.rpc(json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"kinetic_findings","arguments":{"action":{"operation":"list","page":1},"target":live.app.control_state().document}}}));
     assert_eq!(findings["result"]["structuredContent"]["error"]["code"], "needs_confirmation", "{findings}");
 
-    // Pin, layer and area: three steps to undo.
-    for _ in 0..3 {
+    // Paste, pin, layer and area: four steps to undo.
+    for _ in 0..4 {
         live.call(Command::Invoke { action: Action::Undo }, true);
     }
     let after = tool(live, "kinetic_read_layers", json!({"operation": "list"}));
@@ -570,14 +592,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     live.call(Command::Invoke {action: Action::Undo},true);
     assert!(!live.app.control_state().dirty);
     live.call(
-        Command::AddHighlight {
-            page: 1,
-            quads: vec![kinetic_pdf::control::PdfRect {
-                left: 70.0,
-                bottom: 715.0,
-                right: 300.0,
-                top: 735.0,
-            }],
+        Command::AddHighlights {
+            placements: vec![kinetic_pdf::control::HighlightPlacement { page: 1, quads: vec![PdfRect { left: 70.0, bottom: 715.0, right: 300.0, top: 735.0 }] }],
             comment: "MCP roundtrip".into(),
             color: [1.0, 0.9, 0.2],
         },
@@ -592,7 +608,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
         true,
     );
     for note in ["Draft note", "Verified location on the drawing"] {
-        live.call(Command::RememberPdfFinding { page: 1, point: [200.0, 400.0], label: "Legend".into(), note: note.into(), source: kinetic_pdf::pins::Source::VisualInspection }, true);
+        let remember = kinetic_pdf::control::pins::Request::Remember { page: 1, point: [200.0, 400.0], label: "Legend".into(), note: note.into(), source: kinetic_pdf::pins::Source::VisualInspection };
+        live.call(Command::Pins { request: remember }, true);
     }
     let destination = directory.path().join("output.pdf");
     use kinetic_pdf::control::page_scale::{Calibration, Dimension};
@@ -649,7 +666,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert!((unchecked.ratios.unwrap().horizontal - 1000.).abs() < 0.001);
     assert!((ratios.horizontal - 500.).abs() < 0.001 && (ratios.vertical - 50.).abs() < 0.001, "{ratios:?}");
     assert_eq!(live.app.control_state().pages, 3);
-    let Some(Data::PdfFindings { pins, next_offset: None }) = live.call(Command::ListPdfFindings { page: 1, offset: 0 }, true).data else { panic!("missing findings") };
+    let findings = kinetic_pdf::control::pins::Request::List { page: Some(1), findings_only: true, offset: 0, limit: None };
+    let Some(Data::Pins(kinetic_pdf::control::pins::Reply::Listed { pins, .. })) = live.call(Command::Pins { request: findings }, true).data else { panic!("missing findings") };
     assert_eq!(pins.len(), 1, "updates must not add duplicate context");
     assert_eq!(pins[0].finding.as_ref().unwrap().note, "Verified location on the drawing");
     // Exercise the standalone PowerShell runner against this same live MCP endpoint.

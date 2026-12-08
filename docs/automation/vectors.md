@@ -15,6 +15,10 @@ changes the PDF.
 - **Drawing order:** shapes come in painting order. A higher `order` is drawn
   over a lower one.
 
+To turn shapes into area measurements without passing points through the
+assistant, place them by id: see
+[Areas from a drawing's coloured fills](markups.md#areas-from-a-drawings-coloured-fills).
+
 The first read of a sheet happens in the background; the tool waits up to
 25 seconds. Later reads of that sheet are immediate until the file changes on
 disk (for example, after a save).

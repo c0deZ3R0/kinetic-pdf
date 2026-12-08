@@ -1,12 +1,13 @@
-//! Markup deletion and selection by id.
+//! Markup deletion, selection and copying by id.
 //!
 //! Delete removes measurements, shapes, highlights and imported drawings as one
 //! undo step, refusing anything on a hidden or locked layer. Select picks items
 //! out for the user exactly as the page and the Quantities table do, and can
-//! scroll to the first; it is not a document edit.
+//! scroll to the first; it is not a document edit. Copy puts items on the
+//! clipboard as Ctrl+C does (`copying::copied_rows`), for the content area's paste.
 //!
 //! PATH: src/app/control/markups/manage.rs
-//! CONSUMED BY: src/app/control/markups.rs (delete, select)
+//! CONSUMED BY: src/app/control/markups.rs (delete, select, copy)
 use super::*;
 use crate::control::markups::MAX_IDS;
 
@@ -57,6 +58,30 @@ impl App {
             }
         }
         Ok(Reply::Selected { ids: picked.into_iter().map(row_name).collect() })
+    }
+
+    /// Copies the items to the clipboard, refusing any a copy would leave out.
+    pub(super) fn copy_markups(&mut self, ids: Vec<String>) -> Result<Reply, Error> {
+        self.control_idle()?;
+        let rows = self.rows_of(&ids)?;
+        let session = &self.control_document()?.session;
+        let page_of = |row: RowId| match row {
+            RowId::Measure(id) => session.measures().get(id).map(|m| m.page as usize),
+            RowId::Drawing(uid) => session.markup(uid).filter(|e| !e.markup.points.is_empty()).map(|e| e.markup.page),
+            RowId::Note(_) => None,
+        };
+        let mut page = None;
+        for (&row, id) in rows.iter().zip(&ids) {
+            let Some(on) = page_of(row) else {
+                return Err(Error::new(ErrorCode::Unsupported, format!("{id} cannot be copied: highlights and drawings the file holds have no points of their own")));
+            };
+            if *page.get_or_insert(on) != on {
+                return Err(invalid(format!("{id} is on another page; copy one page's items at a time")));
+            }
+        }
+        let copied = self.copied_rows(&rows).ok_or_else(|| Error::new(ErrorCode::Failed, "Nothing could be copied from that page"))?;
+        self.hold(copied);
+        Ok(Reply::Copied { ids: rows.into_iter().map(row_name).collect() })
     }
 
     /// Scrolls the viewer so a row's item is in view.

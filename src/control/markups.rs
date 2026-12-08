@@ -2,7 +2,7 @@
 //!
 //! Plain request and reply data for one area: listing with quantities and totals,
 //! bulk placement (one undo step, with `validate_only`), bulk edits and geometry
-//! changes, deletion, selection for the user, the Quantities table and its CSV
+//! changes, deletion, selection and copying for the user, the Quantities table and its CSV
 //! export, and a single-shape preview, commit and discard. Areas can be placed
 //! straight from a drawing's vector shapes. Coordinates are PDF
 //! points in unrotated user space, bottom-left origin, crop offsets included.
@@ -100,6 +100,11 @@ pub enum Request {
         #[serde(default)]
         reveal: bool,
     },
+    /// Copy up to 500 items on one page to the clipboard, as Ctrl+C does, to put
+    /// down with `kinetic_content` `paste` on any page or at a point. Measurements,
+    /// shapes and drawings this session made can be copied; highlights and drawings
+    /// the file holds cannot. Not a document edit.
+    Copy { ids: Vec<String> },
     /// The Quantities table's rows as the panel shows them (grouped and ordered as
     /// the user has it), in pages of `limit` rows (default 100, max 500).
     Quantities {
@@ -131,7 +136,7 @@ impl Request {
         match self {
             Request::Place { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
-            Request::List { .. } | Request::Select { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
+            Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
 
@@ -241,7 +246,10 @@ pub struct Placement {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Edit {
-    /// Measurement id from `list`.
+    /// Id from `list`, or a numeric id from `list_annotations` for a highlight or a
+    /// drawing held the older way. Those take `label` (their note), `author`, and
+    /// for drawings this session made, `name`, `settings` and `preset`; a
+    /// highlight's `settings` may change only `style.stroke`.
     pub id: String,
     /// Apply this saved preset's style, name, description, item code and depth.
     #[serde(default)]
@@ -258,6 +266,9 @@ pub struct Edit {
     /// Name column.
     #[serde(default)]
     pub name: Option<String>,
+    /// Author column: whose the item is.
+    #[serde(default)]
+    pub author: Option<String>,
     /// Bill-of-quantities item code; empty clears it.
     #[serde(default)]
     pub item_code: Option<String>,
@@ -279,7 +290,8 @@ pub struct Edit {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Reshape {
-    /// Measurement id from `list`.
+    /// Id from `list`, or a numeric id from `list_annotations` for a drawing this
+    /// session made the older way, which can be moved or given new points.
     pub id: String,
     /// One-based displayed sheet showing the item; anchors are read on it.
     pub page: u32,
@@ -481,6 +493,8 @@ pub enum Reply {
     Deleted { ids: Vec<String> },
     /// The ids picked out, after skipping any on hidden or locked layers.
     Selected { ids: Vec<String> },
+    /// The ids now on the clipboard.
+    Copied { ids: Vec<String> },
     /// The batch was only checked. `valid` is true when every item passes.
     Validated { valid: bool, items: Vec<Check> },
     Quantities { rows: Vec<Row>, paging: Paging },

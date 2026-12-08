@@ -19,19 +19,21 @@ enum Exposure {
     Mapped(&'static str),
     /// Deliberately not offered to assistants, and why.
     NotExposed(&'static str),
-    /// Not offered yet: the plan section that will cover it.
+    /// Not offered yet: the plan section that will cover it. No row is planned
+    /// today; the variant stays for the next feature that cannot be exposed at once.
+    #[allow(dead_code)]
     Planned(&'static str),
 }
 
 const SIGNING: &str = "A signature asserts a person's intent; the safety gates assume a human at the dialog (plan §6)";
 const PRINT: &str = "Sends data to a device outside the app; the dialog stays manual (plan §6)";
 const QUIT: &str = "The assistant must not end the session or control its own access (plan §6)";
-const ERASE: &str = "Destroys the drawing itself; needs an explicit confirmation design first (plan §6)";
-const PRESENTATION: &str = "Presentation only: shows the user information an assistant gets from inspect and the reads";
+const PRESENTATION: &str = "Presentation only: shows the user information an assistant gets from inspect and the reads (agreed by the owner)";
+const LEFT_FOR_NOW: &str = "Left for now by the owner";
 
 /// Palette actions, by their `Debug` name.
 const ACTIONS: &[(&str, Exposure)] = &[
-    ("NewPdf", Planned("§3.4 files: new PDF")),
+    ("NewPdf", Mapped("workspace new_pdf")),
     ("Open", Mapped("open")),
     ("Save", Mapped("save")),
     ("SaveAs", Mapped("save_as")),
@@ -41,7 +43,7 @@ const ACTIONS: &[(&str, Exposure)] = &[
     ("ZoomOut", Mapped("invoke zoom_out, set_zoom")),
     ("FitWidth", Mapped("invoke fit_width")),
     ("FitPage", Mapped("invoke fit_page")),
-    ("ShrinkWide", Planned("§3.4 preferences: layout modes")),
+    ("ShrinkWide", Mapped("workspace set_layout shrink_wide")),
     ("GoToPage", Mapped("go_to_page, invoke go_to")),
     ("FirstPage", Mapped("invoke first_page")),
     ("LastPage", Mapped("invoke last_page")),
@@ -55,24 +57,24 @@ const ACTIONS: &[(&str, Exposure)] = &[
     ("PickAll", Mapped("markups list with page, then markups select")),
     ("DeletePicked", Mapped("markups delete")),
     ("Details", Mapped("invoke details")),
-    ("KeptTools", Mapped("invoke tools, list_tools")),
+    ("KeptTools", Mapped("invoke tools, workspace list_tools")),
     ("Scale", Mapped("get_page_scale, verify_page_scale, set_page_scale, set_unverified_page_scale")),
     ("Quantities", Mapped("invoke quantities, markups quantities")),
     ("About", NotExposed(PRESENTATION)),
-    ("Settings", Planned("§3.4 preferences: units, precision and author (assistant access itself is §6)")),
+    ("Settings", Mapped("workspace preferences, set_preferences (assistant access itself is not exposed, plan §6)")),
     ("WhatsNew", NotExposed(PRESENTATION)),
     ("Select", Mapped("invoke select")),
-    ("Highlighter", Mapped("add_highlights, markups place with kind highlight")),
+    ("Highlighter", Mapped("add_highlights, markups place with kind highlight; markups edit for notes")),
     ("Text(false)", Mapped("markups place with kind text.box")),
     ("Text(true)", Mapped("markups place with kind text.callout")),
-    ("Compare", Planned("§3.4 files: start and leave compare")),
-    ("Area(Clip)", Planned("§2 clip and copy: copy a region as an image")),
-    ("Area(Cut)", NotExposed(ERASE)),
-    ("Area(Erase)", NotExposed(ERASE)),
-    ("Paste", Planned("§2 clip and copy: copy and paste markups")),
-    ("PasteInPlace", Planned("§2 clip and copy: copy and paste markups")),
+    ("Compare", NotExposed(LEFT_FOR_NOW)),
+    ("Area(Clip)", Mapped("content clip (with image for a PNG)")),
+    ("Area(Cut)", Mapped("content cut")),
+    ("Area(Erase)", Mapped("content erase")),
+    ("Paste", Mapped("content paste with at")),
+    ("PasteInPlace", Mapped("content paste without at")),
     ("Quit", NotExposed(QUIT)),
-    ("SideBySide", Planned("§3.4 preferences: layout modes")),
+    ("SideBySide", Mapped("workspace set_layout side_by_side")),
     ("Pin", Mapped("pins place")),
     ("Pins", Mapped("pins list")),
     ("Signatures", NotExposed(SIGNING)),
@@ -97,23 +99,23 @@ const ACTIONS: &[(&str, Exposure)] = &[
 /// `session::Command` variants, by name.
 const SESSION_COMMANDS: &[(&str, Exposure)] = &[
     ("SetPageLabels", Mapped("sheets set_label")),
-    ("SetPins", Mapped("pins place, update, remove; remember_pdf_finding")),
+    ("SetPins", Mapped("pins place, update, remove, remember")),
     ("MovePin", Mapped("pins update with point")),
     ("AddHighlights", Mapped("add_highlights, markups place with kind highlight")),
-    ("AddMarkup", Planned("§2 clip and copy: pasting drawings held the older way")),
-    ("EditNote", Mapped("edit_note")),
-    ("SetAuthor", Planned("§3.1 edit many: the author of highlights and older drawings")),
+    ("AddMarkup", Mapped("content paste of drawings copied with markups copy")),
+    ("EditNote", Mapped("markups edit label on a highlight or older drawing")),
+    ("SetAuthor", Mapped("markups edit author")),
     ("Remove", Mapped("markups delete with a numeric id")),
-    ("Restyle", Planned("§3.1 edit many: style of drawings held the older way")),
+    ("Restyle", Mapped("markups edit name, settings or preset on a drawing this session made")),
     ("SetScales", Mapped("set_page_scale, set_unverified_page_scale")),
     ("SetLayers", Mapped("layers create, update, move, delete")),
     ("AddMeasure", Mapped("markups place, commit; pins place")),
     ("ChangeMeasure", Mapped("markups edit, reshape; layers delete refiles")),
     ("RemoveMeasure", Mapped("markups delete")),
     ("Batch", Mapped("every bulk write, as one undo step")),
-    ("MoveMarkup", Planned("§3.1 geometry: moving drawings held the older way")),
-    ("Reshape", Planned("§3.1 geometry: reshaping drawings held the older way")),
-    ("Erase", NotExposed(ERASE)),
+    ("MoveMarkup", Mapped("markups reshape move on a drawing this session made")),
+    ("Reshape", Mapped("markups reshape replace on a drawing this session made")),
+    ("Erase", Mapped("content erase, cut")),
 ];
 
 #[cfg(test)]

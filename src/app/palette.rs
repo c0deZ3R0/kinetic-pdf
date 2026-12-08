@@ -16,6 +16,11 @@
 //! CONSUMED BY: app toolbar, palette and shortcuts; signature protection disables
 //! mutating actions without disabling viewing, search, print or compare.
 //! Signatures identity actions remain available without an open document.
+//! Assistant control can choose a row by its label (`choose_palette_label`), minus
+//! the actions it keeps for the user.
+//!
+//! PATH: src/app/palette.rs
+//! CONSUMED BY: the app frame (Ctrl+Shift+P, Ctrl+K), src/app/control.rs (palette_choose)
 
 use super::tools::{SavedTool, ToolKey, ToolSettings};
 pub(super) use super::actions::Action;
@@ -436,13 +441,19 @@ impl App {
         }
     }
 
-    pub(super) fn choose_palette_label(&mut self, label: &str) -> Result<(), String> {
+    /// Runs the row labelled `label`, as clicking it does, unless `allowed` refuses
+    /// its action: assistant control keeps file writes, printing and quitting to
+    /// their own commands or the user.
+    pub(super) fn choose_palette_label(&mut self, label: &str, allowed: impl Fn(Action) -> bool) -> Result<(), String> {
         if !self.palette.open { return Err("Palette is closed".into()); }
         let rows = self.palette_rows();
         let found: Vec<_> = rows.iter().filter(|r| r.label == label).collect();
         if found.len() != 1 { return Err("Choose an exact, unambiguous palette row label".into()); }
         let row = found[0];
         if !row.enabled { return Err("Action is unavailable".into()); }
+        if matches!(row.choice, Choice::Action(action) if !allowed(action)) {
+            return Err("That action is not available to assistants here; use its own command, or ask the user".into());
+        }
         let choice = row.choice;
         self.palette.hide();
         self.run_palette_choice(choice);

@@ -1,7 +1,7 @@
 //! Positioned reads - read_text, search_results and list_annotations.
 //!
 //! Answers the read commands that return geometry. Text boxes and search quads
-//! are clipped to the page's exact visible box and are valid `add_highlight`
+//! are clipped to the page's exact visible box and are valid `add_highlights`
 //! input; annotation bounds are geometry extents. Work is bounded: filters and
 //! paging run before response objects are built, and each response has an
 //! item, box and byte budget (`crate::control::text`). Runs on the UI thread;
@@ -214,7 +214,7 @@ mod tests {
         }
     }
     fn highlight(app: &mut App, page: u32, quads: Vec<PdfRect>) -> String {
-        match run(app, C::AddHighlight { page, quads, comment: String::new(), color: [1.0, 1.0, 0.0] }).unwrap().data {
+        match run(app, C::AddHighlights { placements: vec![api::HighlightPlacement { page, quads }], comment: String::new(), color: [1.0, 1.0, 0.0] }).unwrap().data {
             Some(api::Data::Identifiers(ids)) => ids[0].clone(),
             other => panic!("expected an id, got {other:?}"),
         }
@@ -236,7 +236,7 @@ mod tests {
             assert_eq!(read.page_bounds, Some(text::rect(CROP)));
             let texts: Vec<_> = read.lines.iter().map(|l| l.text.as_str()).collect();
             assert_eq!(texts, ["GRID C", "EDGE", "GONE"]);
-            assert_eq!(read.lines[1].bounds.unwrap().right, 570.0, "clamped so add_highlight accepts it");
+            assert_eq!(read.lines[1].bounds.unwrap().right, 570.0, "clamped so add_highlights accepts it");
             assert!(read.lines[2].off_page && read.lines[2].bounds.is_none(), "off-page text is readable but not placeable");
             let word = read.lines[0].words.as_ref().unwrap()[1].bounds.unwrap();
             for (quad, expected) in [(read.lines[0].bounds.unwrap(), "GRID C"), (read.lines[1].bounds.unwrap(), "EDGE"), (word, "C")] {

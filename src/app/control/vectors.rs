@@ -208,7 +208,7 @@ fn subtract_colours(options: &OutlineOptions) -> std::result::Result<Vec<Colour>
 }
 
 /// Why an outline failed, and what to do about it.
-fn outline_error(why: CleanError, combining: bool) -> String {
+pub(super) fn outline_error(why: CleanError, combining: bool) -> String {
     match why {
         CleanError::TooManyPoints if combining => format!(
             "More than {} fills painted on top or {} points to combine; limit subtract_colours or outline fewer shapes at once",

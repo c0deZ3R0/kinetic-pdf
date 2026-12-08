@@ -74,10 +74,7 @@ impl App {
 
     /// A saved preset by group and name.
     pub(super) fn saved_preset(&self, preset: &PresetRef) -> Result<&crate::app::tools::SavedTool, Error> {
-        (0..self.tools.saved_count())
-            .filter_map(|at| self.tools.saved_tool(at))
-            .find(|saved| saved.name == preset.name && saved.group == preset.group)
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Saved preset not found; check its group and name with list_tools"))
+        Ok(self.tools.saved_tool(self.preset_at(preset)?).unwrap())
     }
 
     /// An anchor in PDF terms on `sheet`: render pixels converted through their

@@ -10,6 +10,13 @@
 //! had on paper, and what it measures comes from the sheet it lands on.
 //!
 //! The Clip tool makes one of these too: a clip, placed where it was lifted.
+//! Automation copies markups by id (`copied_rows`) and puts what's copied down
+//! at a point it names (`put_down`).
+//!
+//! PATH: src/app/copying.rs
+//! CONSUMED BY: the app's keys (Ctrl+C, Ctrl+V), the Clip and Cut tools
+//! (src/app/clip.rs), page content control (src/app/control/content.rs), markups
+//! control (src/app/control/markups/manage.rs)
 
 use serde::{Deserialize, Serialize};
 
@@ -227,17 +234,26 @@ impl App {
     /// those saved are drawn by the page, and have no points of their own to
     /// copy. Says whether anything was.
     pub(super) fn copy_picked(&mut self) -> bool {
-        let picked = self.picked_rows();
-        let Some(doc) = self.doc.as_ref() else { return false };
+        let Some(copied) = self.copied_rows(&self.picked_rows()) else { return false };
+        let count = copied.items.len();
+        self.hold(copied);
+        self.toast(if count == 1 { "Copied".to_owned() } else { format!("Copied {count}") });
+        true
+    }
+
+    /// What copying `picked` takes: those on the page the first of them is on
+    /// that have points of their own. `None` when that is nothing.
+    pub(super) fn copied_rows(&self, picked: &[RowId]) -> Option<Copied> {
+        let doc = self.doc.as_ref()?;
         let page_of = |row: &RowId| match *row {
             RowId::Measure(id) => doc.session.measures().get(id).map(|m| m.page as usize),
             RowId::Drawing(uid) => doc.session.markup(uid).map(|e| e.markup.page),
             RowId::Note(_) => None,
         };
-        let Some(page) = picked.iter().find_map(page_of) else { return false };
-        let Some(space) = doc.first_sheet_showing(page).and_then(|sheet| SheetSpace::of(doc, sheet)) else { return false };
+        let page = picked.iter().find_map(page_of)?;
+        let space = doc.first_sheet_showing(page).and_then(|sheet| SheetSpace::of(doc, sheet))?;
         let mut items = Vec::new();
-        for row in &picked {
+        for row in picked {
             match *row {
                 RowId::Measure(id) => {
                     let Some(markup) = doc.session.measures().get(id).filter(|m| m.page as usize == page) else { continue };
@@ -257,12 +273,9 @@ impl App {
             }
         }
         if items.is_empty() {
-            return false;
+            return None;
         }
-        let count = items.len();
-        self.hold(Copied { sheet: [space.across, space.down], items });
-        self.toast(if count == 1 { "Copied".to_owned() } else { format!("Copied {count}") });
-        true
+        Some(Copied { sheet: [space.across, space.down], items })
     }
 
     /// Puts down what's on the clipboard, as new markups picked out
@@ -270,24 +283,41 @@ impl App {
     /// of the sheet in view -- or `in_place`, where it was on the sheet it
     /// came from, as far across and down that sheet as it was.
     pub(super) fn paste(&mut self, in_place: bool) {
-        let Some(copied) = clipboard::read().and_then(|bytes| Copied::from_bytes(&bytes)).or_else(|| self.copying.held.clone()) else {
+        let Some(copied) = self.clipboard_contents() else {
             self.toast("Nothing to paste: copy or clip something first.".to_owned());
             return;
         };
-        let Some([left, top, right, bottom]) = copied.bounds() else { return };
         let pointer = self.ctx.pointer_latest_pos().and_then(|pos| self.page_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(&sheet, _)| (sheet, pos)));
         let sheet = pointer.map_or(self.current_page, |(sheet, _)| sheet);
         let Some(doc) = self.doc.as_ref() else { return };
-        let (Some(page), Some(space), Some(&rect)) = (doc.sheet_page(sheet), SheetSpace::of(doc, sheet), self.page_rects.get(&sheet)) else { return };
-        let middle = [(left + right) / 2.0, (top + bottom) / 2.0];
+        let (Some(space), Some(&rect)) = (SheetSpace::of(doc, sheet), self.page_rects.get(&sheet)) else { return };
         let to = match (in_place, pointer) {
-            (true, _) => [middle[0] / copied.sheet[0].max(1.0) * space.across, middle[1] / copied.sheet[1].max(1.0) * space.down],
-            (false, Some((_, pos))) => [(pos.x - rect.min.x) / rect.width() * space.across, (pos.y - rect.min.y) / rect.height() * space.down],
+            (true, _) => None,
+            (false, Some((_, pos))) => Some([(pos.x - rect.min.x) / rect.width() * space.across, (pos.y - rect.min.y) / rect.height() * space.down]),
             (false, None) => {
                 let seen = rect.intersect(self.viewer_rect).center();
-                [(seen.x - rect.min.x) / rect.width() * space.across, (seen.y - rect.min.y) / rect.height() * space.down]
+                Some([(seen.x - rect.min.x) / rect.width() * space.across, (seen.y - rect.min.y) / rect.height() * space.down])
             }
         };
+        self.put_down(copied, sheet, to);
+    }
+
+    /// What a paste would put down: the clipboard's markups, or those copied
+    /// here last if the clipboard can't be read.
+    pub(super) fn clipboard_contents(&self) -> Option<Copied> {
+        clipboard::read().and_then(|bytes| Copied::from_bytes(&bytes)).or_else(|| self.copying.held.clone())
+    }
+
+    /// Puts `copied` down on sheet `sheet` as new markups picked out
+    /// together, its middle at `to` (points across and down the sheet as
+    /// seen), or with `None` where it was on the sheet it came from, as far
+    /// across and down. Gives the new rows; none if `sheet` can't take them.
+    pub(super) fn put_down(&mut self, copied: Copied, sheet: usize, to: Option<[f32; 2]>) -> Vec<RowId> {
+        let Some([left, top, right, bottom]) = copied.bounds() else { return Vec::new() };
+        let Some(doc) = self.doc.as_ref() else { return Vec::new() };
+        let (Some(page), Some(space)) = (doc.sheet_page(sheet), SheetSpace::of(doc, sheet)) else { return Vec::new() };
+        let middle = [(left + right) / 2.0, (top + bottom) / 2.0];
+        let to = to.unwrap_or([middle[0] / copied.sheet[0].max(1.0) * space.across, middle[1] / copied.sheet[1].max(1.0) * space.down]);
         let place = |[x, y]: [f32; 2]| space.user([x - middle[0] + to[0], y - middle[1] + to[1]]);
 
         let author = self.author_name();
@@ -333,12 +363,19 @@ impl App {
                 }
             }
         }
-        let Some(doc) = self.doc.as_mut() else { return };
+        let Some(doc) = self.doc.as_mut() else { return Vec::new() };
         let drawn = doc.session.apply(Command::Batch(commands));
         let rows: Vec<RowId> = measures.into_iter().map(RowId::Measure).chain(drawn.into_iter().map(RowId::Drawing)).collect();
         self.take_up_select();
         self.pick(&rows);
         self.want_measurements();
+        rows
+    }
+
+    /// Points across and down sheet `sheet` as seen, of `point` in the user
+    /// space of the page it shows: where `put_down` takes a middle.
+    pub(super) fn seen_on(&self, sheet: usize, point: (f32, f32)) -> Option<[f32; 2]> {
+        SheetSpace::of(self.doc.as_ref()?, sheet).map(|space| space.seen(point))
     }
 }
 
@@ -378,7 +415,12 @@ mod clipboard {
 
     pub(super) fn write(bytes: &[u8]) -> bool {
         let format = format();
-        if format == 0 || !open() {
+        // With no window of ours in front -- a clip lifted after the user
+        // moved to another program, automation, a test -- the clipboard would
+        // be emptied for nobody and not written: what someone else copied
+        // stays, and the copy held here is pasted instead.
+        // SAFETY: no pointers.
+        if format == 0 || unsafe { GetActiveWindow() }.is_null() || !open() {
             return false;
         }
         // SAFETY: the memory is ours until SetClipboardData takes it, is

@@ -1,12 +1,15 @@
 //! Adapter to the existing saved-tool configuration, without a second settings model.
 //!
+//! Lists, saves and takes up tools and presets for the workspace area, and patches
+//! settings for it and for markup restyling, so both accept exactly the same fields.
+//!
 //! PATH: src/app/control/tools.rs
-//! CONSUMED BY: control dispatch and the MCP preset workflow.
+//! CONSUMED BY: src/app/control/workspace.rs, src/app/control/markups/edit.rs
 use super::super::tools::{ToolKey, ToolSettings};
 use super::*;
 
 impl App {
-    pub(super) fn control_tools(&self) -> api::Data {
+    pub(super) fn control_tools(&self) -> api::workspace::Reply {
         let available = actions::Action::catalog()
             .into_iter()
             .filter_map(|action| {
@@ -19,7 +22,7 @@ impl App {
                     _ => return None,
                 };
                 ToolKey::from_stored(&key.stored())?;
-                Some(api::Tool {
+                Some(api::workspace::Tool {
                     name: action.label(),
                     group: String::new(),
                     kind: key.stored(),
@@ -29,14 +32,14 @@ impl App {
             .collect();
         let saved = (0..self.tools.saved_count())
             .filter_map(|at| self.tools.saved_tool(at))
-            .map(|tool| api::Tool {
+            .map(|tool| api::workspace::Tool {
                 name: tool.name.clone(),
                 group: tool.group.clone(),
                 kind: tool.key.clone(),
                 settings: serde_json::to_value(&tool.settings).unwrap(),
             })
             .collect();
-        api::Data::Tools { saved, available }
+        api::workspace::Reply::Tools { saved, available }
     }
 
     pub(super) fn control_configure_tool(
@@ -85,18 +88,8 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn control_select_saved(
-        &mut self,
-        name: &str,
-        group: &str,
-    ) -> std::result::Result<(), Error> {
-        let at = (0..self.tools.saved_count())
-            .find(|&at| {
-                self.tools
-                    .saved_tool(at)
-                    .is_some_and(|t| t.name == name && t.group == group)
-            })
-            .ok_or_else(|| Error::new(ErrorCode::NotFound, "Saved tool name/group not found"))?;
+    pub(super) fn control_select_saved(&mut self, preset: &api::markups::PresetRef) -> std::result::Result<(), Error> {
+        let at = self.preset_at(preset)?;
         if self.tools.saved_tool(at).and_then(|t| t.key()).is_none() {
             return Err(Error::new(
                 ErrorCode::Unsupported,
