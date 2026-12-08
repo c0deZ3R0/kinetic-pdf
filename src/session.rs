@@ -279,6 +279,9 @@ pub struct Session {
     erased: Vec<Markup>,
     /// Parts of pages' drawing erased since the last save, in order.
     erasures: Vec<Erasure>,
+    /// Per-page invalidation of captured pixels, even if an erasure is undone
+    /// before the next control request. Geometry anchors do not use this.
+    erasure_versions: HashMap<usize, u64>,
 }
 
 /// Where an annotation sorts: by page, then file position, new ones last.
@@ -805,7 +808,7 @@ impl Session {
             Command::Erase(erasure) => {
                 let usable = erasure.region.len() >= 3;
                 if usable {
-                    self.erasures.push(erasure.clone());
+                    self.push_erasure(erasure.clone());
                 }
                 (usable.then(|| Step::Erased(Box::new(erasure))), Vec::new())
             }
@@ -914,7 +917,7 @@ impl Session {
             Step::Measured { id, after, .. } => {
                 self.set_measure_by(*id, after.as_deref().cloned());
             }
-            Step::Erased(erasure) => self.erasures.push((**erasure).clone()),
+            Step::Erased(erasure) => self.push_erasure((**erasure).clone()),
             Step::Batch(steps) => steps.iter().for_each(|step| self.step_forward(step)),
             Step::Moved { uid, by } => {
                 self.shift(*uid, *by);
@@ -1030,6 +1033,20 @@ impl Session {
 
     pub fn can_edit(&self) -> bool { !self.editing_blocked && !self.signature_read_only }
 
+    fn push_erasure(&mut self, erasure: Erasure) {
+        *self.erasure_versions.entry(erasure.page).or_default() += 1;
+        self.erasures.push(erasure);
+    }
+
+    pub(crate) fn render_erasure_version(&self, page: usize) -> u64 {
+        self.erasure_versions.get(&page).copied().unwrap_or(0)
+    }
+
+    /// Rendering saved pixels would reveal content hidden by a live erasure.
+    pub(crate) fn has_render_erasure(&self, page: usize) -> bool {
+        self.erasures.iter().any(|e| e.page == page)
+    }
+
     /// A read-only delta for an off-screen image. Only highlight edits are
     /// cloned; the remaining differences are reported as categories.
     pub(crate) fn render_changes(&self, page: usize, author: String) -> (Changes, Vec<crate::control::RenderOmission>) {
@@ -1084,7 +1101,7 @@ impl Session {
         let pins = self.pins.iter().filter(|p| p.page == page).ne(self.file_pins.iter().filter(|p| p.page == page));
         let label = self.page_labels.get(page).and_then(Option::as_ref) != self.file_page_labels.get(page).and_then(Option::as_ref);
         let omissions = [
-            (markups, O::Markups), (measurements, O::Measurements), (self.erasures.iter().any(|e| e.page == page), O::Erasures),
+            (markups, O::Markups), (measurements, O::Measurements),
             (scales, O::Scales), (layers, O::Layers), (visibility, O::LayerVisibility), (pins, O::Pins), (label, O::PageLabel), (notes, O::AnnotationNotes),
         ].into_iter().filter_map(|(changed, kind)| changed.then_some(kind)).collect();
         (changes, omissions)

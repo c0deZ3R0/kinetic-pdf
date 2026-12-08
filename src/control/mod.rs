@@ -90,6 +90,7 @@ pub enum Command {
     },
     /// Render a displayed sheet or detail as a PNG, with exact pixel transforms.
     /// The image shows saved appearances and live highlights, not viewer overlays.
+    /// Sheets with unsaved erasures cannot be rendered.
     RenderPage {
         page: u32,
         /// Unrotated PDF points, as in read_text. Omit both regions for the whole page.
@@ -272,7 +273,6 @@ pub struct RenderRegion {
 pub enum RenderOmission {
     Markups,
     Measurements,
-    Erasures,
     Scales,
     Layers,
     LayerVisibility,

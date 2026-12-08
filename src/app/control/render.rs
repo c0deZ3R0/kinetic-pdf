@@ -1,4 +1,5 @@
 //! Assistant render control - bounds work, image delivery and pixel anchors.
+//! Pending erasures prevent new images and invalidate retained image bytes.
 //!
 //! PATH: src/app/control/render.rs
 //! CONSUMED BY: control dispatch and experiment preview; PDF work stays on the worker.
@@ -12,6 +13,10 @@ use std::{collections::VecDeque, sync::atomic::AtomicBool, time::Instant};
 const TRANSFORMS: usize = 64;
 const ANCHOR_TTL: Duration = Duration::from_secs(600);
 const IMAGE_TTL: Duration = Duration::from_secs(30);
+
+fn erased() -> Error {
+    Error::new(ErrorCode::Unavailable, "An erasure prevents delivering this image. Render again once the sheet has no unsaved erasures")
+}
 
 /// Per-window binding. The instance is implicit: only the issuing Control can
 /// look up this ID. Ordinary Session edits don't affect a sheet's transform.
@@ -36,6 +41,7 @@ struct PendingRender {
     binding: SheetRevision,
     target: DocumentTarget,
     omissions: Vec<RenderOmission>,
+    erasure_version: u64,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -63,6 +69,7 @@ pub(super) struct Completed {
     pub(super) metadata: RenderRead,
     pub(super) png: Arc<[u8]>,
     binding: SheetRevision,
+    erasure_version: u64,
     created: Instant,
 }
 
@@ -116,6 +123,8 @@ impl App {
         };
         let doc = self.control_document()?;
         let sheet = doc.arrange.sheets()[position];
+        if doc.session.has_render_erasure(sheet.page()) { return Err(erased()); }
+        let erasure_version = doc.session.render_erasure_version(sheet.page());
         let file = doc.snapshot.file();
         let binding = SheetRevision { generation: doc.generation, file, arrangement: doc.arrange.revision(), position, sheet };
         let blank = if doc.in_file(sheet.page()) { None } else {
@@ -126,7 +135,7 @@ impl App {
         self.control.operation_slot()?;
         let operation = self.control.begin(Wait::Render, binding.generation);
         let cancelled = Arc::new(AtomicBool::new(false));
-        self.control.renders.pending = Some(PendingRender { id: operation.id, binding, target, omissions, cancelled: cancelled.clone() });
+        self.control.renders.pending = Some(PendingRender { id: operation.id, binding, target, omissions, erasure_version, cancelled: cancelled.clone() });
         let job = AssistantRender { id: operation.id, generation: binding.generation, file, page: sheet.page(), turns: sheet.turns(), blank, region, dpi, highlights, cancelled };
         if self.tx.send(Request::AssistantRender(Box::new(job))).is_err() {
             let error = Error::new(ErrorCode::Unavailable, "The PDF worker has stopped");
@@ -139,9 +148,20 @@ impl App {
 
     pub(super) fn refresh_renders(&mut self) {
         let current = |b: SheetRevision| self.doc.as_ref().is_some_and(|doc| b.matches(doc, self.generation));
+        let page_erased = |b: SheetRevision, captured| self.doc.as_ref().is_some_and(|doc| doc.session.render_erasure_version(b.sheet.page()) != captured);
         let renders = &mut self.control.renders;
-        if renders.latest.as_ref().is_some_and(|r| r.created.elapsed() >= IMAGE_TTL || !current(r.binding)) {
-            renders.latest = None;
+        if let Some(ready) = &renders.latest {
+            if current(ready.binding) && page_erased(ready.binding, ready.erasure_version) {
+                // Do not hand out previously rendered pixels on a later poll.
+                // The transform contains no pixels and can still be reused.
+                if let Some(op) = self.control.operations.iter_mut().find(|p| p.operation.id == ready.id) {
+                    op.operation.status = OperationStatus::Failed;
+                    op.operation.error = Some(erased());
+                }
+                renders.latest = None;
+            } else if ready.created.elapsed() >= IMAGE_TTL || !current(ready.binding) {
+                renders.latest = None;
+            }
         }
         // All retained transforms belong to one arrangement/file revision.
         if renders.anchors.back().is_some_and(|a| !current(a.binding)) {
@@ -149,7 +169,9 @@ impl App {
         }
         if let Some(p) = &renders.pending {
             let active = self.control.operations.iter().find(|op| op.operation.id == p.id && op.operation.status == OperationStatus::Pending);
-            if let Some(op) = active.filter(|_| current(p.binding)) {
+            if current(p.binding) && page_erased(p.binding, p.erasure_version) {
+                self.control.cancel_render(erased());
+            } else if let Some(op) = active.filter(|_| current(p.binding)) {
                 // Request the expiry frame even if a native call never replies.
                 self.ctx.request_repaint_after(operations::OPERATION_TIMEOUT.saturating_sub(op.started.elapsed()));
             } else {
@@ -179,7 +201,7 @@ impl App {
         let renders = &mut self.control.renders;
         if renders.anchors.len() == TRANSFORMS { renders.anchors.pop_front(); }
         renders.anchors.push_back(Anchor { id: render_id, binding, plan, created });
-        renders.latest = Some(Completed { id, metadata, png: image.png, binding, created });
+        renders.latest = Some(Completed { id, metadata, png: image.png, binding, erasure_version: pending.erasure_version, created });
         if let Some(op) = self.control.operations.iter_mut().find(|p| p.operation.id == id) {
             op.operation.status = OperationStatus::Complete;
         }
@@ -331,7 +353,6 @@ mod tests {
         doc.session.apply(Command::SetPageLabels(vec![Some("changed".into()), None, None]));
         let measure = markup_model::Markup::new(0, markup_model::MarkupKind::Length, markup_model::Geometry::Line { a: markup_model::Pt::new(80., 80.), b: markup_model::Pt::new(140., 80.) });
         doc.session.apply(Command::AddMeasure(Box::new(measure)));
-        doc.session.apply(Command::Erase(crate::domain::Erasure { page: 0, region: vec![[80., 80.], [90., 80.], [90., 90.]], layer: None }));
         let render = call(&mut app, command(1)).unwrap().operation.unwrap();
         let Request::AssistantRender(job) = rx.try_recv().unwrap() else { panic!("missing render job") };
         assert_eq!(job.highlights.adds.len(), 1);
@@ -340,7 +361,42 @@ mod tests {
         app.receive_assistant_render(render.id, Ok(image(g)));
         let ready = call(&mut app, api::Command::PollOperation { id: render.id }).unwrap();
         let Some(api::Data::Render(data)) = ready.data else { panic!("missing render metadata") };
-        assert_eq!(data.unsaved_not_shown, [RenderOmission::Measurements, RenderOmission::Erasures, RenderOmission::PageLabel]);
+        assert_eq!(data.unsaved_not_shown, [RenderOmission::Measurements, RenderOmission::PageLabel]);
         assert!(ready.state.dirty && ready.state.can_undo);
+    }
+
+    #[test]
+    fn erasures_refuse_new_renders_and_invalidate_retained_or_in_flight_pixels() {
+        let (mut app, rx, g) = setup();
+        let (old, read) = finish(&mut app, &rx, g);
+        // Another render has started while the earlier PNG is still retained.
+        let active = call(&mut app, command(1)).unwrap().operation.unwrap().id;
+        let Request::AssistantRender(job) = rx.try_recv().unwrap() else { panic!("missing render job") };
+        let erase = |page| Command::Erase(crate::domain::Erasure {
+            page, region: vec![[80., 80.], [90., 80.], [90., 90.]], layer: Some((42, 0)),
+        });
+        app.doc.as_mut().unwrap().session.apply(erase(1));
+        assert!(call(&mut app, api::Command::PollOperation { id: old }).unwrap().image_png.is_some(), "another page doesn't invalidate the image");
+        app.doc.as_mut().unwrap().session.apply(erase(0));
+        assert_eq!(call(&mut app, command(1)).unwrap_err().code, ErrorCode::Unavailable);
+        assert!(rx.try_recv().is_err(), "refusal schedules no render or save");
+        for id in [old, active] {
+            let poll = call(&mut app, api::Command::PollOperation { id }).unwrap();
+            assert!(poll.data.is_none() && poll.image_png.is_none());
+            assert_eq!(poll.operation.unwrap().error.unwrap().code, ErrorCode::Unavailable);
+        }
+        assert!(job.cancelled.load(Ordering::Relaxed));
+        app.receive_assistant_render(active, Ok(image(g)));
+        assert!(app.control.renders.latest.is_none());
+        assert!(app.render_anchor(&read.render_id, 0).is_ok(), "transform contains no erased pixels");
+        assert!(app.doc.as_mut().unwrap().session.undo());
+        assert!(call(&mut app, api::Command::PollOperation { id: old }).unwrap().image_png.is_none(), "undo doesn't restore the retained PNG");
+        let (after_undo, _) = finish(&mut app, &rx, g);
+        // A transient erasure between polls also invalidates captured pixels.
+        app.doc.as_mut().unwrap().session.apply(erase(0));
+        assert!(app.doc.as_mut().unwrap().session.undo());
+        let poll = call(&mut app, api::Command::PollOperation { id: after_undo }).unwrap();
+        assert!(poll.image_png.is_none());
+        assert_eq!(poll.operation.unwrap().error.unwrap().code, ErrorCode::Unavailable);
     }
 }
