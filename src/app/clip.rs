@@ -204,6 +204,7 @@ pub(super) struct Then {
     /// The sheet to put it down on, and its middle there as seen (`put_down`):
     /// `None` for where it came from.
     pub(super) place: Option<(usize, Option<[f32; 2]>)>,
+    pub(super) corners: Option<[markup_model::Pt; 4]>,
 }
 
 /// What came of a lift automation started: the size of the piece, in points,
@@ -383,10 +384,11 @@ impl App {
         // leaves the page, which markups and other programs' stamps don't.
         let clipping = tool == AreaTool::Clip;
         let overlays = if clipping { overlays(doc, page) } else { Vec::new() };
-        let capture = Capture { page, to_clip, size, outline, annotations: clipping, erased, layer_erased, only_layer: layer, overlays, reply };
+        let blank = (!doc.in_file(page)).then_some(g);
+        let capture = Capture { page: if blank.is_some() { 0 } else { page }, to_clip, size, outline, annotations: clipping, erased, layer_erased, only_layer: layer, overlays, reply };
         // The thread reading the pages has the file parsed already; with no
         // GPU there's none, so parse the same immutable revision off thread.
-        let capture = match doc.render.reader.as_ref() {
+        let capture = match doc.render.reader.as_ref().filter(|_| blank.is_none()) {
             Some(reader) => reader.capture(capture).err(),
             None => Some(capture),
         };
@@ -394,7 +396,10 @@ impl App {
             let snapshot = doc.snapshot.clone();
             let ctx = self.ctx.clone();
             let run = move || {
-                let parsed = lopdf::Document::load_mem(snapshot.bytes()).map_err(|e| e.to_string());
+                let parsed = match blank {
+                    Some(g) => Ok(crate::annots::blank_sheet(g)),
+                    None => lopdf::Document::load_mem(snapshot.bytes()).map_err(|e| e.to_string()),
+                };
                 capture.run(parsed.as_ref().map_err(Clone::clone));
                 ctx.request_repaint();
             };
@@ -428,7 +433,7 @@ impl App {
         };
         let result = self.check_lift_completion(&then).and_then(|()| {
             let rows = if let Some((sheet, at)) = then.place {
-                let rows = self.put_down(copied.clone(), sheet, at);
+                let rows = self.put_down_with_corners(copied.clone(), sheet, at, then.corners);
                 if rows.is_empty() {
                     return Err("Nothing could be placed on that sheet".to_owned());
                 }

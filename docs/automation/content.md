@@ -79,6 +79,12 @@ are two undo steps, as with the tool: the placing, then the erase.
   as `render_page` with `include_unsaved` draws it, so "copy this detail as an
   image" is one call.
 
+### Align an editable detail
+
+For a 1:100 detail on a 1:300 plan, use `place_at: {"page": 2, "source_point": [160,260], "at": [2000,3000], "scale": 0.3333333333333333}`. Each point is in its own page's unrotated PDF space, not relative to the crop box. The scale multiplies paper lengths, not page calibration. The source is unchanged. With a reference point, PDF axes are preserved even if the two sheets are displayed at different rotations. Without one, placement remains centred as displayed. These optional fields apply only to `clip`, not `cut` or `paste`.
+
+Check `clip_scale`, bounds and optional vertices via `kinetic_read_markups`; inspect the destination region with `include_unsaved: true` (including newly inserted sheets). The `clip` tool's `image` shows the **source** region, not the destination. To resize an existing clip without replacing its ID, use `kinetic_markups` → `reshape` with `change: {"type":"set_scale","scale":0.5,"about":[2000,3000]}`. This sets an absolute size about the destination point. `move` still takes a relative offset.
+
 ## Paste: `paste`
 
 ```json

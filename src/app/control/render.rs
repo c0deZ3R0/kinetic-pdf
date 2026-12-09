@@ -164,9 +164,25 @@ impl App {
             Some(doc.geometry.get(sheet.page()).copied().flatten().ok_or_else(|| invalid("The inserted sheet has no page geometry"))?)
         };
         let (mut changes, mut omissions) = doc.session.render_changes(sheet.page(), self.author.clone());
-        // A blank sheet has no page in the file to write markups onto yet.
-        if include_unsaved && blank.is_none() {
+        if include_unsaved {
             changes = unsaved_on(doc.session.changes(self.author.clone()), sheet.page());
+            if blank.is_some() {
+                // The worker writes just this inserted sheet to page zero of a temporary PDF.
+                for add in &mut changes.adds { add.page = 0; }
+                for markup in &mut changes.markups { markup.page = 0; }
+                for measure in &mut changes.measures.written { measure.page = 0; }
+                changes.measures.removed.clear(); // no existing annotations on the synthetic page
+                if let Some(s) = &mut changes.scales {
+                    let mut store = crate::domain::ScaleStore::default();
+                    for scale in s.scales.scales() { store.set_scale(scale.clone()); }
+                    for mut viewport in s.scales.viewports(sheet.page() as u32).to_vec() {
+                        viewport.page = 0;
+                        store.set_viewport(viewport);
+                    }
+                    s.scales = store;
+                    s.pages.fill(0);
+                }
+            }
             omissions.retain(|omitted| STILL_OMITTED.contains(omitted));
         }
         let target = self.control_state().document.unwrap();

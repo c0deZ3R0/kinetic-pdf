@@ -260,6 +260,7 @@ impl App {
                 bounds: entry.extent().map(text::extent),
                 quantities: Quantities::default(),
                 problem: None,
+                clip_scale: None,
                 depth_m: None,
                 slope_degrees: None,
                 vertices: None,
@@ -267,6 +268,9 @@ impl App {
             match entry {
                 Entry::Measure(m, measured) => {
                     (item.quantities, item.problem) = measured_values(measured);
+                    item.clip_scale = m.extras.clip.as_ref().and_then(|art| match &m.geometry {
+                        Geometry::Polygon { pts, .. } => art.placement(pts).map(|a| a[0].hypot(a[1])), _ => None,
+                    });
                     item.id = m.id.to_nm();
                     item.item_code = m.meta.item_code.clone();
                     item.author = m.meta.author.clone();

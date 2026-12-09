@@ -91,6 +91,7 @@ pub enum Region {
 /// Where to put a piece down.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[derive(Default)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceAt {
     /// One-based displayed page.
@@ -99,6 +100,12 @@ pub struct PlaceAt {
     /// the same place on a sheet the same size, as Ctrl+Shift+V does.
     #[serde(default)]
     pub at: Option<[f32; 2]>,
+    /// Clip only: source-page PDF point to map to `at`, preserving PDF-axis orientation.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub source_point: Option<[f32; 2]>,
+    /// Clip only: positive uniform multiplier of original paper dimensions (default 1).
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub scale: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

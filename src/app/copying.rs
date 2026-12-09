@@ -318,6 +318,11 @@ impl App {
     /// seen), or with `None` where it was on the sheet it came from, as far
     /// across and down. Gives the new rows; none if `sheet` can't take them.
     pub(super) fn put_down(&mut self, copied: Copied, sheet: usize, to: Option<[f32; 2]>) -> Vec<RowId> {
+        self.put_down_with_corners(copied, sheet, to, None)
+    }
+
+    /// For a single transformed assistant clip the four corners are already in destination PDF space.
+    pub(super) fn put_down_with_corners(&mut self, copied: Copied, sheet: usize, to: Option<[f32; 2]>, clip_corners: Option<[Pt; 4]>) -> Vec<RowId> {
         let Some([left, top, right, bottom]) = copied.bounds() else { return Vec::new() };
         let Some(doc) = self.doc.as_ref() else { return Vec::new() };
         let (Some(page), Some(space)) = (doc.sheet_page(sheet), SheetSpace::of(doc, sheet)) else { return Vec::new() };
@@ -332,10 +337,13 @@ impl App {
         for item in copied.items {
             match item {
                 Item::Measure(mut markup) => {
-                    markup.for_each_place_mut(|p| {
+                    if let Some(corners) = clip_corners {
+                        debug_assert_eq!(markup.kind, MeasureKind::Clip);
+                        markup.geometry = Geometry::Polygon { pts: corners.to_vec(), holes: Vec::new() };
+                    } else { markup.for_each_place_mut(|p| {
                         let (x, y) = place([p.x as f32, p.y as f32]);
                         *p = Pt::new(f64::from(x), f64::from(y));
-                    });
+                    }); }
                     // A new markup of the sheet it lands on, measured by its
                     // scale.
                     markup.id = MarkupId::new();

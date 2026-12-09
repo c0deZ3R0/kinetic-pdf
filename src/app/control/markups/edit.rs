@@ -205,7 +205,7 @@ impl App {
         check_batch(items.len(), MAX_BATCH)?;
         let vertices = |item: &Reshape| match &item.change {
             GeometryChange::Replace { anchor } | GeometryChange::AddCutout { anchor } | GeometryChange::AddMarks { anchor } => anchor.vertex_count(),
-            GeometryChange::Move { .. } | GeometryChange::RemoveCutout { .. } => 0,
+            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::RemoveCutout { .. } => 0,
         };
         if items.iter().map(vertices).sum::<usize>() > MAX_VERTICES {
             return Err(invalid(format!("A batch may have at most {MAX_VERTICES} vertices; split it")));
@@ -252,6 +252,15 @@ impl App {
             GeometryChange::Replace { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
                 replace_points(&mut m, &resolved.points)?;
+            }
+            GeometryChange::SetScale { scale, about } => {
+                let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &mut m.geometry) else { return Err(invalid("set_scale requires an editable clip")); };
+                if !scale.is_finite() || *scale <= 0.0 || !about.iter().all(|p| p.is_finite()) { return Err(invalid("Expected a finite positive scale and finite about point")); }
+                let a = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;
+                let ratio = scale / a[0].hypot(a[1]);
+                let pivot = Pt::new(about[0], about[1]);
+                for p in pts.iter_mut() { *p = pivot + (*p - pivot) * ratio; }
+                if (pts[1]-pts[0]).len()==0.0 || (pts[3]-pts[0]).len()==0.0 { return Err(invalid("Scale collapses the clip")); }
             }
             GeometryChange::Move { by } => {
                 if !by.iter().all(|n| n.is_finite()) {

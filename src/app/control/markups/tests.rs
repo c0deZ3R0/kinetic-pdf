@@ -528,7 +528,7 @@ fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_pag
     let Reply::Copied { ids: copied } = run(&mut app, Request::Copy { ids: ids[..2].to_vec() }).unwrap() else { panic!() };
     assert_eq!(copied, ids[..2]);
     assert_eq!(measures(&app), 3, "copying is not an edit");
-    let paste = Content::Paste { place_at: PlaceAt { page: 2, at: Some([300.0, 300.0]) } };
+    let paste = Content::Paste { place_at: PlaceAt { page: 2, at: Some([300.0, 300.0]), ..Default::default() } };
     run_ok(&mut app, api::Command::Content { request: paste });
     let on_page_two = app.doc.as_ref().unwrap().session.measures().iter().filter(|(m, _)| m.page == 1).count();
     assert_eq!(on_page_two, 3, "both copies land on the second page");

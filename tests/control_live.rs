@@ -17,6 +17,8 @@
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
 #![cfg(all(windows, feature = "mcp"))]
 mod common;
+#[path = "control_live/clips.rs"]
+mod clips;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eframe::{egui, App as _};
 use kinetic_pdf::{
@@ -601,6 +603,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     };
     let initialized = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"roundtrip-test","version":"1"}}}));
     assert!(initialized["result"]["protocolVersion"].is_string());
+    clips::roundtrip(&mut live, directory.path());
     let windows = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_list_windows","arguments":{}}}));
     assert_eq!(windows["result"]["structuredContent"]["windows"][0]["window_id"], live.app.control_state().instance);
     let opened = live.call(

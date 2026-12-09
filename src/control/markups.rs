@@ -323,6 +323,8 @@ pub enum GeometryChange {
     Replace { anchor: Anchor },
     /// Move the whole item by this offset in PDF points. It must stay on the page.
     Move { by: [f32; 2] },
+    /// Clip only: set absolute uniform paper scale, holding this destination PDF point fixed.
+    SetScale { scale: f64, about: [f64; 2] },
     /// Areas and volumes: cut this outline (3 or more points) out of the area.
     AddCutout { anchor: Anchor },
     /// Areas and volumes: remove cutout `number` (one-based, as listed).
@@ -417,6 +419,9 @@ pub struct Item {
     /// example a self-crossing outline). Absent when it measures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Current clip width divided by its original paper width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_scale: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

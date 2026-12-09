@@ -47,6 +47,33 @@ fn checked_region(region: Region) -> std::result::Result<Checked, Error> {
     }
 }
 
+/// Destination PDF corners in clip-art order (displayed bottom-left first).
+fn clip_corners(src: crate::domain::PageGeometry, dst: crate::domain::PageGeometry, r: api::PdfRect, p: &PlaceAt) -> std::result::Result<[markup_model::Pt; 4], Error> {
+    let scale = p.scale.unwrap_or(1.0);
+    if !scale.is_finite() || scale <= 0.0 { return Err(invalid("scale must be positive and finite")); }
+    if p.source_point.is_some() && p.at.is_none() { return Err(invalid("source_point requires a destination at")); }
+    let a = src.to_view(r.left,r.bottom); let b = src.to_view(r.right,r.top);
+    let (l,t,h,v)=(a.0.min(b.0),a.1.min(b.1),a.0.max(b.0),a.1.max(b.1));
+    let middle=((l+h)*0.5,(t+v)*0.5);
+    let dim=|g: crate::domain::PageGeometry| if g.rotation%2==1 {(g.bounds.height(),g.bounds.width())}else{(g.bounds.width(),g.bounds.height())};
+    let (sw,sh)=dim(src); let (dw,dh)=dim(dst);
+    let at=p.at.map(|[x,y]| dst.to_view(x,y)).unwrap_or(middle);
+    let corners=[(l,v),(h,v),(h,t),(l,t)].map(|(x,y)| {
+        let (px,py)=if let (Some([sx,sy]),Some([dx,dy]))=(p.source_point,p.at) {
+            let (u,v)=src.from_view(x,y);
+            (dx as f64+(u as f64-sx as f64)*scale,dy as f64+(v as f64-sy as f64)*scale)
+        } else {
+            let (u,v)=dst.from_view(at.0+((x-middle.0)*sw/dw) * scale as f32, at.1+((y-middle.1)*sh/dh) * scale as f32);
+            (u as f64,v as f64)
+        };
+        markup_model::Pt::new(px,py)
+    });
+    if corners.iter().any(|p| !dst.bounds.contains(p.x as f32,p.y as f32)) || (corners[0]-corners[1]).len()==0.0 || (corners[0]-corners[3]).len()==0.0 {
+        return Err(invalid("Scaled clip must have finite, nonzero dimensions and fit on the destination page"));
+    }
+    Ok(corners)
+}
+
 fn too_small() -> Error {
     invalid("The region is narrower than 2 points across or down the sheet as it's shown")
 }
@@ -106,7 +133,15 @@ impl App {
         }
         let sheet = if cuts { self.drawn_sheet(page)? } else { self.content_sheet(page)? };
         let region = checked_region(region)?;
-        let place = place_at.map(|place| self.placement(&place)).transpose()?;
+        let place = place_at.as_ref().map(|place| self.placement(place)).transpose()?;
+        let mut corners = None;
+        if let (Some(p), Some((destination, _))) = (&place_at, place) {
+            if p.scale.is_some() || p.source_point.is_some() {
+                if cuts { return Err(invalid("source_point and scale require clip, not cut")); }
+                let doc = self.control_document()?;
+                corners = Some(clip_corners(doc.sheet_geometry(sheet).unwrap(), doc.sheet_geometry(destination).unwrap(), region.bounds, p)?);
+            }
+        }
         if self.is_lifting() {
             return Err(Error::new(ErrorCode::Busy, "A clip or cut is still being lifted; ask its status, then retry"));
         }
@@ -127,7 +162,7 @@ impl App {
         // A cut advanced the target by erasing; bind the continuation to the
         // resulting revision, not the pre-cut request or a future focused sheet.
         let target = self.control_state().document.expect("started a lift with an open document");
-        self.clipping.then = Some(Then { lift, place, target, admission: self.control.admission.clone() });
+        self.clipping.then = Some(Then { lift, place, corners, target, admission: self.control.admission.clone() });
         self.ctx.request_repaint();
         Ok(Reply::Lifting { lift, erased: cuts, render })
     }
@@ -159,6 +194,7 @@ impl App {
 
     fn paste_at(&mut self, place_at: PlaceAt) -> std::result::Result<Reply, Error> {
         self.control_editable()?;
+        if place_at.scale.is_some() || place_at.source_point.is_some() { return Err(invalid("source_point and scale require clip, not paste")); }
         let (sheet, at) = self.placement(&place_at)?;
         let copied = self.clipboard_contents().ok_or_else(|| Error::new(ErrorCode::NotFound, "Nothing to paste: cut or clip something first"))?;
         let rows = self.put_down(copied, sheet, at);
@@ -230,6 +266,37 @@ mod tests {
         let response = app.execute_control(api::Request { command: api::Command::Content { request }, target })?;
         let Some(api::Data::Content(reply)) = response.data else { panic!("no content reply") };
         Ok(reply)
+    }
+
+    #[test]
+    fn two_landmarks_map_in_pdf_space_for_all_sheet_rotations() {
+        use crate::domain::{PdfBox, PageGeometry};
+        let r = api::PdfRect { left:100., bottom:200., right:700., top:500. };
+        let p = PlaceAt { page:2, at:Some([2000.,3000.]), source_point:Some([160.,260.]), scale:Some(1./3.) };
+        for rotation in 0..4 {
+            let src = PageGeometry { rotation, bounds:PdfBox{left:36.,bottom:30.,right:810.,top:780.} };
+            for turn in 0..4 {
+                let dst = PageGeometry { rotation:turn, bounds:PdfBox{left:45.,bottom:25.,right:3600.,top:4000.} };
+                let c = clip_corners(src,dst,r,&p).unwrap();
+                let a = src.to_view(r.left,r.bottom); let b=src.to_view(r.right,r.top);
+                for (x,want) in [(160.,2000.),(460.,2100.)] {
+                    let (h,v)=src.to_view(x,260.);
+                    let pos=c[0]+(c[1]-c[0])*((h-a.0.min(b.0))/(a.0-b.0).abs()) as f64+(c[3]-c[0])*((a.1.max(b.1)-v)/(a.1-b.1).abs()) as f64;
+                    assert!((pos.x-want).abs()<0.1 && (pos.y-3000.).abs()<0.1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_clip_transforms_do_not_start_a_lift_or_erase() {
+        let mut s=setup(); let before=s.app.control_state().document;
+        for (factor, at) in [(Some(0.),Some([150.,150.])),(Some(-1.),Some([150.,150.])),(Some(f64::INFINITY),Some([150.,150.])),(None,None)] {
+            let place_at=Some(PlaceAt{page:1,at,source_point:Some([100.,100.]),scale:factor});
+            for req in [Request::Clip{page:1,region:square(),place_at:place_at.clone(),image:true},Request::Cut{page:1,region:square(),place_at}] {
+                assert!(run(&mut s.app,req).is_err()); assert!(!s.app.is_lifting()); assert_eq!(s.app.control_state().document,before);
+            }
+        }
     }
 
     fn square() -> Region {
@@ -322,7 +389,7 @@ mod tests {
     }
 
     fn start_placing_clip(s: &mut Setup) -> u64 {
-        let place_at = Some(PlaceAt { page: 1, at: None });
+        let place_at = Some(PlaceAt { page: 1, ..Default::default() });
         let Reply::Lifting { lift, .. } = run(&mut s.app, Request::Clip { page: 1, region: square(), place_at, image: false }).unwrap() else { panic!() };
         lift
     }
@@ -360,7 +427,7 @@ mod tests {
     #[test]
     fn undoing_a_cut_before_its_placement_does_not_leave_a_copy() {
         let mut s = setup();
-        let place_at = Some(PlaceAt { page: 1, at: None });
+        let place_at = Some(PlaceAt { page: 1, ..Default::default() });
         let Reply::Lifting { lift, .. } = run(&mut s.app, Request::Cut { page: 1, region: square(), place_at }).unwrap() else { panic!() };
         assert!(s.app.doc.as_mut().unwrap().session.undo());
         refused_lift(&mut s, lift);
@@ -380,7 +447,7 @@ mod tests {
         let mut s = setup();
         let active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let client = s.app.control_client().scoped(active.clone());
-        let place_at = Some(PlaceAt { page: 1, at: None });
+        let place_at = Some(PlaceAt { page: 1, ..Default::default() });
         let request = Request::Clip { page: 1, region: square(), place_at, image: false };
         let command = api::Command::Content { request };
         let ticket = client.submit(api::Request { command, target: s.app.control_state().document }, Duration::from_secs(10)).unwrap();
@@ -404,7 +471,7 @@ mod tests {
         let url = server.url().to_owned();
         s.app.control.server = Some(server);
         let secret = profile.bearer().unwrap();
-        let place_at = Some(PlaceAt { page: 1, at: None });
+        let place_at = Some(PlaceAt { page: 1, ..Default::default() });
         let request = api::Request { target: state.document, command: api::Command::Content { request: Request::Cut { page: 1, region: square(), place_at } } };
         let call = std::thread::spawn(move || {
             let body = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kinetic_control","arguments":request}});
@@ -445,7 +512,7 @@ mod tests {
     #[test]
     fn a_cut_erases_lifts_and_puts_the_piece_down_elsewhere() {
         let mut s = setup();
-        let place_at = Some(PlaceAt { page: 1, at: Some([400.0, 300.0]) });
+        let place_at = Some(PlaceAt { page: 1, at: Some([400.0, 300.0]), ..Default::default() });
         let Reply::Lifting { lift, erased: true, render: None } = run(&mut s.app, Request::Cut { page: 1, region: square(), place_at }).unwrap() else { panic!() };
         assert_eq!(s.app.doc.as_ref().unwrap().session.erasures().len(), 1, "erased at once");
         let again = run(&mut s.app, Request::Cut { page: 1, region: square(), place_at: None });
@@ -482,7 +549,7 @@ mod tests {
         assert!(s.app.doc.as_ref().unwrap().session.erasures().is_empty());
 
         // The piece stays to paste, where it came from.
-        let Reply::Pasted { placed } = run(&mut s.app, Request::Paste { place_at: PlaceAt { page: 1, at: None } }).unwrap() else { panic!() };
+        let Reply::Pasted { placed } = run(&mut s.app, Request::Paste { place_at: PlaceAt { page: 1, ..Default::default() } }).unwrap() else { panic!() };
         assert_eq!(placed.len(), 1);
         assert!(s.app.control_state().dirty);
         assert!(s.app.doc.as_mut().unwrap().session.undo());
