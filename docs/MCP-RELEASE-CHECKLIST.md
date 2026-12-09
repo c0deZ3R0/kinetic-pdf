@@ -1,5 +1,7 @@
 # Windows manual release check: area tools and Assistant access
 
+Before the manual pass, run `cargo test --workspace --locked` locally from a **non-elevated** Windows terminal. This includes the live broker scenarios omitted on the hosted runner; a green hosted CI run is not a desktop MCP test result.
+
 Use disposable Windows accounts, a trusted local MCP client and two **saved, editable test PDFs** with different page counts. Never use a working document or production credential. Run the Store and standalone release candidates side by side, non-elevated, in the same Windows session. Call the standalone window **A** and the Store window **B**. Record build/client versions and pass, fail or not run per step; omit tokens, paths and document content.
 
 1. **Clip and paste.** In A, draw a markup across a recognizable part of the page drawing. Choose **Clip** (`C`), drag a box across both and wait for **Clipped**. Nothing should disappear. Move the pointer to a clear spot on the sheet and press **Ctrl+V**: one movable clip showing *both* drawing and markup should appear there. **Ctrl+Z** removes only that paste. **Fail:** anything at the source changes, the markup is missing from the clip, or Undo removes the original.
