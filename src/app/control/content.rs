@@ -10,20 +10,22 @@
 //!
 //! PATH: src/app/control/content.rs
 //! CONSUMED BY: src/app/control.rs dispatch
+pub(super) mod rotation;
 use super::*;
 use super::markups::row_name;
+use markup_model::Pt;
 use crate::app::clip::{AreaTool, Lift, Then};
 use api::content::{LiftStatus, PlaceAt, Region, Reply, Request, MAX_OUTLINE_POINTS};
 
 /// A region checked, in the user space of the page: its corners, and
 /// whether they're an outline rather than a box's opposite corners.
-struct Checked {
-    points: Vec<(f32, f32)>,
-    outline: bool,
-    bounds: api::PdfRect,
+pub(super) struct Checked {
+    pub(super) points: Vec<(f32, f32)>,
+    pub(super) outline: bool,
+    pub(super) bounds: api::PdfRect,
 }
 
-fn checked_region(region: Region) -> std::result::Result<Checked, Error> {
+pub(super) fn checked_region(region: Region) -> std::result::Result<Checked, Error> {
     match region {
         Region::Rect(rect) => {
             let r = checked_rect(rect)?;
@@ -48,26 +50,42 @@ fn checked_region(region: Region) -> std::result::Result<Checked, Error> {
 }
 
 /// Destination PDF corners in clip-art order (displayed bottom-left first).
-fn clip_corners(src: crate::domain::PageGeometry, dst: crate::domain::PageGeometry, r: api::PdfRect, p: &PlaceAt) -> std::result::Result<[markup_model::Pt; 4], Error> {
+pub(super) fn clip_corners(src: crate::domain::PageGeometry, dst: crate::domain::PageGeometry, r: api::PdfRect, p: &PlaceAt) -> std::result::Result<[markup_model::Pt; 4], Error> {
     let scale = p.scale.unwrap_or(1.0);
     if !scale.is_finite() || scale <= 0.0 { return Err(invalid("scale must be positive and finite")); }
     if p.source_point.is_some() && p.at.is_none() { return Err(invalid("source_point requires a destination at")); }
-    let a = src.to_view(r.left,r.bottom); let b = src.to_view(r.right,r.top);
-    let (l,t,h,v)=(a.0.min(b.0),a.1.min(b.1),a.0.max(b.0),a.1.max(b.1));
-    let middle=((l+h)*0.5,(t+v)*0.5);
-    let dim=|g: crate::domain::PageGeometry| if g.rotation%2==1 {(g.bounds.height(),g.bounds.width())}else{(g.bounds.width(),g.bounds.height())};
-    let (sw,sh)=dim(src); let (dw,dh)=dim(dst);
-    let at=p.at.map(|[x,y]| dst.to_view(x,y)).unwrap_or(middle);
-    let corners=[(l,v),(h,v),(h,t),(l,t)].map(|(x,y)| {
-        let (px,py)=if let (Some([sx,sy]),Some([dx,dy]))=(p.source_point,p.at) {
-            let (u,v)=src.from_view(x,y);
-            (dx as f64+(u as f64-sx as f64)*scale,dy as f64+(v as f64-sy as f64)*scale)
+    let turn = rotation::Rotation::new(p.rotation_degrees.unwrap_or(0.0))?;
+    if p.at.iter().chain(&p.source_point).flatten().any(|v| !v.is_finite()) {
+        return Err(invalid("at and source_point must be finite PDF points"));
+    }
+    let (left, top, right, bottom) = src.box_to_view(&checked_rect(r)?);
+    let middle = ((left + right) * 0.5, (top + bottom) * 0.5);
+    let dimensions = |g: PageGeometry| match g.rotation % 2 {
+        0 => (g.bounds.width(), g.bounds.height()),
+        _ => (g.bounds.height(), g.bounds.width()),
+    };
+    let (sw, sh) = dimensions(src);
+    let (dw, dh) = dimensions(dst);
+    let at = p.at.map(|[x, y]| dst.to_view(x, y)).unwrap_or(middle);
+    let [dx, dy] = p.at.unwrap_or_else(|| dst.from_view(at.0, at.1).into());
+    let pivot = Pt::new(dx.into(), dy.into());
+    let corners = [(left, bottom), (right, bottom), (right, top), (left, top)].map(|(x, y)| {
+        if let Some([sx, sy]) = p.source_point {
+            let (u, v) = src.from_view(x, y);
+            let offset = Pt::new(f64::from(u) - f64::from(sx), f64::from(v) - f64::from(sy));
+            pivot + turn.vector(offset * scale)
         } else {
-            let (u,v)=dst.from_view(at.0+((x-middle.0)*sw/dw) * scale as f32, at.1+((y-middle.1)*sh/dh) * scale as f32);
-            (u as f64,v as f64)
-        };
-        markup_model::Pt::new(px,py)
+            // Preserve the displayed paper offsets first, including the legacy
+            // relative centre when `at` is omitted. Turn only in destination PDF space.
+            let (u, v) = dst.from_view(
+                at.0 + ((x - middle.0) * sw / dw) * scale as f32,
+                at.1 + ((y - middle.1) * sh / dh) * scale as f32,
+            );
+            let unturned = Pt::new(u.into(), v.into());
+            if p.rotation_degrees.is_none() { unturned } else { pivot + turn.vector(unturned - pivot) }
+        }
     });
+    if p.rotation_degrees.is_some() { rotation::check_corners(&corners)?; }
     if corners.iter().any(|p| !dst.bounds.contains(p.x as f32,p.y as f32)) || (corners[0]-corners[1]).len()==0.0 || (corners[0]-corners[3]).len()==0.0 {
         return Err(invalid("Scaled clip must have finite, nonzero dimensions and fit on the destination page"));
     }
@@ -79,19 +97,21 @@ fn too_small() -> Error {
 }
 
 impl App {
-    pub(super) fn control_content(&mut self, request: Request) -> std::result::Result<api::Data, Error> {
+    pub(super) fn control_content(&mut self, request: Request) -> std::result::Result<(Option<api::Data>, Option<api::Operation>), Error> {
         let reply = match request {
             Request::Erase { page, region } => self.erase_region(page, region)?,
             Request::Cut { page, region, place_at } => self.lift_region(AreaTool::Cut, page, region, place_at, false)?,
             Request::Clip { page, region, place_at, image } => self.lift_region(AreaTool::Clip, page, region, place_at, image)?,
             Request::Paste { place_at } => self.paste_at(place_at)?,
+            Request::PlaceBatch { items } => return Ok((None, Some(self.start_clip_batch(items)?))),
+            Request::CancelBatch { id } => { self.cancel_clip_batch(id)?; Reply::BatchCancelled }
             Request::Status { lift } => self.lift_status(lift)?,
         };
-        Ok(api::Data::Content(reply))
+        Ok((Some(api::Data::Content(reply)), None))
     }
 
     /// Displayed page `page` (from 1) as a sheet, once its geometry is known.
-    fn content_sheet(&self, page: u32) -> std::result::Result<usize, Error> {
+    pub(super) fn content_sheet(&self, page: u32) -> std::result::Result<usize, Error> {
         let sheet = self.control_page(page)?;
         if self.control_document()?.sheet_geometry(sheet).is_none() {
             return Err(Error::new(ErrorCode::Busy, "Page geometry is loading; read this page and retry"));
@@ -136,8 +156,8 @@ impl App {
         let place = place_at.as_ref().map(|place| self.placement(place)).transpose()?;
         let mut corners = None;
         if let (Some(p), Some((destination, _))) = (&place_at, place) {
-            if p.scale.is_some() || p.source_point.is_some() {
-                if cuts { return Err(invalid("source_point and scale require clip, not cut")); }
+            if p.scale.is_some() || p.source_point.is_some() || p.rotation_degrees.is_some() {
+                if cuts { return Err(invalid("source_point, scale and rotation_degrees require clip, not cut")); }
                 let doc = self.control_document()?;
                 corners = Some(clip_corners(doc.sheet_geometry(sheet).unwrap(), doc.sheet_geometry(destination).unwrap(), region.bounds, p)?);
             }
@@ -194,7 +214,7 @@ impl App {
 
     fn paste_at(&mut self, place_at: PlaceAt) -> std::result::Result<Reply, Error> {
         self.control_editable()?;
-        if place_at.scale.is_some() || place_at.source_point.is_some() { return Err(invalid("source_point and scale require clip, not paste")); }
+        if place_at.scale.is_some() || place_at.source_point.is_some() || place_at.rotation_degrees.is_some() { return Err(invalid("source_point, scale and rotation_degrees require clip, not paste")); }
         let (sheet, at) = self.placement(&place_at)?;
         let copied = self.clipboard_contents().ok_or_else(|| Error::new(ErrorCode::NotFound, "Nothing to paste: cut or clip something first"))?;
         let rows = self.put_down(copied, sheet, at);
@@ -222,6 +242,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     mod ui;
+    mod rotation_cases;
     use super::*;
     use crate::app::tests::app_with_a_document;
     use gpu_lines::lopdf::{dictionary, Document, Object, Stream};
@@ -272,7 +293,7 @@ mod tests {
     fn two_landmarks_map_in_pdf_space_for_all_sheet_rotations() {
         use crate::domain::{PdfBox, PageGeometry};
         let r = api::PdfRect { left:100., bottom:200., right:700., top:500. };
-        let p = PlaceAt { page:2, at:Some([2000.,3000.]), source_point:Some([160.,260.]), scale:Some(1./3.) };
+        let p = PlaceAt { page:2, at:Some([2000.,3000.]), source_point:Some([160.,260.]), scale:Some(1./3.), ..Default::default() };
         for rotation in 0..4 {
             let src = PageGeometry { rotation, bounds:PdfBox{left:36.,bottom:30.,right:810.,top:780.} };
             for turn in 0..4 {
@@ -292,7 +313,7 @@ mod tests {
     fn invalid_clip_transforms_do_not_start_a_lift_or_erase() {
         let mut s=setup(); let before=s.app.control_state().document;
         for (factor, at) in [(Some(0.),Some([150.,150.])),(Some(-1.),Some([150.,150.])),(Some(f64::INFINITY),Some([150.,150.])),(None,None)] {
-            let place_at=Some(PlaceAt{page:1,at,source_point:Some([100.,100.]),scale:factor});
+            let place_at=Some(PlaceAt{page:1,at,source_point:Some([100.,100.]),scale:factor,..Default::default()});
             for req in [Request::Clip{page:1,region:square(),place_at:place_at.clone(),image:true},Request::Cut{page:1,region:square(),place_at}] {
                 assert!(run(&mut s.app,req).is_err()); assert!(!s.app.is_lifting()); assert_eq!(s.app.control_state().document,before);
             }

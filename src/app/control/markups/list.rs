@@ -261,6 +261,7 @@ impl App {
                 quantities: Quantities::default(),
                 problem: None,
                 clip_scale: None,
+                clip_rotation_degrees: None,
                 depth_m: None,
                 slope_degrees: None,
                 vertices: None,
@@ -268,9 +269,12 @@ impl App {
             match entry {
                 Entry::Measure(m, measured) => {
                     (item.quantities, item.problem) = measured_values(measured);
-                    item.clip_scale = m.extras.clip.as_ref().and_then(|art| match &m.geometry {
-                        Geometry::Polygon { pts, .. } => art.placement(pts).map(|a| a[0].hypot(a[1])), _ => None,
-                    });
+                    if let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &m.geometry) {
+                        if let Some(matrix) = art.placement(pts) {
+                            item.clip_scale = Some(matrix[0].hypot(matrix[1]));
+                            item.clip_rotation_degrees = super::super::content::rotation::orientation(matrix);
+                        }
+                    }
                     item.id = m.id.to_nm();
                     item.item_code = m.meta.item_code.clone();
                     item.author = m.meta.author.clone();

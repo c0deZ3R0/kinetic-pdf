@@ -14,6 +14,7 @@
 pub mod layers;
 pub mod markups;
 pub mod content;
+pub mod content_batch;
 pub mod pins;
 pub mod workspace;
 pub mod sheets;

@@ -81,9 +81,13 @@ are two undo steps, as with the tool: the placing, then the erase.
 
 ### Align an editable detail
 
-For a 1:100 detail on a 1:300 plan, use `place_at: {"page": 2, "source_point": [160,260], "at": [2000,3000], "scale": 0.3333333333333333}`. Each point is in its own page's unrotated PDF space, not relative to the crop box. The scale multiplies paper lengths, not page calibration. The source is unchanged. With a reference point, PDF axes are preserved even if the two sheets are displayed at different rotations. Without one, placement remains centred as displayed. These optional fields apply only to `clip`, not `cut` or `paste`.
+For a 1:100 detail on a 1:300 plan, use `place_at: {"page": 2, "source_point": [160,260], "at": [2000,3000], "scale": 0.3333333333333333}`. Each point is in its own page's unrotated PDF space, not relative to the crop box. The scale multiplies paper lengths, not page calibration. The source is unchanged. Add `rotation_degrees` to `clip.place_at` to turn the placed drawing counterclockwise in **destination PDF coordinates**, not screen pixels. With `source_point`, Kinetic subtracts that source landmark, uniformly scales and rotates the offset, then adds `at`. For example, at scale 0.5 and +90°, a point 100 pt to the right of the source landmark lands 50 pt above `at`. With no landmark, zero preserves the source's *displayed* orientation on the destination; rotation is around the placed centre. Omit `at` to retain the existing relative-centre convention. `source_point`, `scale` and `rotation_degrees` apply only to `clip`, not `cut` or `paste`.
 
 Check `clip_scale`, bounds and optional vertices via `kinetic_read_markups`; inspect the destination region with `include_unsaved: true` (including newly inserted sheets). The `clip` tool's `image` shows the **source** region, not the destination. To resize an existing clip without replacing its ID, use `kinetic_markups` → `reshape` with `change: {"type":"set_scale","scale":0.5,"about":[2000,3000]}`. This sets an absolute size about the destination point. `move` still takes a relative offset.
+
+To orient an existing clip, use `change: {"type":"set_rotation","degrees":30,"about":[2000,3000]}`. Unlike placement's relative turn, this is an **absolute** angle from destination PDF +x to the clip art's own right-hand direction. `clip_rotation_degrees` in list readback is that angle in `[0,360)`, calculated from the corners. The art was captured as displayed: with source sheet rotation 90° clockwise, landmark placement at +30° reads back as 120°; without a landmark, the baseline instead follows the destination sheet rotation. Repeating `set_rotation` doesn't add another turn. The pivot is in destination PDF points and need not be the centre. A transform taking any corner off the visible page is refused.
+
+For several placements with one undo and no clipboard change, see [atomic clip batches](content-batch.md).
 
 ## Paste: `paste`
 

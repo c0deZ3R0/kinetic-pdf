@@ -36,7 +36,7 @@ pub(super) fn tools() -> Vec<Tool> {
     let schema = serde_json::from_value(schemars::schema_for!(Call).to_value()).expect("object schema");
     let tool = Tool::new(
         NAME,
-        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. Each is an ordinary undoable edit, saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved.",
+        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. place_batch captures up to 16 regions from one initial document state, then places them together as one undo step without changing the clipboard. Poll the returned operation or cancel_batch while pending. Edits are saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved.",
         Arc::new(schema),
     );
     vec![tool.annotate(ToolAnnotations::new().destructive(true))]

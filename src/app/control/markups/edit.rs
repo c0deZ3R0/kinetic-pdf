@@ -3,7 +3,7 @@
 //! Edits change what a measurement is called and priced as, its style (a saved
 //! preset or a settings patch validated as presets are), layer, depth and slope, as
 //! the details panel does. Depth follows the Quantities table's rule. Reshapes
-//! replace points, move, add or remove cutouts and add count marks, checked with
+//! move items, scale/rotate editable clips, replace points, change cutouts or add count marks, checked with
 //! the same rules as placement (`place::check_shape`). Highlights and drawings
 //! held the older way go through `older`. Every item in a batch is checked before
 //! any is applied; the batch is one undo step.
@@ -205,7 +205,7 @@ impl App {
         check_batch(items.len(), MAX_BATCH)?;
         let vertices = |item: &Reshape| match &item.change {
             GeometryChange::Replace { anchor } | GeometryChange::AddCutout { anchor } | GeometryChange::AddMarks { anchor } => anchor.vertex_count(),
-            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::RemoveCutout { .. } => 0,
+            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::SetRotation { .. } | GeometryChange::RemoveCutout { .. } => 0,
         };
         if items.iter().map(vertices).sum::<usize>() > MAX_VERTICES {
             return Err(invalid(format!("A batch may have at most {MAX_VERTICES} vertices; split it")));
@@ -252,6 +252,14 @@ impl App {
             GeometryChange::Replace { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
                 replace_points(&mut m, &resolved.points)?;
+            }
+            GeometryChange::SetRotation { degrees, about } => {
+                let (Kind::Clip, Some(art), Geometry::Polygon { pts, holes }) = (m.kind, &m.extras.clip, &mut m.geometry) else {
+                    return Err(invalid("set_rotation requires an editable clip"));
+                };
+                if !holes.is_empty() { return Err(invalid("Cannot rotate a clip with cutouts")); }
+                let matrix = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;
+                super::super::content::rotation::set_orientation(pts, matrix, *degrees, Pt::new(about[0], about[1]))?;
             }
             GeometryChange::SetScale { scale, about } => {
                 let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &mut m.geometry) else { return Err(invalid("set_scale requires an editable clip")); };

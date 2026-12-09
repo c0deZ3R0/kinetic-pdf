@@ -21,6 +21,7 @@ pub(super) enum Wait {
     Text(usize),
     Search(u64),
     Render,
+    ClipBatch,
 }
 pub(super) struct Pending {
     pub(super) operation: Operation,
@@ -28,6 +29,7 @@ pub(super) struct Pending {
     generation: u64,
     pub(super) started: Instant,
     done: bool,
+    pub(super) clips: Option<Vec<api::content_batch::Placed>>,
 }
 
 impl Control {
@@ -116,6 +118,7 @@ impl Control {
             generation,
             started: Instant::now(),
             done: false,
+            clips: None,
         });
         operation
     }
@@ -132,6 +135,8 @@ impl App {
             if pending.operation.status != OperationStatus::Pending {
                 continue;
             }
+            // The batch driver owns its deadline, item-indexed failure and atomic commit.
+            if matches!(pending.wait, Wait::ClipBatch) { continue; }
             if unavailable || matches!(pending.wait, Wait::Search(id) if id != self.search.id) {
                 pending.operation.status = OperationStatus::Failed;
                 pending.operation.error = Some(Error::new(

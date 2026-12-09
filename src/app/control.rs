@@ -19,6 +19,7 @@ mod coverage;
 mod layers;
 mod markups;
 mod content;
+mod content_batch;
 mod pins;
 mod workspace;
 mod sheets;
@@ -44,6 +45,7 @@ pub(super) struct Control {
     pub(super) client: api::Client,
     inbox: api::Inbox,
     operations: Vec<Pending>,
+    clip_batches: content_batch::Batches,
     next_operation: u64,
     renders: render::Renders,
     pub(super) admission: Option<api::Admission>,
@@ -93,6 +95,7 @@ impl Control {
             inbox,
             instance,
             operations: Vec::new(),
+            clip_batches: Default::default(),
             next_operation: 0,
             renders: Default::default(),
             admission: None,
@@ -150,8 +153,8 @@ impl App {
         self.control.client.clone()
     }
 
-    pub fn control_state(&self) -> api::State {
-        let document = self.doc.as_ref().map(|doc| DocumentTarget {
+    fn control_target(&self) -> Option<DocumentTarget> {
+        self.doc.as_ref().map(|doc| DocumentTarget {
             instance: self.control.instance.clone(),
             generation: doc.generation,
             revision: DocumentRevision {
@@ -159,10 +162,13 @@ impl App {
                 arrangement: doc.arrange.revision(),
                 file: format!("{:016x}", doc.snapshot.file()),
             },
-        });
+        })
+    }
+
+    pub fn control_state(&self) -> api::State {
         api::State {
             instance: self.control.instance.clone(),
-            document,
+            document: self.control_target(),
             path: self
                 .doc
                 .as_ref()
@@ -234,6 +240,7 @@ impl App {
                 envelope.finish(result);
             }
         }
+        self.advance_clip_batch();
     }
 
     pub(super) fn execute_control(&mut self, request: api::Request) -> api::Result {
@@ -339,7 +346,7 @@ impl App {
             C::Layers { request } => data = Some(self.control_layers(request)?),
             C::Sheets { request } => data = Some(self.control_sheets(request)?),
             C::Pins { request } => data = Some(self.control_pins(request)?),
-            C::Content { request } => data = Some(self.control_content(request)?),
+            C::Content { request } => (data, operation) = self.control_content(request)?,
             C::Workspace { request } => {
                 let (reply, started) = self.control_workspace(request)?;
                 data = Some(reply);
@@ -376,6 +383,9 @@ impl App {
                         .ok_or_else(|| Error::new(ErrorCode::NotFound, "Operation is no longer in the recent history"))?;
                     if matches!(pending.wait, Wait::Render) && pending.operation.status == api::OperationStatus::Complete {
                         return Err(Error::new(ErrorCode::NotFound, "Render image expired or was superseded; render the sheet again"));
+                    }
+                    if let Some(items) = &pending.clips {
+                        data = Some(api::Data::Content(api::content::Reply::BatchPlaced { items: items.clone() }));
                     }
                     operation = Some(pending.operation.clone());
                 }
