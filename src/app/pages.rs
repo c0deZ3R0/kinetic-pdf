@@ -507,8 +507,11 @@ impl App {
         let picked = self.picked_rows();
         let picked_measures: Vec<MarkupId> = picked.iter().filter_map(|id| match id { RowId::Measure(id) => Some(*id), _ => None }).collect();
         let picked_uids: Vec<u64> = picked.iter().filter_map(|id| match id { RowId::Note(uid) | RowId::Drawing(uid) => Some(*uid), _ => None }).collect();
+        // Outline every selected member, but don't paint an individual edit
+        // handle where a drag will actually move the group.
+        let individual = self.active_measure.filter(|id| !self.is_grouped_markup(*id));
         let painting = measure::Painting {
-            active: self.active_measure,
+            active: individual,
             picked: &picked_measures,
             cutting_out: self.measure_tool == Some(MeasureTool::Cutout),
             active_vertex: self.active_vertex,
@@ -549,6 +552,7 @@ impl App {
         let mut chose: Option<context::Action> = None;
         let remembered = self.context_target;
         let mut right_clicked = None;
+        let mut context_pick = None;
         self.page_rects.clear();
 
         // The frame round what's picked out, to turn and stretch it by.
@@ -1307,9 +1311,9 @@ impl App {
                         paint_markups(painter, doc, page, rect, &g, &picked_uids, self.drag.as_ref());
                     }
                     match pass {
-                        measure::Pass::Clips => clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, self.active_measure, &picked_measures, now, &items),
+                        measure::Pass::Clips => clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
-                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, self.active_measure, &picked_measures, editing, &items),
+                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, editing, &items),
                     }
                 }
                 if !drawings_done {
@@ -1434,8 +1438,10 @@ impl App {
                         // What a press would take hold of. A clip is taken
                         // by its corners to resize it, and anywhere else to
                         // move it: it has no points to add.
-                        let clip = doc.session.measures().get(id).is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
+                        let markup = doc.session.measures().get(id);
+                        let clip = markup.is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
                         ctx.set_cursor_icon(match hit {
+                            _ if markup.is_some_and(|m| m.group_id.is_some()) => CursorIcon::Move,
                             markup_model::Hit::Vertex { .. } if clip => CursorIcon::ResizeNwSe,
                             markup_model::Hit::Vertex { .. } | markup_model::Hit::Midpoint { .. } if !clip => CursorIcon::Grab,
                             _ => CursorIcon::Move,
@@ -1494,7 +1500,21 @@ impl App {
                 // clicked -- it is on its way to the menu -- so the hit test
                 // says the bare page and the menu would close under it. What
                 // the right-click landed on is remembered until it closes.
+                let mut target = target;
                 if response.secondary_clicked() {
+                    // A right-click can also be the first press on a group.
+                    // Do not expose single-member actions for it.
+                    if let context::Target::Measurement(id) = target {
+                        let members = doc.session.group_members(id);
+                        if !members.is_empty() {
+                            if doc.session.ungroup_command(&members).is_some() {
+                                context_pick = Some(members.into_iter().map(RowId::Measure).collect::<Vec<_>>());
+                                target = context::Target::Picked;
+                            } else {
+                                target = context::Target::Page;
+                            }
+                        }
+                    }
                     right_clicked = Some((page, target));
                 }
                 let target = match (response.context_menu_opened(), remembered) {
@@ -1505,7 +1525,10 @@ impl App {
                 if !items.is_empty() {
                     response.context_menu(|ui| {
                         ui.set_min_width(190.0);
-                        for item in items {
+                        let grouping = (target == context::Target::Picked).then(|| {
+                            context::picked_group_item(&doc.session, context_pick.as_deref().unwrap_or(&picked))
+                        }).flatten();
+                        for item in grouping.into_iter().chain(items) {
                             if item.apart {
                                 ui.separator();
                             }
@@ -1565,6 +1588,7 @@ impl App {
         // A still view whose drawing is under way: its frames aren't held to
         // the display's refreshes (`App::ui`).
         self.filling = !changing && budget.drew();
+        if let Some(rows) = context_pick { self.pick(&rows); }
         if right_clicked.is_some() {
             self.context_target = right_clicked;
         }
@@ -1683,7 +1707,7 @@ impl App {
                 self.pick_pin(pin);
             } else if self.selecting() {
                 // A double click on a text box opens it to be typed into.
-                match self.text_box_at(sheet, pos).filter(|_| double_clicked && !ctrl) {
+                match self.text_box_at(sheet, pos).filter(|id| double_clicked && !ctrl && !self.is_grouped_markup(*id)) {
                     Some(id) => self.edit_text(id),
                     None => self.click_to_pick(sheet, pos, ctrl),
                 }

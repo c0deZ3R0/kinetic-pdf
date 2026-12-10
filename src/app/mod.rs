@@ -49,6 +49,8 @@ mod copying;
 mod discard;
 mod drag;
 mod gpu;
+#[cfg(test)]
+mod group_gestures;
 mod icons;
 
 mod layers;

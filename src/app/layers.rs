@@ -7,6 +7,9 @@
 //! of it, on the bottom edge behind it, and on the middle inside it, where it
 //! is one of a folder's layers. Everything here is asked for through
 //! `layering`, so each is one step to undo.
+//!
+//! PATH: src/app/layers.rs
+//! CONSUMED BY: layer panel, context actions and layer controls.
 
 use markup_model::{LayerId, Place, Restack};
 
@@ -344,6 +347,8 @@ impl App {
     /// Lets go of whatever is picked out on `layer`, or inside it, which can
     /// no longer be touched.
     pub(super) fn unpick_layer(&mut self, layer: LayerId) {
+        // Clear the active row too if another member just became protected.
+        self.settle_picked();
         let Some(doc) = self.doc.as_ref() else { return };
         let stack = doc.session.layers();
         let gone = |id: &MarkupId| doc.session.measures().get(*id).is_none_or(|m| m.layer == layer || stack.is_inside(m.layer, layer));

@@ -7,7 +7,8 @@
 //! put it anywhere: under the pointer with Ctrl+V, or with Ctrl+Shift+V where
 //! it was -- the same place on a sheet the same size, and the same place
 //! relative to the sheet on one that isn't. Either way it keeps the size it
-//! had on paper, and what it measures comes from the sheet it lands on.
+//! had on paper, and what it measures comes from the sheet it lands on. Pasted
+//! groups get fresh identities, so they move independently of their originals.
 //!
 //! The Clip tool makes one of these too: a clip, placed where it was lifted.
 //! Automation copies markups by id (`copied_rows`) and puts what's copied down
@@ -338,6 +339,16 @@ impl App {
         let now = chrono::Utc::now().timestamp_millis();
         let mut commands = Vec::new();
         let mut measures = Vec::new();
+        let mut groups: HashMap<_, Option<markup_model::MarkupGroupId>> = HashMap::new();
+        for item in &copied.items {
+            if let Item::Measure(m) = item {
+                if let Some(id) = m.group_id {
+                    groups.entry((m.page, id)).and_modify(|fresh| {
+                        fresh.get_or_insert_with(markup_model::MarkupGroupId::new);
+                    }).or_insert(None);
+                }
+            }
+        }
         for item in copied.items {
             match item {
                 Item::Measure(mut markup) => {
@@ -351,6 +362,7 @@ impl App {
                     // A new markup of the sheet it lands on, measured by its
                     // scale.
                     markup.id = MarkupId::new();
+                    markup.group_id = markup.group_id.and_then(|id| groups[&(markup.page, id)]);
                     markup.page = page as u32;
                     markup.scale_ref = ScaleRef::Page;
                     markup.extras.foreign_nm = None;
@@ -560,6 +572,34 @@ mod tests {
         assert_eq!((arrow.kind, arrow.points.clone(), arrow.comment.as_str()), (MarkupKind::Arrow, vec![[5.0, 5.0], [50.0, 60.0]], "this way"));
         assert!(Copied::from_bytes(b"KPDFCPY1 but nothing after").is_none());
         assert!(Copied::from_bytes(b"something else entirely").is_none());
+    }
+
+    #[test]
+    fn pasted_group_is_independent_of_its_source_and_other_pastes() {
+        let (mut app, _) = super::super::tests::app_with_a_document();
+        let doc = app.doc.as_mut().unwrap();
+        doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+        let source = markup_model::MarkupGroupId::new();
+        let rows = [20.0, 40.0].map(|y| {
+            let mut m = MeasureMarkup::new(0, MeasureKind::Line, Geometry::Line { a: Pt::new(0.0, y), b: Pt::new(60.0, y) });
+            let id = m.id;
+            m.group_id = Some(source);
+            doc.session.apply(Command::AddMeasure(Box::new(m)));
+            RowId::Measure(id)
+        });
+        let copied = app.copied_rows(&rows).unwrap();
+        for _ in 0..2 {
+            let pasted = app.put_down(copied.clone(), 0, None);
+            let [RowId::Measure(a), RowId::Measure(b)] = pasted[..] else { panic!("expected two pasted lines") };
+            let session = &app.doc.as_ref().unwrap().session;
+            assert_ne!(session.measures().get(a).unwrap().group_id, Some(source));
+            let members = session.group_members(a);
+            assert!(members.len() == 2 && members.contains(&a) && members.contains(&b));
+        }
+        let one = app.copied_rows(&rows[..1]).unwrap();
+        let pasted = app.put_down(one, 0, None);
+        let [RowId::Measure(id)] = pasted[..] else { panic!("expected one pasted line") };
+        assert!(app.doc.as_ref().unwrap().session.group_members(id).is_empty());
     }
 
     #[test]

@@ -1,9 +1,11 @@
-//! Writing measurement markups into a PDF and reading them back gives the
-//! same model; the file keeps its original bytes, shares one /Measure per
-//! scale, and shows edits made elsewhere.
+//! Checks that drawing and measurement markups, including structural group
+//! membership, survive PDF saves and reopens without losing existing metadata.
+//!
+//! PATH: crates/pdf-io/tests/round_trip.rs
+//! CONSUMED BY: pdf-io integration test runner
 
 use markup_model::markup::{MetaValue, RawValue, Slope};
-use markup_model::{quantities, Geometry, Markup, MarkupKind, Pt, Rect, Scale, ScaleId, ScaleRef, ScaleStore, Viewport, ViewportId};
+use markup_model::{quantities, Geometry, Markup, MarkupGroupId, MarkupKind, Pt, Rect, Scale, ScaleId, ScaleRef, ScaleStore, Viewport, ViewportId};
 use pdf_content::fixtures::blank_page_pdf as blank_pdf;
 use pdf_content::lopdf::{dictionary, Document, Object, ObjectId};
 
@@ -260,6 +262,7 @@ fn a_clip_is_written_as_a_stamp_of_its_drawing_and_reads_back_placed_as_it_was()
     let mut clip = Markup::new(0, MarkupKind::Clip, Geometry::Polygon { pts: corners.clone(), holes: vec![] });
     clip.meta.author = "Estimator".into();
     clip.extras.clip = Some(art);
+    clip.group_id = Some(MarkupGroupId::new());
     let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&clip], ..Default::default() }, NOW).unwrap();
 
     let doc = Document::load_mem(&bytes).unwrap();
@@ -274,6 +277,7 @@ fn a_clip_is_written_as_a_stamp_of_its_drawing_and_reads_back_placed_as_it_was()
     assert!(read.skipped.is_empty(), "{:?}", read.skipped);
     let back = &read.markups[0];
     assert_eq!((back.id, back.kind, &back.geometry), (clip.id, MarkupKind::Clip, &clip.geometry));
+    assert_eq!(back.group_id, clip.group_id);
     assert!(!back.extras.changed_externally);
     let art = back.extras.clip.as_ref().expect("its drawing");
     assert_eq!(art.size, [100.0, 50.0]);
@@ -453,6 +457,42 @@ fn shapes_drawn_on_the_page_are_written_as_the_annotations_other_programs_write_
     assert_eq!(subtypes, ["Circle", "Ink", "Line", "Line", "Square"]);
 }
 
+#[test]
+fn structural_group_membership_can_be_saved_and_cleared_without_touching_other_metadata() {
+    let mut s = setup();
+    s.markups.insert(1, drawn_shapes().remove(0));
+    let legacy_label = MarkupGroupId::new().to_nm();
+    for m in &mut s.markups[..3] {
+        m.extras.group = Some(legacy_label.clone());
+    }
+    s.markups[0].extras.raw_kpdf.insert(b"ExtraField".to_vec(), RawValue::Bool(true));
+    let (_, mut bytes) = written(&s);
+    let before = pdf_io::read(&Document::load_mem(&bytes).unwrap());
+    assert!(before.skipped.is_empty(), "{:?}", before.skipped);
+    let mut changed = before.markups[..2].to_vec();
+    let removals: Vec<_> = changed.iter().map(|m| pdf_io::write::Removal { page: m.page, nm: m.id.to_nm() }).collect();
+    let group = MarkupGroupId::new();
+    assert!(before.markups.iter().all(|m| m.group_id.is_none()), "legacy labels aren't memberships");
+
+    for membership in [Some(group), None] {
+        for m in &mut changed {
+            m.group_id = membership;
+        }
+        let refs: Vec<_> = changed.iter().collect();
+        bytes = pdf_io::append(bytes, &before.scales, &pdf_io::write::Changes { markups: &refs, removed: &removals, ..Default::default() }, NOW).unwrap();
+        let reopened = pdf_io::read(&Document::load_mem(&bytes).unwrap());
+        assert!(reopened.skipped.is_empty(), "{:?}", reopened.skipped);
+        assert_eq!(reopened.markups.len(), before.markups.len(), "no duplicate annotations");
+        for original in &before.markups {
+            let mut expected = original.clone();
+            if changed.iter().any(|m| m.id == original.id) {
+                expected.group_id = membership;
+            }
+            assert_eq!(reopened.markups.iter().find(|m| m.id == original.id), Some(&expected));
+        }
+    }
+}
+
 /// A text box with an arrow, set in Arial with a bold line.
 fn text_box() -> Markup {
     let mut words = markup_model::TextBox::plain("Existing kerb 45°\nto be removed", &markup_model::RunFormat { font: "Arial".into(), size: 12.0, ..Default::default() }, markup_model::HAlign::Centre);
@@ -471,13 +511,15 @@ fn a_text_box_is_written_as_free_text_in_its_embedded_font_and_reads_back_as_typ
     if !text_layout::catalogue().has("Arial") {
         return;
     }
-    let m = text_box();
+    let mut m = text_box();
+    m.group_id = Some(MarkupGroupId::new());
     let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&m], ..Default::default() }, NOW).unwrap();
     let doc = Document::load_mem(&bytes).unwrap();
     let read = pdf_io::read(&doc);
     assert!(read.skipped.is_empty(), "{:?}", read.skipped);
     let back = &read.markups[0];
     assert_eq!((back.id, back.kind, &back.geometry), (m.id, MarkupKind::Text, &m.geometry));
+    assert_eq!(back.group_id, m.group_id);
     assert_eq!(back.extras.text, m.extras.text, "the words and formats as typed, degree sign and all");
     assert!(!back.extras.changed_externally);
 

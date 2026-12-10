@@ -13,7 +13,11 @@
 //!
 //! Shift stretches about the middle; Ctrl keeps the proportions, and turns
 //! in steps of 15 degrees. Drawings already saved into the file, and
-//! highlights, stay as they are.
+//! highlights, stay as they are. Persistent groups move without reshaping;
+//! ungroup them to expose their handles again.
+//!
+//! PATH: src/app/reshape.rs
+//! CONSUMED BY: Select tool hit testing, drag dispatch and overlay painting.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -182,6 +186,7 @@ impl App {
             match row {
                 RowId::Measure(id) => {
                     let Some(m) = doc.session.measures().get(id).filter(|m| m.page as usize == page) else { continue };
+                    if m.group_id.is_some() { return None; }
                     let mut all = m.clone();
                     all.for_each_place_mut(|p| points.push(*p));
                     if let (MeasureKind::Clip | MeasureKind::Text | MeasureKind::Box | MeasureKind::Ellipse, Geometry::Polygon { pts, .. }) = (m.kind, &m.geometry) {

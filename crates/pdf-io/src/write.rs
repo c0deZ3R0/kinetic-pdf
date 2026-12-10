@@ -1,7 +1,7 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
-//! /KPDF retains exact anchors and controls.
+//! /KPDF retains exact anchors, controls and structural group metadata.
 //!
 //! PATH: crates/pdf-io/src/write.rs
 //! CONSUMED BY: pdf_io::append, document saves, verification renders and persistence tests
@@ -166,6 +166,13 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         };
         let mut annot = annot;
         crate::layers::tag(&mut annot, m.layer, &groups);
+        // All annotation writers, including text and clips, use this key.
+        if let Ok(Object::Dictionary(kpdf)) = annot.get_mut(b"KPDF") {
+            match m.group_id {
+                Some(group) => kpdf.set("GroupId", text(&group.to_nm())),
+                None => { kpdf.remove(b"GroupId"); }
+            }
+        }
         let changes = by_page.entry(page).or_default();
         if m.kind == MarkupKind::Clip || m.kind.is_measurement() {
             let nm = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());

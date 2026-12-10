@@ -5,9 +5,10 @@
 //! with nothing to offer -- the bare sheet, for now -- shows no menu at all
 //! rather than an empty one.
 //!
-//! Adding to the menu means adding to `Target::items`, and adding a new kind
-//! of thing to right-click on means one more variant and one more arm. The
-//! menu itself, and acting on what was chosen, stay as they are.
+//! Group actions depend on the current selection and are revalidated on use.
+//!
+//! PATH: src/app/context.rs
+//! CONSUMED BY: app page and sheet context menus.
 
 use markup_model::Restack;
 
@@ -41,6 +42,8 @@ pub(super) enum Action {
     /// Draw the next one the way this one is drawn.
     MakeItTheTool(MarkupId),
     Delete(Target),
+    Group,
+    Ungroup,
     /// Forward or back within its layer; see `layers.rs`.
     Stack(Target, markup_model::Restack),
     /// To a layer, or to one made for it; see `layers.rs`.
@@ -106,11 +109,38 @@ impl Target {
     }
 }
 
+/// Legacy annotations do not support the same edits after reopening a PDF.
+/// Never silently group just the modern subset of a mixed selection.
+fn group_edit(session: &Session, rows: &[RowId], action: Action) -> Option<Command> {
+    let ids: Vec<_> = rows.iter().map(|row| match row { RowId::Measure(id) => Some(*id), _ => None }).collect::<Option<_>>()?;
+    match action {
+        Action::Group => session.group_command(&ids),
+        Action::Ungroup => session.ungroup_command(&ids),
+        _ => None,
+    }
+}
+
+pub(super) fn picked_group_item(session: &Session, rows: &[RowId]) -> Option<Item> {
+    [("Group", Action::Group), ("Ungroup", Action::Ungroup)].into_iter().find_map(|(label, action)| {
+        group_edit(session, rows, action).map(|_| Item { label, action, apart: false })
+    })
+}
+
 impl App {
     /// Does what was chosen from a right-click. Kept apart from drawing the
     /// pages, which borrows the document.
     pub(super) fn act_on_context(&mut self, action: Action) {
         match action {
+            Action::Group | Action::Ungroup => {
+                if self.lifecycle.is_structural_save() { return; }
+                let rows = self.picked_rows();
+                if let Some(doc) = self.doc.as_mut() {
+                    if let Some(command) = group_edit(&doc.session, &rows, action) {
+                        doc.session.apply(command);
+                        if action == Action::Ungroup { self.pick(&rows[..1]); }
+                    }
+                }
+            }
             Action::AddToTools(target) => self.add_to_tools(target),
             Action::MakeItTheTool(id) => {
                 let taken = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).and_then(|m| {

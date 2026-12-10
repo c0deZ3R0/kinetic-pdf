@@ -1,14 +1,16 @@
 //! Every markup in a document, the one place they're held, with each one's
-//! quantities and fill triangles kept up to date as its geometry or scale changes.
+//! quantities and fill triangles kept up to date as its geometry or scale changes. Group
+//! membership changes update a separate same-page index so selection queries
+//! don't scan the document or touch quantities and spatial bounds.
 //!
 //! PATH: crates/markup-model/src/store.rs
-//! CONSUMED BY: the app's session, rendering, and selection.
+//! CONSUMED BY: session, selection and measurement tools
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::geom::{Pt, Rect};
 use crate::hit::Hit;
-use crate::id::{LayerId, MarkupId, PageIndex, ScaleId, ViewportId};
+use crate::id::{LayerId, MarkupGroupId, MarkupId, PageIndex, ScaleId, ViewportId};
 use crate::layers::LayerStack;
 use crate::markup::{Geometry, Markup};
 use crate::quantity::{self, Quantities, QuantityError, Totals};
@@ -69,10 +71,17 @@ struct Entry {
     measured: Measured,
 }
 
+type GroupKey = (PageIndex, MarkupGroupId);
+
+fn group_key(markup: &Markup) -> Option<GroupKey> {
+    Some((markup.page, markup.group_id?))
+}
+
 #[derive(Debug, Default)]
 pub struct MarkupStore {
     entries: HashMap<MarkupId, Entry>,
     index: SpatialIndex,
+    groups: HashMap<GroupKey, BTreeSet<MarkupId>>,
 }
 
 impl MarkupStore {
@@ -81,7 +90,13 @@ impl MarkupStore {
         let entries: HashMap<MarkupId, Entry> =
             markups.into_iter().map(|m| (m.id, Entry { measured: measure(&m, scales), markup: m })).collect();
         let index = SpatialIndex::bulk(entries.values().filter_map(|e| Some((e.markup.id, e.markup.page, e.markup.geometry.bounds()?))));
-        MarkupStore { entries, index }
+        let mut groups: HashMap<GroupKey, BTreeSet<MarkupId>> = HashMap::new();
+        for (&id, entry) in &entries {
+            if let Some(key) = group_key(&entry.markup) {
+                groups.entry(key).or_default().insert(id);
+            }
+        }
+        MarkupStore { entries, index, groups }
     }
 
     pub fn len(&self) -> usize {
@@ -112,18 +127,40 @@ impl MarkupStore {
         }
     }
 
+    /// IDs of all members of `group` on `page`, in stable order.
+    pub fn group_members(&self, page: PageIndex, group: MarkupGroupId) -> impl Iterator<Item = MarkupId> + '_ {
+        self.groups.get(&(page, group)).into_iter().flatten().copied()
+    }
+
+    fn file_group(&mut self, id: MarkupId, old: Option<GroupKey>, new: Option<GroupKey>) {
+        if old == new { return; }
+        if let Some(key) = old {
+            if let Some(members) = self.groups.get_mut(&key) {
+                members.remove(&id);
+                if members.is_empty() { self.groups.remove(&key); }
+            }
+        }
+        if let Some(key) = new {
+            self.groups.entry(key).or_default().insert(id);
+        }
+    }
+
     /// Adds a markup, or replaces the one with its ID, giving that back.
     pub fn insert(&mut self, markup: Markup, scales: &ScaleStore) -> Option<Markup> {
         let id = markup.id;
+        let new = group_key(&markup);
         let measured = measure(&markup, scales);
         let old = self.entries.insert(id, Entry { markup, measured }).map(|e| e.markup);
+        self.file_group(id, old.as_ref().and_then(group_key), new);
         self.file(id);
         old
     }
 
     pub fn remove(&mut self, id: MarkupId) -> Option<Markup> {
         self.index.remove(id);
-        self.entries.remove(&id).map(|e| e.markup)
+        let old = self.entries.remove(&id)?.markup;
+        self.file_group(id, group_key(&old), None);
+        Some(old)
     }
 
     /// Replaces a markup's geometry and measures it again: the one markup, so
@@ -133,12 +170,25 @@ impl MarkupStore {
         self.update(id, scales, |m| std::mem::replace(&mut m.geometry, geometry))
     }
 
+    /// Changes only structural membership; geometry and quantities are unchanged.
+    pub fn set_group(&mut self, id: MarkupId, group: Option<MarkupGroupId>) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            let old = group_key(&entry.markup);
+            entry.markup.group_id = group;
+            let new = group_key(&entry.markup);
+            self.file_group(id, old, new);
+        }
+    }
+
     /// Changes a markup with `change` and measures it again, giving back what
     /// `change` returns.
     pub fn update<R>(&mut self, id: MarkupId, scales: &ScaleStore, change: impl FnOnce(&mut Markup) -> R) -> Option<R> {
         let e = self.entries.get_mut(&id)?;
+        let old = group_key(&e.markup);
         let out = change(&mut e.markup);
+        let new = group_key(&e.markup);
         e.measured = measure(&e.markup, scales);
+        self.file_group(id, old, new);
         self.file(id);
         Some(out)
     }
@@ -277,6 +327,30 @@ mod tests {
         scales.set_scale(s);
         scales.set_page_scale(0, page_box(), id);
         (scales, id)
+    }
+
+    #[test]
+    fn group_index_follows_page_and_membership_changes() {
+        let scales = ScaleStore::default();
+        let group = MarkupGroupId::new();
+        let mut m = square(0.0, 10.0);
+        m.group_id = Some(group);
+        let id = m.id;
+        let mut store = MarkupStore::bulk([m.clone()], &scales);
+        let members = |store: &MarkupStore, page| store.group_members(page, group).collect::<Vec<_>>();
+        assert_eq!(members(&store, 0), [id]);
+        store.update(id, &scales, |m| m.page = 1).unwrap();
+        assert!(members(&store, 0).is_empty());
+        assert_eq!(members(&store, 1), [id]);
+        store.insert(m, &scales).unwrap();
+        assert!(members(&store, 1).is_empty());
+        assert_eq!(members(&store, 0), [id]);
+        store.set_group(id, None);
+        assert!(members(&store, 0).is_empty());
+        store.set_group(id, Some(group));
+        assert_eq!(members(&store, 0), [id]);
+        store.remove(id).unwrap();
+        assert!(members(&store, 0).is_empty());
     }
 
     #[test]
