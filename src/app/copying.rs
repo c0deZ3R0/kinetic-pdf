@@ -86,7 +86,11 @@ impl Copied {
         let mut points: Vec<[f32; 2]> = Vec::new();
         for item in &self.items {
             match item {
-                Item::Measure(m) => points.extend(m.geometry.rings().into_iter().flatten().map(|p| [p.x as f32, p.y as f32])),
+                Item::Measure(m) => {
+                    if let Some(bounds) = m.placement_bounds() {
+                        points.extend([bounds.min, bounds.max].map(|p| [p.x as f32, p.y as f32]));
+                    }
+                }
                 Item::Drawing(d) => points.extend(&d.points),
             }
         }
@@ -519,6 +523,16 @@ mod clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_centres_the_visible_curve_not_its_chord_or_control() {
+        let path = Geometry::CurvedPath {
+            anchors: vec![Pt::new(10.0, 0.0), Pt::new(110.0, 0.0)], controls: vec![Some(Pt::new(60.0, 100.0))],
+        };
+        let markup = MeasureMarkup::new(0, MeasureKind::Length, path);
+        let copy = Copied { sheet: [300.0, 300.0], items: vec![Item::Measure(Box::new(markup))] };
+        assert_eq!(copy.bounds(), Some([10.0, 0.0, 110.0, 50.0]));
+    }
 
     #[test]
     fn what_is_copied_goes_on_the_clipboard_and_comes_back_the_same() {

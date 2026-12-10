@@ -313,7 +313,7 @@ enum Drag {
     ClipCorner { id: MarkupId, corner: usize, sheet: usize },
     /// A text box being put down: dragged out from `start`, or with an
     /// arrow, from its tip at `start` to the box at `end`. See `text.rs`.
-    PutText { sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool },
+    PutText { sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool, control: Option<(f32, f32)> },
     /// Resizing a text box by corner `corner`.
     TextCorner { id: MarkupId, corner: usize, sheet: usize },
     /// Pointing a text box's arrow.
@@ -451,6 +451,8 @@ pub struct App {
     measure_tool: Option<MeasureTool>,
     /// The measurement being placed, click by click.
     placing: Option<Placing>,
+    /// A captured curve press cannot turn into another gesture after draft cancellation.
+    curve_capture: bool,
     /// The measurement picked out, if any, and which of its corners.
     active_vertex: Option<(usize, usize)>,
     active_measure: Option<MarkupId>,
@@ -690,6 +692,7 @@ impl App {
             calibration_help: false,
             snap: None,
             placing: None,
+            curve_capture: false,
             active_measure: None,
             quantities_open: false,
             quantity_sort: None,

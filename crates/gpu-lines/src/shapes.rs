@@ -1,5 +1,8 @@
 //! The shapes the GPU draws, in the order they're painted, and the clips they
-//! stay within.
+//! stay within. Cached shapes include their clip classification.
+//!
+//! PATH: crates/gpu-lines/src/shapes.rs
+//! CONSUMED BY: the GPU content interpreter, renderer and app shape cache
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -482,10 +485,9 @@ impl Shapes {
     }
 }
 
-/// What `Shapes::to_bytes` writes in front of everything else. The last two
-/// figures go up whenever the layout changes, so what an older build wrote is
-/// read as nothing kept rather than as rubbish.
-const MAGIC: &[u8; 8] = b"GPUSHP04";
+/// Shape cache version: bump when the layout or interpretation changes.
+/// Version 05 rebuilds clips that were incorrectly cached as convex.
+const MAGIC: &[u8; 8] = b"GPUSHP05";
 
 /// Room packing images into an atlas takes, at most, against their pixels: a
 /// shelf takes images down to half its height, so it can be half empty.

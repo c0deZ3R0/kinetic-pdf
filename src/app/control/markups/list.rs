@@ -160,14 +160,18 @@ fn overlaps(b: &PdfBox, r: &PdfBox) -> bool {
 
 fn known_kind(name: &str) -> bool { contract::FILTER_KINDS.contains(&name) }
 
-/// Outline, then cutouts or strokes, in PDF points.
+/// Outline (flattened for curves), then cutouts or strokes, in PDF points.
 fn vertices(geometry: &Geometry) -> Vec<Vec<[f64; 2]>> {
     let ring = |points: &[markup_model::Pt]| points.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>();
     match geometry {
         Geometry::Line { a, b } => vec![ring(&[*a, *b])],
         Geometry::Ellipse { rect } => vec![ring(&[rect.min, rect.max])],
         Geometry::Polyline { pts } | Geometry::Points { pts } => vec![ring(pts)],
+        Geometry::CurvedPath { .. } => vec![ring(&geometry.flattened_path())],
         Geometry::Polygon { pts, holes } => std::iter::once(ring(pts)).chain(holes.iter().map(|h| ring(h))).collect(),
+        Geometry::CurvedPolygon { .. } => geometry.flattened_polygon().map_or_else(Vec::new, |(outer, holes)| {
+            std::iter::once(ring(&outer)).chain(holes.iter().map(|h| ring(h))).collect()
+        }),
         Geometry::Ink { strokes } => strokes.iter().map(|s| ring(s)).collect(),
     }
 }
@@ -346,5 +350,26 @@ pub(super) fn total(group: String, t: Totals) -> Total {
         perimeter_m: t.perimeter_m,
         volume_m3: t.volume_m3,
         count: t.count,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use markup_model::Pt;
+
+    #[test]
+    fn curved_polygon_vertices_list_the_flattened_outline_and_cutout() {
+        let geometry = Geometry::polygon_with_controls(
+            vec![Pt::new(0.0, 0.0), Pt::new(100.0, 0.0)],
+            vec![Some(Pt::new(50.0, 100.0)), None],
+            vec![vec![Pt::new(20.0, 10.0), Pt::new(80.0, 10.0)]],
+            vec![vec![Some(Pt::new(50.0, 30.0)), None]],
+        );
+        let rings = vertices(&geometry);
+        let (outline, holes) = geometry.flattened_polygon().unwrap();
+        let xy = |p: Pt| [p.x, p.y];
+        assert_eq!(rings, vec![outline.into_iter().map(xy).collect::<Vec<_>>(), holes[0].iter().copied().map(xy).collect()]);
+        assert!(rings.iter().all(|ring| ring.len() > 2 && ring.first() != ring.last()));
     }
 }

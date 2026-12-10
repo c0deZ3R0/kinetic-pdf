@@ -203,7 +203,12 @@ impl App {
                         self.take_up_select();
                     }
                     for (kind, key) in MarkupKind::TOOLS.into_iter().zip(TOOL_KEYS) {
-                        let hint = format!("{} — draw with the {} ({})", kind.label(), kind.label().to_lowercase(), key.name());
+                        let hint = if super::measure::curved_draw_kind(Some(kind)).is_some() {
+                            let drag = if kind == MarkupKind::Pen { "draw freehand" } else { "draw straight" };
+                            format!("{} — drag to {drag}; for a curve, click the first end on the bare page, then Ctrl-drag from the other end ({})", kind.label(), key.name())
+                        } else {
+                            format!("{} — draw with the {} ({})", kind.label(), kind.label().to_lowercase(), key.name())
+                        };
                         if tool_button(ui, tool_icon(kind), Tone::Secondary, self.tool == Some(kind)).on_hover_text(hint).clicked() {
                             self.take_up_drawing(kind);
                         }

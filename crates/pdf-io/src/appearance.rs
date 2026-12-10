@@ -1,6 +1,10 @@
-//! The /AP /N appearance stream of a measurement markup, so viewers that
-//! don't draw from /Vertices and /Measure -- and pdfium -- show what we show.
-//! The app itself draws markups from the model, never from this.
+//! The /AP /N appearance stream for drawing and measurement markups, so PDF
+//! viewers can display them without interpreting /Vertices or /Measure.
+//! The app draws from the model, never this stream. Quadratic segments in
+//! open paths and closed rings become equivalent PDF cubic Béziers.
+//!
+//! PATH: crates/pdf-io/src/appearance.rs
+//! CONSUMED BY: pdf-io's annotation writer and appearance tests
 
 use markup_model::markup::{FillPattern, Geometry, Markup, MarkupKind, Style};
 #[cfg(test)]
@@ -44,6 +48,31 @@ fn path(ops: &mut String, pts: &[Pt], close: bool) {
     ops.push_str(if close { " h\n" } else { "\n" });
 }
 
+fn quadratic(ops: &mut String, a: Pt, control: Pt, b: Pt) {
+    let c1 = a + (control - a) * (2.0 / 3.0);
+    let c2 = b + (control - b) * (2.0 / 3.0);
+    ops.push_str(&format!(" {} {} {} {} {} {} c", n(c1.x), n(c1.y), n(c2.x), n(c2.y), n(b.x), n(b.y)));
+}
+
+fn curved_path(ops: &mut String, anchors: &[Pt], controls: &[Option<Pt>], closed: bool) {
+    let Some((&first, &last)) = anchors.first().zip(anchors.last()) else { return };
+    ops.push_str(&format!("{} {} m", n(first.x), n(first.y)));
+    for (i, (&a, &b)) in anchors.iter().zip(anchors.iter().skip(1)).enumerate() {
+        if let Some(&Some(control)) = controls.get(i) {
+            quadratic(ops, a, control, b);
+        } else {
+            ops.push_str(&format!(" {} {} l", n(b.x), n(b.y)));
+        }
+    }
+    if closed {
+        if let Some(&Some(control)) = controls.get(anchors.len() - 1) {
+            quadratic(ops, last, control, first);
+        }
+        ops.push_str(" h");
+    }
+    ops.push('\n');
+}
+
 /// Text in a Helvetica string with WinAnsiEncoding: Latin-1 characters as
 /// their byte (², ³ and ° included), anything else as `?`.
 fn win_ansi(s: &str) -> String {
@@ -64,17 +93,21 @@ fn win_ansi(s: &str) -> String {
     out
 }
 
-/// Where the label sits: the middle of a line, the middle segment of a path,
-/// the middle of an area's box.
-fn label_anchor(geometry: &Geometry) -> Option<Pt> {
-    match geometry {
-        Geometry::Line { a, b } => Some(a.midpoint(*b)),
-        Geometry::Polyline { pts } if pts.len() >= 2 => {
-            let i = (pts.len() - 1) / 2;
-            Some(pts[i].midpoint(pts[i + 1]))
-        }
-        _ => geometry.bounds().map(|b| b.center()),
-    }
+/// The arrow tip and a point behind it on the terminal tangent. If a
+/// quadratic ends with a zero derivative, its limiting direction is the
+/// chord; skip any completely stationary trailing segments.
+fn arrow_axis(geometry: &Geometry) -> Option<(Pt, Pt)> {
+    let (anchors, controls): (&[Pt], &[Option<Pt>]) = match geometry {
+        Geometry::Line { a, b } => return Some((*a, *b)),
+        Geometry::Polyline { pts } => (pts, &[]),
+        Geometry::CurvedPath { anchors, controls } => (anchors, controls),
+        _ => return None,
+    };
+    anchors.windows(2).enumerate().rev().find_map(|(i, pair)| {
+        let (a, tip) = (pair[0], pair[1]);
+        let from = controls.get(i).copied().flatten().filter(|&c| c != tip).unwrap_or(a);
+        (from != tip).then_some((from, tip))
+    })
 }
 
 pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
@@ -99,7 +132,7 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
     };
     let circle = circle.filter(|&(_, r)| r > 0.0).map(|(c, r)| Rect::from_corners(Pt::new(c.x - r, c.y - r), Pt::new(c.x + r, c.y + r)));
     // A circle closes itself; a count's crosses are strokes.
-    let closed = matches!(m.geometry, Geometry::Polygon { .. } | Geometry::Ellipse { .. });
+    let closed = matches!(m.geometry, Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. } | Geometry::Ellipse { .. });
     shape(&mut ops, m, circle, width);
     // Three layers, each with its own colour and its own transparency: the
     // fill, the ruling over it, and the line round it. The path is restated
@@ -121,10 +154,8 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
     }
     // An arrow's head: two strokes back from the tip, drawn solid whatever the
     // line's dashes.
-    let head = match (m.kind, &m.geometry) {
-        (MarkupKind::Arrow, Geometry::Line { a, b }) => Some((markup_model::geom::arrow_head(*a, *b, width), *b)),
-        _ => None,
-    };
+    let head = (m.kind == MarkupKind::Arrow).then(|| arrow_axis(&m.geometry)).flatten()
+        .map(|(from, tip)| (markup_model::geom::arrow_head(from, tip, width), tip));
     if let Some(([left, right], tip)) = head {
         if !dash.is_empty() {
             ops.push_str("[] 0 d\n");
@@ -150,7 +181,9 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
             "GSpat" => dictionary! { "Type" => "ExtGState", "ca" => real(f64::from(pattern_opacity)) },
         },
     };
-    if let (Some(label), Some(at)) = (label.filter(|l| !l.is_empty()), label_anchor(&m.geometry)) {
+    if let Some((label, at)) = label.filter(|l| !l.is_empty()).and_then(|label| {
+        m.geometry.path_label_anchor().or_else(|| m.geometry.bounds().map(|b| b.center())).map(|at| (label, at))
+    }) {
         // Helvetica's characters average about half the font size across.
         let half_width = 0.28 * label_size * label.chars().count() as f64;
         // Just above a line or path, so the text doesn't strike through it;
@@ -198,6 +231,7 @@ fn shape(ops: &mut String, m: &Markup, circle: Option<Rect>, width: f64) {
             }
         }
         Geometry::Polyline { pts } => path(ops, pts, false),
+        Geometry::CurvedPath { anchors, controls } => curved_path(ops, anchors, controls, false),
         // A count is a mark at each place counted, not a path through them.
         Geometry::Points { pts } => pts.iter().for_each(|p| marks(ops, *p, width.max(1.0) * 3.0)),
         // An oval drawn on the page is held as the corners of its box.
@@ -205,6 +239,12 @@ fn shape(ops: &mut String, m: &Markup, circle: Option<Rect>, width: f64) {
         Geometry::Polygon { pts, holes } => {
             path(ops, pts, true);
             holes.iter().for_each(|h| path(ops, h, true));
+        }
+        Geometry::CurvedPolygon { pts, controls, holes, hole_controls } => {
+            curved_path(ops, pts, controls, true);
+            for (i, ring) in holes.iter().enumerate() {
+                curved_path(ops, ring, hole_controls.get(i).map_or(&[], Vec::as_slice), true);
+            }
         }
         Geometry::Ink { strokes } => strokes.iter().for_each(|s| path(ops, s, false)),
         Geometry::Ellipse { rect } => ellipse(ops, *rect),

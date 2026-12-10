@@ -4,6 +4,9 @@
 //! Works in user space with a tolerance in points; the caller turns its pixel
 //! radius into points with the page transform, so picking feels the same at
 //! any zoom.
+//!
+//! PATH: crates/markup-model/src/hit.rs
+//! CONSUMED BY: measurement dispatch and the app's selection tools.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,7 +35,8 @@ pub fn hit_test(geometry: &Geometry, p: Pt, tolerance: f64) -> Option<Hit> {
         return hit_ellipse(rect, p, tolerance);
     }
     let rings = geometry.rings();
-    let closed = matches!(geometry, Geometry::Polygon { .. });
+    let curved_polygon = matches!(geometry, Geometry::CurvedPolygon { .. });
+    let closed = curved_polygon || matches!(geometry, Geometry::Polygon { .. });
     let has_edges = !matches!(geometry, Geometry::Points { .. });
     // A line is stored as two one-point rings; treat it as one path.
     let line;
@@ -54,31 +58,53 @@ pub fn hit_test(geometry: &Geometry, p: Pt, tolerance: f64) -> Option<Hit> {
     if !has_edges {
         return None;
     }
-    fn edges(r: usize, pts: &[Pt], closed: bool) -> impl Iterator<Item = (usize, usize, Pt, Pt)> + '_ {
-        let count = if closed && pts.len() > 2 { pts.len() } else { pts.len().saturating_sub(1) };
-        (0..count).map(move |i| (r, i, pts[i], pts[(i + 1) % pts.len()]))
-    }
-    let midpoints = &mut rings.iter().enumerate().flat_map(|(r, pts)| edges(r, pts, closed)).map(|(r, i, a, b)| (a.midpoint(b).dist(p), r, i));
+    let all_edges = || rings.iter().enumerate().flat_map(|(r, pts)| {
+        let closes = closed && (pts.len() > 2 || (curved_polygon && pts.len() == 2));
+        let count = if closes { pts.len() } else { pts.len().saturating_sub(1) };
+        let slots = geometry.curve_controls(r);
+        (0..count).map(move |i| (r, i, pts[i], pts[(i + 1) % pts.len()], slots.get(i).copied().flatten()))
+    });
+    let midpoints = &mut all_edges().map(|(r, i, a, b, control)| {
+        let midpoint = control.map_or_else(|| a.midpoint(b), |c| geom::quadratic_point(a, c, b, 0.5));
+        (midpoint.dist(p), r, i)
+    });
     if let Some((ring, index)) = nearest(midpoints) {
         return Some(Hit::Midpoint { ring, index });
     }
-    let on_edges = &mut rings.iter().enumerate().flat_map(|(r, pts)| edges(r, pts, closed)).map(|(r, i, a, b)| (geom::distance_to_segment(p, a, b), r, i));
+    let mut samples = Vec::new();
+    let on_edges = &mut all_edges().map(|(r, i, a, b, control)| {
+        let distance = if let Some(c) = control {
+            if !geom::quadratic_bounds(a, c, b).expand(tolerance).contains(p) {
+                return (f64::INFINITY, r, i);
+            }
+            samples.clear();
+            samples.push(a);
+            geom::flatten_quadratic(a, c, b, geom::PATH_FLATNESS.min(tolerance * 0.25), &mut samples);
+            samples.windows(2).map(|w| geom::distance_to_segment(p, w[0], w[1])).fold(f64::INFINITY, f64::min)
+        } else {
+            geom::distance_to_segment(p, a, b)
+        };
+        (distance, r, i)
+    });
     if let Some((ring, index)) = nearest(on_edges) {
         return Some(Hit::Edge { ring, index });
     }
-    if let Geometry::Polygon { pts, holes } = geometry {
-        if geom::point_in_ring(p, pts) && !holes.iter().any(|h| geom::point_in_ring(p, h)) {
-            return Some(Hit::Inside);
+    let inside = |pts: &[Pt], holes: &[Vec<Pt>]| geom::point_in_ring(p, pts) && !holes.iter().any(|h| geom::point_in_ring(p, h));
+    match geometry {
+        Geometry::Polygon { pts, holes } => inside(pts, holes).then_some(Hit::Inside),
+        Geometry::CurvedPolygon { .. } => {
+            let (pts, holes) = geometry.flattened_polygon()?;
+            inside(&pts, &holes).then_some(Hit::Inside)
         }
+        _ => None,
     }
-    None
 }
 
 /// `hit_test` for a markup, which knows more than its geometry: a box or an
 /// ellipse drawn on the page is picked by its outline, and by its inside only
 /// where it is filled -- an empty frame round part of a drawing mustn't take
 /// every click on what's in it -- its corners resize it and no corner is added
-/// in the middle of an edge, and a pen stroke is picked only along the stroke.
+/// in the middle of an edge, and freehand ink is picked only along the stroke.
 pub fn hit_test_markup(m: &Markup, p: Pt, tolerance: f64) -> Option<Hit> {
     let filled = m.style.fill.is_some();
     match (m.kind, &m.geometry) {
@@ -96,7 +122,7 @@ pub fn hit_test_markup(m: &Markup, p: Pt, tolerance: f64) -> Option<Hit> {
                 (inside && filled).then_some(Hit::Inside)
             }
         }
-        (MarkupKind::Box, Geometry::Polygon { .. }) => match hit_test(&m.geometry, p, tolerance)? {
+        (MarkupKind::Box, Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. }) => match hit_test(&m.geometry, p, tolerance)? {
             Hit::Midpoint { ring, index } => Some(Hit::Edge { ring, index }),
             Hit::Inside if !filled => None,
             other => Some(other),

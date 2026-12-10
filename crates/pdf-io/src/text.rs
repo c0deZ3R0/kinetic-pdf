@@ -1,19 +1,22 @@
 //! Text boxes written as FreeText annotations: an appearance drawn from the
 //! same layout the app draws them with, in the fonts they're set in,
-//! embedded so every viewer shows the same thing; a callout line to where an
-//! arrow points; the plain words in /Contents for anything that reads only
-//! those; and the words with their formats in /KPDF, so the box comes back
-//! as it was typed.
+//! embedded so every viewer shows the same thing. A curved leader is drawn
+//! in /AP with a straight /CL fallback. /KPDF keeps the formatted words and
+//! exact leader control, and /Contents keeps the plain text.
 //!
 //! Each font is embedded once a file: a save looks for the program in the
 //! file before putting it in again, so boxes written on later saves share it.
+//!
+//! PATH: crates/pdf-io/src/text.rs
+//! CONSUMED BY: the incremental PDF annotation writer
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use markup_model::{callout_start, quantities, Frame, Geometry, Markup, Pt, TextBox};
+use markup_model::text::CurvedCallout;
+use markup_model::{callout_start, quantities, Frame, Geometry, Markup, Pt, Rect, TextBox};
 use pdf_content::lopdf::{dictionary, Dictionary, IncrementalDocument, Object, ObjectId, Stream};
 use text_layout::{catalogue, layout, Face};
 
@@ -51,24 +54,33 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
     if !fonts.is_empty() {
         resources.set("Font", fonts);
     }
-    let [left, bottom, right, top] = drawn.bbox;
+    let inner = Rect::around(corners).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
+    let (bbox, matrix, content, rect) = if let Some(leader) = drawn.leader_bounds {
+        // Bound the actual curve in user space. Transforming a local bounding
+        // rectangle would overestimate the extent of a rotated curve. Match
+        // /Rect to the form's /BBox so PDF viewers don't rescale the appearance.
+        let rect = inner.union(leader).expand(0.001); // allowance for rounded path operands
+        let transform = frame.matrix().map(|v| format!("{v:.12}")).join(" ");
+        ([rect.min.x, rect.min.y, rect.max.x, rect.max.y], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            format!("q {transform} cm\n{}Q\n", drawn.content), rect)
+    } else {
+        let [left, bottom, right, top] = drawn.bbox;
+        let placed = [(left, bottom), (right, bottom), (right, top), (left, top)].map(|(x, y)| frame.to_user(x, y));
+        let rect = Rect::around(&placed).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
+        (drawn.bbox, frame.matrix(), drawn.content, rect)
+    };
     let mut form = Stream::new(
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
-            "BBox" => reals([left, bottom, right, top]),
-            "Matrix" => reals(frame.matrix()),
+            "BBox" => reals(bbox),
+            "Matrix" => reals(matrix),
             "Resources" => resources,
         },
-        drawn.content.into_bytes(),
+        content.into_bytes(),
     );
     let _ = form.compress();
     let form = update.new_document.add_object(form);
-
-    // The box, and everything drawn, in user space.
-    let placed: Vec<Pt> = [(left, bottom), (right, bottom), (right, top), (left, top)].iter().map(|&(x, y)| frame.to_user(x, y)).collect();
-    let rect = markup_model::Rect::around(&placed).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
-    let inner = markup_model::Rect::around(corners).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
     let created = m.meta.created_ms.unwrap_or(now_ms);
     let mut d = dictionary! {
         "Type" => "Annot",
@@ -105,6 +117,8 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
     if let (Some(tip), Some((x, y))) = (words.callout, drawn.callout_from) {
         let from = frame.to_user(x, y);
         d.set("IT", name("FreeTextCallout"));
+        // FreeText /CL supports only straight segments. Keep the arrow tip
+        // first and the box attachment last, as with legacy callouts.
         d.set("CL", reals([tip.x, tip.y, from.x, from.y]));
         d.set("LE", name("ClosedArrow"));
     }
@@ -138,6 +152,8 @@ struct Drawn {
     states: Dictionary,
     bbox: [f64; 4],
     callout_from: Option<(f64, f64)>,
+    /// User-space painted bounds of a curved leader, if drawn.
+    leader_bounds: Option<Rect>,
 }
 
 /// The appearance of box `words`, styled as `m`, in the box's own space.
@@ -200,23 +216,40 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
     }
     let mut bbox = [0.0, 0.0, w, h];
     let mut callout_from = None;
+    let mut leader_bounds = None;
     if let Some(tip) = words.callout {
         let (tx, ty) = frame.to_box(tip);
         let (sx, sy) = callout_start(w, h, (tx, ty));
         callout_from = Some((sx, sy));
         let width = style.width.max(0.75);
-        let (dx, dy) = (tx - sx, ty - sy);
-        let length = dx.hypot(dy).max(f64::EPSILON);
-        let (ux, uy) = (dx / length, dy / length);
         let head = (width * 4.0).max(6.0);
-        let (bx, by) = (tx - ux * head, ty - uy * head);
-        let (px, py) = (-uy * head * 0.4, ux * head * 0.4);
-        let _ = writeln!(ops, "q /GSline gs {line_colour} RG {line_colour} rg {} w 1 J {} {} m {} {} l S", n(width), n(sx), n(sy), n(bx), n(by));
-        let _ = writeln!(ops, "{} {} m {} {} l {} {} l h f Q", n(tx), n(ty), n(bx + px), n(by + py), n(bx - px), n(by - py));
-        let reach = head + width;
-        bbox = [bbox[0].min(tx - reach), bbox[1].min(ty - reach), bbox[2].max(tx + reach), bbox[3].max(ty + reach)];
+        let curve = words.callout_control.filter(|c| c.is_finite()).and_then(|c| {
+            let (cx, cy) = frame.to_box(c);
+            CurvedCallout::new(Pt::new(sx, sy), Pt::new(cx, cy), Pt::new(tx, ty), head)
+        });
+        let _ = write!(ops, "q /GSline gs {line_colour} RG {line_colour} rg {} w 1 J {} {} m ", n(width), n(sx), n(sy));
+        if let Some(curve) = curve {
+            // Degree elevation preserves the quadratic exactly; PDF uses a
+            // cubic operator. The subcurve stops under its tangent head.
+            let c1 = curve.from + (curve.control - curve.from) * (2.0 / 3.0);
+            let c2 = curve.end + (curve.control - curve.end) * (2.0 / 3.0);
+            let [tip, left, right] = curve.head;
+            let _ = writeln!(ops, "{} {} {} {} {} {} c S", n(c1.x), n(c1.y), n(c2.x), n(c2.y), n(curve.end.x), n(curve.end.y));
+            let _ = writeln!(ops, "{} {} m {} {} l {} {} l h f Q", n(tip.x), n(tip.y), n(left.x), n(left.y), n(right.x), n(right.y));
+            leader_bounds = Some(curve.bounds(width, |p| frame.to_user(p.x, p.y)));
+        } else {
+            let (dx, dy) = (tx - sx, ty - sy);
+            let length = dx.hypot(dy).max(f64::EPSILON);
+            let (ux, uy) = (dx / length, dy / length);
+            let (bx, by) = (tx - ux * head, ty - uy * head);
+            let (px, py) = (-uy * head * 0.4, ux * head * 0.4);
+            let _ = writeln!(ops, "{} {} l S", n(bx), n(by));
+            let _ = writeln!(ops, "{} {} m {} {} l {} {} l h f Q", n(tx), n(ty), n(bx + px), n(by + py), n(bx - px), n(by - py));
+            let reach = head + width;
+            bbox = [bbox[0].min(tx - reach), bbox[1].min(ty - reach), bbox[2].max(tx + reach), bbox[3].max(ty + reach)];
+        }
     }
-    Drawn { content: ops, faces, states, bbox, callout_from }
+    Drawn { content: ops, faces, states, bbox, callout_from, leader_bounds }
 }
 
 /// A Type 0 font for the glyphs of `used`, its program embedded -- once a

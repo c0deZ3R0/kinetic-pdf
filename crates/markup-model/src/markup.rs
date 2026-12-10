@@ -3,14 +3,18 @@
 //!
 //! Style and metadata are plain serialisable data kept apart from any tool
 //! logic, so reusable tool presets can be stored later without changing them.
+//!
+//! PATH: crates/markup-model/src/markup.rs
+//! CONSUMED BY: the app, measurement model, and PDF I/O.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::geom::{Pt, Rect};
+use crate::geom::{self, Pt, Rect};
 use crate::id::{LayerId, MarkupId, PageIndex};
+use crate::text::{callout_start, Frame};
 use crate::viewport::ScaleRef;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -46,12 +50,50 @@ impl Markup {
         }
     }
 
-    /// Every place on the page it's at -- its geometry's points, and where a
-    /// text box's arrow points -- to take it somewhere else whole.
+    /// Bounds for placing the markup on a page, including a text callout's
+    /// shaft but not stroke or arrowhead padding. Invalid coordinates or a
+    /// callout without a usable text frame give `None`.
+    pub fn placement_bounds(&self) -> Option<Rect> {
+        if !self.geometry.is_finite() {
+            return None;
+        }
+        let bounds = self.geometry.bounds()?;
+        if !bounds.min.is_finite() || !bounds.max.is_finite() {
+            return None;
+        }
+        let Some(text) = self.extras.text.as_ref().filter(|_| self.kind == MarkupKind::Text) else { return Some(bounds) };
+        if text.callout_control.is_some_and(|p| !p.is_finite()) {
+            return None;
+        }
+        let Some(tip) = text.callout else { return Some(bounds) };
+        if !tip.is_finite() {
+            return None;
+        }
+        let Geometry::Polygon { pts, .. } = &self.geometry else { return None };
+        let frame = Frame::of(pts)?;
+        let (x, y) = frame.to_box(tip);
+        if ![frame.width, frame.height, x, y].into_iter().all(f64::is_finite) {
+            return None;
+        }
+        let (x, y) = callout_start(frame.width, frame.height, (x, y));
+        let start = frame.to_user(x, y);
+        if !start.is_finite() {
+            return None;
+        }
+        let leader = text.callout_control.map_or_else(|| Rect::from_corners(start, tip), |c| geom::quadratic_bounds(start, c, tip));
+        (leader.min.is_finite() && leader.max.is_finite()).then(|| bounds.union(leader))
+    }
+
+    /// Every place on the page it's at: geometry points and any callout's tip
+    /// and curve control, to take it somewhere else whole.
     pub fn for_each_place_mut(&mut self, mut f: impl FnMut(&mut Pt)) {
         self.geometry.for_each_point_mut(&mut f);
-        if let Some(tip) = self.extras.text.as_mut().and_then(|t| t.callout.as_mut()) {
-            f(tip);
+        self.for_each_callout_point_mut(f);
+    }
+
+    pub(crate) fn for_each_callout_point_mut(&mut self, f: impl FnMut(&mut Pt)) {
+        if let Some(text) = self.extras.text.as_mut() {
+            text.callout.iter_mut().chain(text.callout_control.iter_mut()).for_each(f);
         }
     }
 }
@@ -130,37 +172,201 @@ pub enum Geometry {
     Points { pts: Vec<Pt> },
     Ellipse { rect: Rect },
     Ink { strokes: Vec<Vec<Pt>> },
+    /// Open path with one control slot per pair of adjacent anchors.
+    /// `None` draws a straight segment; `Some` is a quadratic Bézier control.
+    /// Use this variant only when at least one slot is `Some`.
+    CurvedPath { anchors: Vec<Pt>, controls: Vec<Option<Pt>> },
+    /// Closed rings with no repeated closing anchor. Each anchor has one
+    /// outgoing control slot, including the edge from last to first. Keep
+    /// slots even for straight rings; use this variant only if any ring curves.
+    CurvedPolygon { pts: Vec<Pt>, controls: Vec<Option<Pt>>, holes: Vec<Vec<Pt>>, hole_controls: Vec<Vec<Option<Pt>>> },
+}
+
+/// One flattened ring or path. Missing slots are treated as straight for
+/// display; measurement validates the slot layout separately.
+fn flatten_path(pts: &[Pt], controls: &[Option<Pt>], closed: bool) -> Vec<Pt> {
+    let mut out = Vec::with_capacity(pts.len());
+    out.extend(pts.first().copied());
+    let count = if closed && pts.len() > 1 { pts.len() } else { pts.len().saturating_sub(1) };
+    for i in 0..count {
+        let end = pts[(i + 1) % pts.len()];
+        if let Some(&Some(control)) = controls.get(i) {
+            let before = out.len();
+            geom::flatten_quadratic(pts[i], control, end, geom::PATH_FLATNESS, &mut out);
+            if closed && pts.len() == 2 && out.len() == before + 1 {
+                // A shallow D or lens still needs a sample off its chord
+                // for the flattened ring to enclose any material.
+                out.insert(before, geom::quadratic_point(pts[i], control, end, 0.5));
+            }
+        } else {
+            out.push(end);
+        }
+    }
+    if closed {
+        strip_closing_point(&mut out);
+    }
+    out
+}
+
+fn strip_closing_point(pts: &mut Vec<Pt>) {
+    while pts.len() > 1 && pts.first() == pts.last() {
+        pts.pop();
+    }
 }
 
 impl Geometry {
+    /// The points of a line or open polyline, sampling any quadratic segments
+    /// in PDF user space. The flatness target is 0.01 point, with bounded
+    /// subdivision. Other shapes return an empty path.
+    pub fn flattened_path(&self) -> Vec<Pt> {
+        match self {
+            Geometry::Line { a, b } => vec![*a, *b],
+            Geometry::Polyline { pts } => pts.clone(),
+            Geometry::CurvedPath { anchors, controls } => flatten_path(anchors, controls, false),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The open path's halfway point by flattened length in PDF user space.
+    /// An empty or non-finite path gives `None`; a zero-length path gives its first point.
+    pub fn path_label_anchor(&self) -> Option<Pt> {
+        fn halfway(pts: &[Pt]) -> Option<Pt> {
+            let first = *pts.first()?;
+            let mut remaining = geom::path_length(pts, 1.0, 1.0) * 0.5;
+            if !remaining.is_finite() || !first.is_finite() {
+                return None;
+            }
+            if remaining == 0.0 {
+                return Some(first);
+            }
+            for pair in pts.windows(2) {
+                let distance = pair[0].dist(pair[1]);
+                if distance > 0.0 && remaining <= distance {
+                    return Some(pair[0] + (pair[1] - pair[0]) * (remaining / distance));
+                }
+                remaining -= distance;
+            }
+            pts.last().copied()
+        }
+        match self {
+            Geometry::Line { a, b } => halfway(&[*a, *b]),
+            Geometry::Polyline { pts } => halfway(pts),
+            Geometry::CurvedPath { .. } if self.is_finite() => halfway(&self.flattened_path()),
+            _ => None,
+        }
+    }
+
+    /// Builds a closed polygon without repeated closing anchors, padding
+    /// missing slots with `None` and discarding extra slots. All-straight
+    /// polygons keep the legacy variant.
+    pub fn polygon_with_controls(mut pts: Vec<Pt>, mut controls: Vec<Option<Pt>>, mut holes: Vec<Vec<Pt>>, mut hole_controls: Vec<Vec<Option<Pt>>>) -> Geometry {
+        strip_closing_point(&mut pts);
+        controls.resize(pts.len(), None);
+        hole_controls.resize_with(holes.len(), Vec::new);
+        for (hole, slots) in holes.iter_mut().zip(&mut hole_controls) {
+            strip_closing_point(hole);
+            slots.resize(hole.len(), None);
+        }
+        if controls.iter().chain(hole_controls.iter().flatten()).any(Option::is_some) {
+            Geometry::CurvedPolygon { pts, controls, holes, hole_controls }
+        } else {
+            Geometry::Polygon { pts, holes }
+        }
+    }
+
+    /// Vertex lists for the outline and cutouts, without repeated closure points.
+    /// Curves use the same flatness target as [`Self::flattened_path`].
+    pub fn flattened_polygon(&self) -> Option<(Vec<Pt>, Vec<Vec<Pt>>)> {
+        match self {
+            Geometry::Polygon { pts, holes } => {
+                let (mut pts, mut holes) = (pts.clone(), holes.clone());
+                strip_closing_point(&mut pts);
+                holes.iter_mut().for_each(strip_closing_point);
+                Some((pts, holes))
+            }
+            Geometry::CurvedPolygon { pts, controls, holes, hole_controls } => {
+                let outline = flatten_path(pts, controls, true);
+                let cutouts = holes.iter().enumerate().map(|(i, hole)| {
+                    flatten_path(hole, hole_controls.get(i).map_or(&[], Vec::as_slice), true)
+                }).collect();
+                Some((outline, cutouts))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn curve_controls(&self, ring: usize) -> &[Option<Pt>] {
+        match self {
+            Geometry::CurvedPath { controls, .. } | Geometry::CurvedPolygon { controls, .. } if ring == 0 => controls,
+            Geometry::CurvedPolygon { hole_controls, .. } => hole_controls.get(ring - 1).map_or(&[], Vec::as_slice),
+            _ => &[],
+        }
+    }
+
+    pub(crate) fn has_valid_polygon_controls(&self) -> bool {
+        let Geometry::CurvedPolygon { pts, controls, holes, hole_controls } = self else { return false };
+        controls.len() == pts.len()
+            && hole_controls.len() == holes.len()
+            && holes.iter().zip(hole_controls).all(|(hole, slots)| hole.len() == slots.len())
+            && controls.iter().chain(hole_controls.iter().flatten()).any(Option::is_some)
+    }
+
     /// Where scale resolution looks: the first point placed.
     pub fn first_point(&self) -> Option<Pt> {
         match self {
             Geometry::Line { a, .. } => Some(*a),
-            Geometry::Polyline { pts } | Geometry::Polygon { pts, .. } | Geometry::Points { pts } => pts.first().copied(),
+            Geometry::Polyline { pts } | Geometry::Polygon { pts, .. } | Geometry::CurvedPolygon { pts, .. } | Geometry::Points { pts } => pts.first().copied(),
+            Geometry::CurvedPath { anchors, .. } => anchors.first().copied(),
             Geometry::Ellipse { rect } => Some(rect.center()),
             Geometry::Ink { strokes } => strokes.iter().flatten().next().copied(),
         }
     }
 
-    /// The box around every point, cutouts and an ellipse's whole box
-    /// included. Strokes and labels aren't counted.
+    /// The box around the shape, including curve extrema, cutouts, and an
+    /// ellipse's whole box. Strokes and labels aren't counted.
     pub fn bounds(&self) -> Option<Rect> {
         match self {
             Geometry::Line { a, b } => Some(Rect::from_corners(*a, *b)),
             Geometry::Polyline { pts } | Geometry::Points { pts } => Rect::around(pts),
+            Geometry::CurvedPath { anchors, controls } => {
+                let mut bounds = Rect::around(anchors)?;
+                for (pair, control) in anchors.windows(2).zip(controls) {
+                    if let Some(control) = control {
+                        bounds = bounds.union(geom::quadratic_bounds(pair[0], *control, pair[1]));
+                    }
+                }
+                Some(bounds)
+            }
             Geometry::Polygon { pts, holes } => Rect::around(pts.iter().chain(holes.iter().flatten())),
+            Geometry::CurvedPolygon { pts, holes, .. } => {
+                let mut bounds = Rect::around(pts.iter().chain(holes.iter().flatten()))?;
+                for (r, ring) in std::iter::once(pts).chain(holes).enumerate() {
+                    if ring.len() < 2 {
+                        continue;
+                    }
+                    for (i, control) in self.curve_controls(r).iter().take(ring.len()).enumerate() {
+                        if let Some(c) = control {
+                            bounds = bounds.union(geom::quadratic_bounds(ring[i], *c, ring[(i + 1) % ring.len()]));
+                        }
+                    }
+                }
+                Some(bounds)
+            }
             Geometry::Ellipse { rect } => Some(*rect),
             Geometry::Ink { strokes } => Rect::around(strokes.iter().flatten()),
         }
     }
 
-    /// Every point, in a fixed order: the order handles and hashes use.
+    /// Vertex lists in handle order. Curved shapes expose anchors only, not
+    /// quadratic controls or sampled points.
     pub fn rings(&self) -> Vec<&[Pt]> {
         match self {
             Geometry::Line { a, b } => vec![std::slice::from_ref(a), std::slice::from_ref(b)],
             Geometry::Polyline { pts } | Geometry::Points { pts } => vec![pts],
-            Geometry::Polygon { pts, holes } => std::iter::once(pts.as_slice()).chain(holes.iter().map(Vec::as_slice)).collect(),
+            Geometry::CurvedPath { anchors, .. } => vec![anchors],
+            Geometry::Polygon { pts, holes } | Geometry::CurvedPolygon { pts, holes, .. } => {
+                std::iter::once(pts.as_slice()).chain(holes.iter().map(Vec::as_slice)).collect()
+            }
             Geometry::Ellipse { rect } => vec![std::slice::from_ref(&rect.min), std::slice::from_ref(&rect.max)],
             Geometry::Ink { strokes } => strokes.iter().map(Vec::as_slice).collect(),
         }
@@ -168,6 +374,13 @@ impl Geometry {
 
     pub fn is_finite(&self) -> bool {
         self.rings().iter().all(|r| r.iter().all(|p| p.is_finite()))
+            && match self {
+                Geometry::CurvedPath { controls, .. } => controls.iter().flatten().all(|p| p.is_finite()),
+                Geometry::CurvedPolygon { controls, hole_controls, .. } => {
+                    controls.iter().chain(hole_controls.iter().flatten()).flatten().all(|p| p.is_finite())
+                }
+                _ => true,
+            }
     }
 
     /// Moves every point by `d`.
@@ -175,9 +388,9 @@ impl Geometry {
         self.for_each_point_mut(|p| *p = *p + d);
     }
 
-    /// Changes every point with `f`, in `rings` order. An ellipse's box is
-    /// squared up again afterwards, so a map that turns it by quarter turns
-    /// keeps it a box.
+    /// Changes every point with `f`, in `rings` order, followed by any curve
+    /// controls. An ellipse's box is squared up afterwards, so a map that
+    /// turns it by quarter turns keeps it a box.
     pub fn for_each_point_mut(&mut self, mut f: impl FnMut(&mut Pt)) {
         match self {
             Geometry::Line { a, b } => {
@@ -185,7 +398,13 @@ impl Geometry {
                 f(b);
             }
             Geometry::Polyline { pts } | Geometry::Points { pts } => pts.iter_mut().for_each(f),
+            Geometry::CurvedPath { anchors, controls } => anchors.iter_mut().chain(controls.iter_mut().flatten()).for_each(f),
             Geometry::Polygon { pts, holes } => pts.iter_mut().chain(holes.iter_mut().flatten()).for_each(f),
+            Geometry::CurvedPolygon { pts, controls, holes, hole_controls } => {
+                let anchors = pts.iter_mut().chain(holes.iter_mut().flatten());
+                let controls = controls.iter_mut().chain(hole_controls.iter_mut().flatten()).flatten();
+                anchors.chain(controls).for_each(f);
+            }
             Geometry::Ellipse { rect } => {
                 f(&mut rect.min);
                 f(&mut rect.max);
@@ -195,9 +414,51 @@ impl Geometry {
         }
     }
 
+    fn curved_ring_mut(&mut self, ring: usize) -> Option<(&mut Vec<Pt>, &mut Vec<Option<Pt>>)> {
+        let Geometry::CurvedPolygon { pts, controls, holes, hole_controls } = self else { return None };
+        if ring == 0 { Some((pts, controls)) } else { Some((holes.get_mut(ring - 1)?, hole_controls.get_mut(ring - 1)?)) }
+    }
+
     /// Puts `point` into ring `ring` at `index`, moving what follows along:
-    /// how a point is added on an edge. Says whether it could.
+    /// how a point is added on an edge. On a curve, splits the controls at
+    /// t = 0.5 and places the new anchor at `point`. Says whether it could.
     pub fn insert_vertex(&mut self, ring: usize, index: usize, point: Pt) -> bool {
+        if let Geometry::CurvedPath { anchors, controls } = self {
+            if ring != 0 || index > anchors.len() || anchors.len() < 2 || controls.len() != anchors.len() - 1 {
+                return false;
+            }
+            match index {
+                0 => controls.insert(0, None),
+                i if i == anchors.len() => controls.push(None),
+                i => {
+                    if let Some(control) = controls[i - 1] {
+                        let (left, _, right) = geom::quadratic_halves(anchors[i - 1], control, anchors[i]);
+                        controls[i - 1] = Some(left);
+                        controls.insert(i, Some(right));
+                    } else {
+                        controls.insert(i, None);
+                    }
+                }
+            }
+            anchors.insert(index, point);
+            return true;
+        }
+        if let Some((pts, controls)) = self.curved_ring_mut(ring) {
+            let n = pts.len();
+            if index > n || n < 2 || controls.len() != n {
+                return false;
+            }
+            let next = index % n;
+            let prev = if next == 0 { n - 1 } else { next - 1 };
+            let right = controls[prev].map(|control| {
+                let (left, _, right) = geom::quadratic_halves(pts[prev], control, pts[next]);
+                controls[prev] = Some(left);
+                right
+            });
+            pts.insert(index, point);
+            controls.insert(index, right);
+            return true;
+        }
         let pts = match self {
             Geometry::Polyline { pts } | Geometry::Points { pts } if ring == 0 => pts,
             Geometry::Polygon { pts, .. } if ring == 0 => pts,
@@ -211,7 +472,7 @@ impl Geometry {
             },
             // A line has two ends and no room for a third point; adding one
             // makes it a run, which is a different kind of measurement.
-            Geometry::Line { .. } | Geometry::Ellipse { .. } | Geometry::Polyline { .. } | Geometry::Points { .. } => return false,
+            _ => return false,
         };
         if index > pts.len() {
             return false;
@@ -221,9 +482,48 @@ impl Geometry {
     }
 
     /// Takes a point out of a ring, if the shape still has enough points
-    /// afterwards: two for a run, three for an area, one for a cutout to be
-    /// worth keeping. Says whether it could.
+    /// afterwards: two for a run, three for a straight ring, one for count
+    /// marks. A curved ring can keep two if they still enclose area. The new
+    /// connection is straight; curves not incident to the removed anchor stay.
     pub fn remove_vertex(&mut self, ring: usize, index: usize) -> bool {
+        if let Geometry::CurvedPath { anchors, controls } = self {
+            if ring != 0 || index >= anchors.len() || anchors.len() <= 2 || controls.len() != anchors.len() - 1 {
+                return false;
+            }
+            if index == 0 || index == controls.len() {
+                controls.remove(index.min(controls.len() - 1));
+            } else {
+                controls.remove(index);
+                controls[index - 1] = None;
+            }
+            anchors.remove(index);
+            if controls.iter().all(Option::is_none) {
+                *self = Geometry::Polyline { pts: std::mem::take(anchors) };
+            }
+            return true;
+        }
+        if let Some((pts, slots)) = self.curved_ring_mut(ring) {
+            if index >= pts.len() || pts.len() <= 2 || slots.len() != pts.len() {
+                return false;
+            }
+            if pts.len() == 3 {
+                let (next, prev) = ((index + 1) % 3, (index + 2) % 3);
+                let d = flatten_path(&[pts[next], pts[prev]], &[slots[next], None], true);
+                if !geom::is_simple(&d) {
+                    return false;
+                }
+            }
+            pts.remove(index);
+            slots.remove(index);
+            let prev = if index == 0 { slots.len() - 1 } else { index - 1 };
+            slots[prev] = None;
+            if let Geometry::CurvedPolygon { pts, controls, holes, hole_controls } = self {
+                if !controls.iter().chain(hole_controls.iter().flatten()).any(Option::is_some) {
+                    *self = Geometry::Polygon { pts: std::mem::take(pts), holes: std::mem::take(holes) };
+                }
+            }
+            return true;
+        }
         let least = match (&self, ring) {
             (Geometry::Polygon { .. }, _) => 3,
             (Geometry::Points { .. }, _) => 1,
@@ -240,7 +540,7 @@ impl Geometry {
                 Some(stroke) => stroke,
                 None => return false,
             },
-            Geometry::Line { .. } | Geometry::Ellipse { .. } | Geometry::Polyline { .. } | Geometry::Points { .. } => return false,
+            _ => return false,
         };
         if index >= pts.len() || pts.len() <= least {
             return false;
@@ -265,8 +565,10 @@ impl Geometry {
                 (0, 1) => Some(b),
                 _ => None,
             },
-            Geometry::Polyline { pts } | Geometry::Points { pts } => (ring == 0).then(|| pts.get_mut(index)).flatten(),
-            Geometry::Polygon { pts, holes } => match ring {
+            Geometry::Polyline { pts } | Geometry::Points { pts } | Geometry::CurvedPath { anchors: pts, .. } => {
+                (ring == 0).then(|| pts.get_mut(index)).flatten()
+            }
+            Geometry::Polygon { pts, holes } | Geometry::CurvedPolygon { pts, holes, .. } => match ring {
                 0 => pts.get_mut(index),
                 r => holes.get_mut(r - 1)?.get_mut(index),
             },
@@ -282,8 +584,10 @@ impl Geometry {
                 (0, 1) => Some(*b),
                 _ => None,
             },
-            Geometry::Polyline { pts } | Geometry::Points { pts } => (ring == 0).then(|| pts.get(index).copied()).flatten(),
-            Geometry::Polygon { pts, holes } => match ring {
+            Geometry::Polyline { pts } | Geometry::Points { pts } | Geometry::CurvedPath { anchors: pts, .. } => {
+                (ring == 0).then(|| pts.get(index).copied()).flatten()
+            }
+            Geometry::Polygon { pts, holes } | Geometry::CurvedPolygon { pts, holes, .. } => match ring {
                 0 => pts.get(index).copied(),
                 r => holes.get(r - 1)?.get(index).copied(),
             },

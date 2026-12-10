@@ -260,6 +260,7 @@ impl App {
                     active_vertex: None,
                     placing: None,
                     colour: self.markup_color,
+                    opacity: 1.0,
                     width: self.markup_width,
                     dash: &[],
                     fill: None,

@@ -150,7 +150,7 @@ fn text_box(subject: &str, date: &str, reason: &str, mode: SignatureMode, size: 
         }
         paragraphs.push(Paragraph { runs, align: HAlign::Left });
     }
-    Ok(TextBox { paragraphs, valign: VAlign::Middle, padding: 0.0, fit: false, callout: None })
+    Ok(TextBox { paragraphs, valign: VAlign::Middle, padding: 0.0, fit: false, callout: None, callout_control: None })
 }
 fn within_bounds(laid: &text_layout::Laid, width: f32, height: f32) -> bool {
     !laid.lines.is_empty() && laid.height.is_finite() && laid.height <= height + 0.02

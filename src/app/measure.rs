@@ -1,16 +1,16 @@
-//! Measurement placement and rendering, shared with assistant markup proposals.
+//! Measurement and curve placement and rendering, shared with assistant markup proposals.
 //! PATH: src/app/measure.rs
 //! CONSUMED BY: the viewer and app/control/markups.
 //!
-//! Each is placed by clicking, snapping to the drawing as it goes (see
-//! `scale.rs` and the model's `snap`), and shows what it measures while it's
-//! being drawn, so the number is there before the shape is finished. A
+//! Clicks place anchors; Ctrl-drag bends incoming or closing edges opposite
+//! the drag. This also creates curved Line, Arrow and Pen strokes. Measurements
+//! show their value before the shape is finished. A
 //! measurement is a markup in the session like any other change: it undoes,
 //! counts as unsaved work, and is written as a standard measurement
 //! annotation.
 
 use markup_model::markup::{FillPattern, Geometry, LabelFont, MarkupKind};
-use markup_model::{quantities, Hit, MarkupId, Pt, Quantities, Scale};
+use markup_model::{quantities, Hit, MarkupId, Pt};
 
 use super::*;
 use crate::domain::MeasureMarkup;
@@ -18,9 +18,28 @@ use crate::domain::MeasureMarkup;
 /// Screen points from a measurement that still pick it.
 pub(super) const PICK_SLACK: f32 = 4.0;
 
-/// The page a measurement is being placed on, its kind, and the points
-/// placed so far with the pointer's as the last.
-pub(super) type Preview = (usize, MarkupKind, Vec<(f32, f32)>);
+type Point = (f32, f32);
+
+/// The draft geometry and its visible anchor dots, including a pending point.
+pub(super) struct Preview {
+    page: usize,
+    kind: MarkupKind,
+    points: Vec<Point>,
+    geometry: Geometry,
+}
+
+/// An eligible press defers placement until release distinguishes a straight
+/// Ctrl-click from a drag. Once dragged, returning to the origin is still a drag.
+struct CurvePress {
+    sheet: usize,
+    origin: Pos2,
+    endpoint: Point,
+    closing: bool,
+    straight: Point,
+    double: bool,
+    slack: f32,
+    control: Option<Point>,
+}
 
 /// Four corners in page coordinates, whichever direction the pointer moved.
 pub(super) fn rectangle_points(start: (f32, f32), end: (f32, f32)) -> Option<Vec<(f32, f32)>> {
@@ -36,26 +55,39 @@ pub(super) struct Placing {
     pub(super) page: usize,
     /// The points placed so far, in PDF user space.
     pub(super) points: Vec<(f32, f32)>,
-    /// Points taken back, newest last, to put down again.
-    pub(super) undone: Vec<(f32, f32)>,
+    /// One control per segment, straight segments included.
+    controls: Vec<Option<Point>>,
+    /// Anchors taken back with their incoming controls, newest last.
+    undone: Vec<(Point, Option<Point>)>,
+    press: Option<CurvePress>,
 }
 
 impl Placing {
     fn new(kind: MarkupKind, page: usize, at: (f32, f32)) -> Placing {
-        Placing { kind, page, points: vec![at], undone: Vec::new() }
+        Placing { kind, page, points: vec![at], controls: Vec::new(), undone: Vec::new(), press: None }
     }
 
-    fn place(&mut self, at: (f32, f32)) {
+    fn append(&mut self, at: Point, control: Option<Point>) {
+        if !self.points.is_empty() {
+            self.controls.push(control);
+        }
         self.points.push(at);
+    }
+
+    pub(super) fn place(&mut self, at: Point, control: Option<Point>) {
+        self.append(at, control);
         // A new point is a new course; what was taken back can't come back.
         self.undone.clear();
     }
 
     /// Takes the last point back. `false` if there was none.
     fn take_back(&mut self) -> bool {
+        if self.press.take().is_some() {
+            return true;
+        }
         match self.points.pop() {
             Some(point) => {
-                self.undone.push(point);
+                self.undone.push((point, self.controls.pop().flatten()));
                 true
             }
             None => false,
@@ -65,12 +97,38 @@ impl Placing {
     /// Puts back the last point taken back. `false` if there was none.
     fn put_back(&mut self) -> bool {
         match self.undone.pop() {
-            Some(point) => {
-                self.points.push(point);
+            Some((point, control)) => {
+                self.press = None;
+                self.append(point, control);
                 true
             }
             None => false,
         }
+    }
+
+    fn closes_at(&self, at: Point, slack: f32) -> bool {
+        self.kind == MarkupKind::Area && self.points.len() >= 2 && points_near(self.points[0], at, slack)
+    }
+
+    fn repeats_at(&self, at: Point, slack: f32) -> bool {
+        self.points.last().is_some_and(|&last| points_near(last, at, slack))
+    }
+
+    fn preview(&self, next: Option<(Point, Option<Point>)>) -> Preview {
+        self.preview_edges(next, None)
+    }
+
+    fn preview_edges(&self, next: Option<(Point, Option<Point>)>, closing: Option<Point>) -> Preview {
+        let mut points = self.points.clone();
+        let mut controls = self.controls.clone();
+        if let Some((point, control)) = next {
+            if !points.is_empty() {
+                controls.push(control);
+            }
+            points.push(point);
+        }
+        let geometry = path_geometry(self.kind, &points, &controls, closing);
+        Preview { page: self.page, kind: self.kind, points, geometry }
     }
 }
 
@@ -123,10 +181,10 @@ impl MeasureTool {
     /// What to tell the user while it's in use.
     pub(super) fn hint(self) -> &'static str {
         match self {
-            MeasureTool::Length => "Click each end of what you're measuring. Hold Ctrl to place a point exactly where the pointer is.",
-            MeasureTool::Polylength => "Click along the run. Double-click or press Enter to finish it; Ctrl+Z or Backspace takes back a point.",
-            MeasureTool::Area => "Click around the area. Double-click, press Enter, or click the first point again to close it; Ctrl+Z takes back a point.",
-            MeasureTool::Cutout => "Click around a hole inside an area already measured: its size comes off that area.",
+            MeasureTool::Length => "Click each end. Ctrl-click skips snapping; Ctrl-drag from the second end to bend the line opposite the drag.",
+            MeasureTool::Polylength => "Click along the run. Ctrl-drag from a new point to bend the incoming segment opposite the drag. Double-click or press Enter to finish; Ctrl+Z or Backspace takes back a point.",
+            MeasureTool::Area => "Click around the area; Ctrl-drag a new point (or the first point to close) to bend the edge opposite the drag. Double-click or press Enter to finish.",
+            MeasureTool::Cutout => "Click around a hole in a measured area. Ctrl-drag a new point or the first point to bend the edge opposite the drag.",
             MeasureTool::Count => "Click each thing you're counting. They go together as one count; Esc starts a new one.",
             MeasureTool::Angle => "Click along one arm, then the corner, then along the other.",
             MeasureTool::Radius => "Click the middle, then the edge.",
@@ -151,7 +209,7 @@ pub(super) fn least_points(kind: MarkupKind) -> usize {
 /// Points that finish a measurement of this kind, if a fixed number does.
 pub(super) fn finished_at(kind: MarkupKind) -> Option<usize> {
     match kind {
-        MarkupKind::Length | MarkupKind::Radius | MarkupKind::Diameter => Some(2),
+        MarkupKind::Length | MarkupKind::Line | MarkupKind::Arrow | MarkupKind::Pen | MarkupKind::Radius | MarkupKind::Diameter => Some(2),
         MarkupKind::Angle => Some(3),
         _ => None,
     }
@@ -161,7 +219,7 @@ pub(super) fn finished_at(kind: MarkupKind) -> Option<usize> {
 pub(super) fn geometry_of(kind: MarkupKind, points: &[(f32, f32)]) -> Geometry {
     let pts: Vec<Pt> = points.iter().map(|&(x, y)| Pt::new(f64::from(x), f64::from(y))).collect();
     match kind {
-        MarkupKind::Length => Geometry::Line { a: pts.first().copied().unwrap_or_default(), b: pts.last().copied().unwrap_or_default() },
+        MarkupKind::Length | MarkupKind::Line | MarkupKind::Arrow | MarkupKind::Pen => Geometry::Line { a: pts.first().copied().unwrap_or_default(), b: pts.last().copied().unwrap_or_default() },
         MarkupKind::Area => Geometry::Polygon { pts, holes: Vec::new() },
         MarkupKind::Count => Geometry::Points { pts },
         // A radius runs from the middle out, a diameter right across; either
@@ -187,10 +245,60 @@ fn implied_circle(kind: MarkupKind, geometry: &Geometry) -> Option<Vec<Pt>> {
     (r > 0.0).then(|| rim(centre, r, r))
 }
 
-/// What a measurement of `kind` through `points` would measure at `scale`.
-fn measured(kind: MarkupKind, points: &[(f32, f32)], page: usize, scale: Option<&Scale>) -> Option<Quantities> {
-    let markup = MeasureMarkup::new(page as u32, kind, geometry_of(kind, points));
-    quantities(&markup, scale).ok()
+fn path_geometry(kind: MarkupKind, points: &[Point], controls: &[Option<Point>], closing: Option<Point>) -> Geometry {
+    if closing.is_none() && controls.iter().all(Option::is_none) {
+        return geometry_of(kind, points);
+    }
+    let anchors = points.iter().copied().map(pdf_pt).collect();
+    let mut controls: Vec<_> = controls.iter().map(|control| control.map(pdf_pt)).collect();
+    if kind == MarkupKind::Area {
+        controls.push(closing.map(pdf_pt));
+        Geometry::polygon_with_controls(anchors, controls, Vec::new(), Vec::new())
+    } else {
+        Geometry::CurvedPath { anchors, controls }
+    }
+}
+
+/// Draw tools whose bare-page clicks can anchor a curve instead of starting
+/// their usual straight or freehand drag.
+pub(super) fn curved_draw_kind(tool: Option<crate::domain::MarkupKind>) -> Option<MarkupKind> {
+    use crate::domain::MarkupKind as Draw;
+    match tool? {
+        Draw::Line => Some(MarkupKind::Line),
+        Draw::Arrow => Some(MarkupKind::Arrow),
+        Draw::Pen => Some(MarkupKind::Pen),
+        _ => None,
+    }
+}
+
+fn push_cutout(geometry: &mut Geometry, cutout: Geometry) {
+    let (ring, controls) = match cutout {
+        Geometry::CurvedPolygon { pts, controls, .. } => (pts, Some(controls)),
+        Geometry::Polygon { pts, .. } => (pts, None),
+        _ => return,
+    };
+    if let Geometry::Polygon { pts, holes } = geometry {
+        if controls.is_none() {
+            holes.push(ring);
+            return;
+        }
+        let hole_controls = holes.iter().map(|h| vec![None; h.len()]).collect();
+        *geometry = Geometry::CurvedPolygon {
+            controls: vec![None; pts.len()], pts: std::mem::take(pts), holes: std::mem::take(holes), hole_controls,
+        };
+    }
+    if let Geometry::CurvedPolygon { holes, hole_controls, .. } = geometry {
+        hole_controls.push(controls.unwrap_or_else(|| vec![None; ring.len()]));
+        holes.push(ring);
+    }
+}
+
+fn pdf_pt((x, y): Point) -> Pt {
+    Pt::new(f64::from(x), f64::from(y))
+}
+
+fn points_near(a: Point, b: Point, slack: f32) -> bool {
+    pdf_pt(a).dist(pdf_pt(b)) <= f64::from(slack)
 }
 
 impl App {
@@ -238,6 +346,130 @@ impl App {
         }
     }
 
+    /// Holds a Ctrl press on the draft's page until the pointer makes it a
+    /// straight click or supplies a control for the incoming segment.
+    pub(super) fn start_curve_press(&mut self, sheet: usize) -> bool {
+        let Some(placing) = &self.placing else { return false };
+        let kind = placing.kind;
+        let enabled = match kind {
+            MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Area => self.measure_tool.and_then(MeasureTool::kind) == Some(kind),
+            MarkupKind::Line | MarkupKind::Arrow | MarkupKind::Pen => curved_draw_kind(self.tool) == Some(kind),
+            _ => false,
+        };
+        let Some(from) = placing.points.last().copied() else { return false };
+        if !enabled || self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet)) != Some(placing.page) {
+            return false;
+        }
+        let press = self.ctx.input(|i| i.events.iter().rev().find_map(|event| match *event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((pos, modifiers)),
+            _ => None,
+        }));
+        let Some((origin, modifiers)) = press.filter(|(_, modifiers)| modifiers.command) else { return false };
+        let Some(endpoint) = self.pdf_point(sheet, origin).filter(|&p| pdf_pt(p).is_finite()) else { return false };
+        // Ctrl-click still bypasses snapping, with Shift taking precedence as
+        // usual. A curve fixes the raw press, or the first anchor on a close.
+        let straight = if modifiers.shift && self.measure_tool.is_some() {
+            let p = markup_model::snap::straighten(pdf_pt(from), pdf_pt(endpoint));
+            (p.x as f32, p.y as f32)
+        } else {
+            endpoint
+        };
+        let slack = PICK_SLACK * self.points_per_screen(sheet);
+        let closing = placing.closes_at(endpoint, slack);
+        let endpoint = if closing { placing.points[0] } else { endpoint };
+        self.placing.as_mut().unwrap().press = Some(CurvePress { sheet, origin, endpoint, closing, straight, double: false, slack, control: None });
+        self.curve_capture = true;
+        true
+    }
+
+    pub(super) fn cancel_curve_press(&mut self) {
+        if let Some(placing) = self.placing.as_mut() {
+            placing.press = None;
+        }
+    }
+
+    /// Consume motion and release even when the pointer leaves the pressed
+    /// sheet. Replay events so a fast drag and its release can share a frame.
+    pub(super) fn update_curve_press(&mut self, fresh: bool, double: bool, clicked: Option<(usize, Pos2)>) {
+        use egui::{Event, PointerButton::Primary};
+        let Some(mut press) = self.placing.as_mut().and_then(|p| p.press.take()) else { return };
+        if fresh {
+            press.double = double;
+        }
+        let click_dist = self.ctx.options(|o| o.input_options.max_click_dist);
+        let (events, focused, down) = self.ctx.input(|i| {
+            let start = if fresh {
+                i.events.iter().rposition(|e| matches!(e, Event::PointerButton { button: Primary, pressed: true, .. })).map_or(0, |n| n + 1)
+            } else {
+                0
+            };
+            (i.events[start..].to_vec(), i.focused, i.pointer.primary_down())
+        });
+        if !focused {
+            return;
+        }
+        if fresh || !events.is_empty() || !down {
+            self.ctx.request_repaint();
+        }
+        for event in events {
+            let (pos, released) = match event {
+                Event::PointerMoved(pos) => (pos, false),
+                Event::PointerButton { pos, button: Primary, pressed: false, .. } => (pos, true),
+                Event::PointerGone | Event::PointerButton { button: Primary, pressed: true, .. } => return,
+                _ => continue,
+            };
+            if press.control.is_some() || pos.distance(press.origin) > click_dist {
+                let Some(pointer) = self.pdf_point(press.sheet, pos) else { return };
+                let control = super::drag::incoming_control(press.endpoint, pointer);
+                if !pdf_pt(control).is_finite() {
+                    return;
+                }
+                press.control = Some(control);
+            }
+            if released {
+                let placing = self.placing.as_mut().unwrap();
+                if let Some(control) = press.control {
+                    if press.closing {
+                        self.finish_measurement_with_closing(Some(control));
+                        return;
+                    }
+                    if placing.kind == MarkupKind::Area && placing.repeats_at(press.endpoint, press.slack) {
+                        return;
+                    }
+                    placing.place(press.endpoint, Some(control));
+                    if finished_at(placing.kind).is_some_and(|n| placing.points.len() >= n) {
+                        self.finish_measurement();
+                    }
+                } else if curved_draw_kind(self.tool) == Some(placing.kind) {
+                    if let Some((sheet, pos)) = clicked {
+                        self.click_draw_anchor(sheet, pos);
+                    }
+                } else {
+                    let (kind, page) = (placing.kind, placing.page);
+                    self.measure_click_at(kind, page, press.straight, press.double, press.slack);
+                }
+                return;
+            }
+        }
+        if down {
+            self.placing.as_mut().unwrap().press = Some(press);
+        }
+    }
+
+    /// A bare-page click anchors a future drawn curve. Notes and popup
+    /// dismissal still take priority, and leave no draft to undo.
+    pub(super) fn click_draw_anchor(&mut self, sheet: usize, pos: Pos2) {
+        let Some(kind) = curved_draw_kind(self.tool) else { return };
+        self.placing = None;
+        self.ctx.request_repaint();
+        if !self.click_page(sheet, pos) {
+            return;
+        }
+        let Some(page) = self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet)) else { return };
+        let Some(point) = self.pdf_point(sheet, pos) else { return };
+        self.placing = Some(Placing::new(kind, page, point));
+    }
+
     /// A click on `page` while a measurement tool is in use.
     pub(super) fn measure_click(&mut self, sheet: usize, pos: Pos2, double: bool) {
         let Some(tool) = self.measure_tool else { return };
@@ -248,6 +480,11 @@ impl App {
         let Some(point) = self.pdf_point(sheet, pos) else { return };
         let from = self.placing.as_ref().and_then(|p| p.points.last().copied());
         let (_, at) = self.snapped(sheet, point, from);
+        let slack = PICK_SLACK * self.points_per_screen(sheet);
+        self.measure_click_at(kind, page, at, double, slack);
+    }
+
+    fn measure_click_at(&mut self, kind: MarkupKind, page: usize, at: Point, double: bool, slack: f32) {
         // A count is added to as it goes rather than placed and finished, so
         // each mark stands on its own and undoes on its own.
         if kind == MarkupKind::Count {
@@ -257,24 +494,18 @@ impl App {
 
         // A click back on the first point closes an area.
         let closing = double
-            || self.placing.as_ref().is_some_and(|p| {
-                let slack = PICK_SLACK * self.points_per_screen(sheet);
-                kind == MarkupKind::Area
-                    && p.points.len() >= 3
-                    && p.points.first().is_some_and(|&(x, y)| (x - at.0).hypot(y - at.1) <= slack)
-            });
-        let slack = PICK_SLACK * self.points_per_screen(sheet);
+            || self.placing.as_ref().is_some_and(|p| p.page == page && p.closes_at(at, slack));
         // Pressing again where the last point went finishes the shape: that is
         // what a double click is, and the second press mustn't leave a point on
         // top of a point.
         let repeat = self.placing.as_ref().is_some_and(|p| {
-            p.page == page && p.points.last().is_some_and(|&(x, y)| (x - at.0).hypot(y - at.1) <= slack)
+            p.page == page && p.repeats_at(at, slack)
         });
         let closing = closing || (repeat && kind != MarkupKind::Length);
         match self.placing.as_mut() {
             Some(placing) if placing.page == page => {
                 if !closing && !repeat {
-                    placing.place(at);
+                    placing.place(at, None);
                 }
             }
             _ => self.placing = Some(Placing::new(kind, page, at)),
@@ -317,12 +548,30 @@ impl App {
     /// Keeps what's been placed, if it's enough to measure. A cutout goes
     /// into the area it was drawn in rather than becoming one of its own.
     pub(super) fn finish_measurement(&mut self) {
-        let Some(placing) = self.placing.take() else { return };
-        if placing.points.len() < least_points(placing.kind) {
+        self.finish_measurement_with_closing(None);
+    }
+
+    fn finish_measurement_with_closing(&mut self, closing: Option<Point>) {
+        let Some(mut placing) = self.placing.take() else { return };
+        let len = placing.points.len();
+        let area = placing.kind == MarkupKind::Area;
+        if len < least_points(placing.kind) && !(area && len == 2) {
             return;
         }
+        let geometry = path_geometry(placing.kind, &placing.points, &placing.controls, closing);
+        if area && (len == 2 || matches!(geometry, Geometry::CurvedPolygon { .. })) {
+            // The actual closed ring matters: two anchors can form a D or
+            // lens, but a chord out and straight back encloses nothing.
+            let valid = geometry.flattened_polygon().is_some_and(|(outer, _)| markup_model::geom::is_simple(&outer));
+            if !valid {
+                placing.press = None;
+                self.placing = Some(placing);
+                self.toast("An area needs a closed outline that encloses space without crossing itself.".to_owned());
+                return;
+            }
+        }
         if self.measure_tool == Some(MeasureTool::Cutout) {
-            self.cut_out(&placing);
+            self.cut_out(placing.page as u32, geometry);
             return;
         }
         let author = self.author_name();
@@ -332,7 +581,7 @@ impl App {
         let settings = self.held_tool().map(|key| self.tools.settings(key));
         let now = chrono::Utc::now().timestamp_millis();
         let Some(doc) = self.doc.as_mut() else { return };
-        let mut markup = MeasureMarkup::new(placing.page as u32, placing.kind, geometry_of(placing.kind, &placing.points));
+        let mut markup = MeasureMarkup::new(placing.page as u32, placing.kind, geometry);
         let preset_layer = settings.as_ref().map(|s| s.defaults.layer.clone()).unwrap_or_default();
         let preset_colour = settings.as_ref().and_then(|s| s.defaults.layer_colour);
         if let Some(settings) = settings {
@@ -350,10 +599,8 @@ impl App {
     /// Takes the ring just drawn out of the area it sits in. The area it
     /// belongs to is the smallest one holding its first point, so a cutout
     /// inside a cutout's area goes to the right one.
-    fn cut_out(&mut self, placing: &Placing) {
-        let ring: Vec<Pt> = placing.points.iter().map(|&(x, y)| Pt::new(f64::from(x), f64::from(y))).collect();
-        let Some(first) = ring.first().copied() else { return };
-        let page = placing.page as u32;
+    fn cut_out(&mut self, page: u32, cutout: Geometry) {
+        let Some(first) = cutout.first_point() else { return };
         let Some(doc) = self.doc.as_mut() else { return };
         let smallest = doc
             .session
@@ -361,7 +608,7 @@ impl App {
             .iter()
             // An area given a depth is a volume, and still takes cutouts.
             .filter(|(m, _)| m.page == page && matches!(m.kind, MarkupKind::Area | MarkupKind::Volume))
-            .filter(|(m, _)| matches!(&m.geometry, Geometry::Polygon { pts, .. } if markup_model::geom::point_in_ring(first, pts)))
+            .filter(|(m, _)| m.geometry.flattened_polygon().is_some_and(|(outer, _)| markup_model::geom::point_in_ring(first, &outer)))
             .min_by(|a, b| {
                 let size = |m: &MeasureMarkup| m.geometry.bounds().map_or(f64::MAX, |bounds| bounds.area());
                 size(a.0).total_cmp(&size(b.0))
@@ -371,8 +618,10 @@ impl App {
             self.toast("A cutout goes inside an area: draw the area first.".to_owned());
             return;
         };
-        if let Geometry::Polygon { holes, .. } = &mut area.geometry {
-            holes.push(ring);
+        push_cutout(&mut area.geometry, cutout);
+        if matches!(area.geometry, Geometry::CurvedPolygon { .. }) && quantities(&area, None).is_err() {
+            self.toast("Keep the cutout inside the area and clear of other cutouts.".to_owned());
+            return;
         }
         let id = area.id;
         doc.session.apply(crate::session::Command::ChangeMeasure(Box::new(area)));
@@ -391,7 +640,8 @@ impl App {
         }
         let (escape, enter, back, delete) = ctx.input_mut(|i| {
             (
-                i.consume_key(Modifiers::NONE, Key::Escape),
+                i.consume_key(Modifiers::NONE, Key::Escape)
+                    || (self.curve_capture && i.consume_key(Modifiers::COMMAND, Key::Escape)),
                 i.consume_key(Modifiers::NONE, Key::Enter),
                 i.consume_key(Modifiers::NONE, Key::Backspace),
                 i.consume_key(Modifiers::NONE, Key::Delete),
@@ -483,10 +733,12 @@ impl App {
         // A clip is a picture: its corners resize it, keeping its shape, and
         // anywhere else on it moves it. It has no points to add.
         // A text box likewise, its corners resizing it freely.
-        let kind = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).map(|m| m.kind);
-        // A frame or an oval drawn on the page is a box too, its corners resizing
-        // it freely, and a pen stroke has no points to drag or add.
-        if matches!(kind, Some(MarkupKind::Clip | MarkupKind::Text | MarkupKind::Box | MarkupKind::Ellipse | MarkupKind::Pen)) {
+        let markup = self.doc.as_ref().and_then(|d| d.session.measures().get(id));
+        let kind = markup.map(|m| m.kind);
+        // A frame or an oval resizes freely. Freehand ink, unlike a curved
+        // Pen stroke, doesn't expose anchor handles.
+        let freehand = markup.is_some_and(|m| m.kind == MarkupKind::Pen && !matches!(m.geometry, Geometry::CurvedPath { .. }));
+        if freehand || matches!(kind, Some(MarkupKind::Clip | MarkupKind::Text | MarkupKind::Box | MarkupKind::Ellipse)) {
             match hit {
                 Hit::Vertex { index, .. } if matches!(kind, Some(MarkupKind::Text | MarkupKind::Box | MarkupKind::Ellipse)) => self.drag = Some(Drag::TextCorner { id, corner: index, sheet }),
                 Hit::Vertex { index, .. } if kind == Some(MarkupKind::Clip) => self.drag = Some(Drag::ClipCorner { id, corner: index, sheet }),
@@ -563,24 +815,36 @@ impl App {
         }
     }
 
-    /// The measurement being placed, with the pointer as its next point: the
-    /// page, its kind, and the points, worked out before the pages are drawn
-    /// so the drawing itself needs nothing of the app.
+    /// Draft geometry, with the pointer as its next anchor or as the control
+    /// of a captured curve, worked out before the pages are drawn.
     pub(super) fn placing_preview(&self) -> Option<Preview> {
         if let Some(Drag::AreaRectangle { sheet, start, end }) = self.drag {
             let page = self.doc.as_ref()?.sheet_page(sheet)?;
             let points = rectangle_points(start, end)?;
-            return Some((page, MarkupKind::Area, points));
+            let geometry = geometry_of(MarkupKind::Area, &points);
+            return Some(Preview { page, kind: MarkupKind::Area, points, geometry });
         }
         let placing = self.placing.as_ref()?;
-        let mut points = placing.points.clone();
-        // What is being placed belongs to a page; the pointer is over a sheet
-        // showing it.
-        let sheet = self.doc.as_ref().and_then(|doc| doc.first_sheet_showing(placing.page));
-        if let Some(next) = sheet.and_then(|sheet| self.pointer_on_page(sheet)) {
-            points.push(next);
-        }
-        Some((placing.page, placing.kind, points))
+        let drawing = curved_draw_kind(self.tool) == Some(placing.kind);
+        let next = if let Some(press) = &placing.press {
+            match press.control {
+                Some(control) if press.closing => return Some(placing.preview_edges(None, Some(control))),
+                Some(_) if placing.kind == MarkupKind::Area && placing.repeats_at(press.endpoint, press.slack) => None,
+                Some(control) => Some((press.endpoint, Some(control))),
+                None if drawing || placing.closes_at(press.straight, press.slack) => None,
+                None => Some((press.straight, None)),
+            }
+        } else if drawing {
+            None
+        } else {
+            let sheet = self.doc.as_ref().and_then(|doc| doc.first_sheet_showing(placing.page));
+            sheet.and_then(|sheet| {
+                let point = self.pointer_on_page(sheet)?;
+                let slack = PICK_SLACK * self.points_per_screen(sheet);
+                (!placing.closes_at(point, slack)).then_some((point, None))
+            })
+        };
+        Some(placing.preview(next))
     }
 
     /// Where the pointer is on sheet `sheet`, snapped, while placing.
@@ -610,6 +874,7 @@ pub(super) struct Painting<'a> {
     pub(super) active_vertex: Option<(usize, usize)>,
     pub(super) placing: Option<&'a Preview>,
     pub(super) colour: crate::domain::Rgb,
+    pub(super) opacity: f32,
     pub(super) width: f32,
     pub(super) dash: &'a [f64],
     /// How the inside of what is being placed is filled, from the tool.
@@ -666,12 +931,24 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
         let stroke = Stroke::new((markup.style.width as f32 * per_point).max(1.0), colour);
         let dash = &markup.style.dash;
         let patterned = line_style::is_dashed(dash, per_point);
-        let points: Vec<Pos2> = outline_for(markup).iter().map(|&p| at(p)).collect();
+        let polygon = markup.geometry.flattened_polygon();
+        let points: Vec<Pos2> = if let Some((outer, _)) = &polygon {
+            if markup.kind == MarkupKind::Ellipse {
+                outline_for(markup).into_iter().map(at).collect()
+            } else {
+                outer.iter().copied().map(at).collect()
+            }
+        } else {
+            outline_for(markup).into_iter().map(at).collect()
+        };
+        let holes: Vec<Vec<Pos2>> = polygon.as_ref().map_or_else(Vec::new, |(_, holes)| {
+            holes.iter().map(|hole| hole.iter().copied().map(at).collect()).collect()
+        });
         // An area's triangles come from the session, worked out when it last
         // changed rather than every frame.
         let triangles: Vec<[Pos2; 3]> =
             measured.triangles.iter().map(|t| [at(t[0]), at(t[1]), at(t[2])]).collect();
-        let closed = matches!(markup.geometry, Geometry::Polygon { .. });
+        let closed = polygon.is_some();
         // The inside carries its own colour and transparency, apart from the
         // line's.
         let fill = markup.style.fill.map(|rgb| Fill {
@@ -696,18 +973,14 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
                 if patterned { line_style::paint_dashed(painter, &points, closed, stroke, dash, per_point); }
             }
         }
-        // An arrow's head: two strokes back from the tip, drawn solid.
-        if let (MarkupKind::Arrow, Geometry::Line { a, b }) = (markup.kind, &markup.geometry) {
-            let [left, right] = markup_model::geom::arrow_head(*a, *b, markup.style.width);
-            painter.add(Shape::line(vec![at(left), at(*b), at(right)], stroke));
+        if markup.kind == MarkupKind::Arrow {
+            paint_arrow_tip(painter, &markup.geometry, markup.style.width, stroke, &at);
         }
         // Ruled inside the outline and outside any cutout, the way the file's
         // own pattern is.
         if let (true, Some(fill)) = (closed, fill.filter(|f| f.pattern.is_ruled())) {
             let mut rings = vec![points.clone()];
-            if let Geometry::Polygon { holes, .. } = &markup.geometry {
-                rings.extend(holes.iter().map(|hole| hole.iter().map(|&p| at(p)).collect()));
-            }
+            rings.extend(holes.iter().cloned());
             paint_pattern(painter, &rings, fill, per_point);
         }
         // The arc says which of the two angles at the corner is measured.
@@ -723,17 +996,13 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
             }
         }
         // Cutouts: outlined, with nothing filled inside them.
-        if let Geometry::Polygon { holes, .. } = &markup.geometry {
-            for hole in holes {
-                let ring: Vec<Pos2> = hole.iter().map(|&p| at(p)).collect();
-                if !line_style::paint_dashed(painter, &ring, true, stroke, dash, per_point) {
-                    paint_joined(painter, &ring, true, stroke);
-                }
+        for ring in &holes {
+            if !line_style::paint_dashed(painter, ring, true, stroke, dash, per_point) {
+                paint_joined(painter, ring, true, stroke);
             }
         }
         // A frame or an oval offers its four corners and nothing between them; a
-        // pen stroke has no points to offer, so is outlined like what is picked
-        // out along with it.
+        // freehand pen stroke has no handles, so it gets a selection outline.
         let drawn_box = matches!(markup.kind, MarkupKind::Box | MarkupKind::Ellipse);
         if how.active == Some(markup.id) && drawn_box {
             if let Geometry::Polygon { pts, .. } = &markup.geometry {
@@ -741,8 +1010,8 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
                     painter.rect_filled(Rect::from_center_size(at(*corner), vec2(8.0, 8.0)), CornerRadius::same(1), ACCENT);
                 }
             }
-        } else if how.active == Some(markup.id) && markup.kind != MarkupKind::Pen {
-            paint_handles(painter, &markup.geometry, how.active_vertex, matches!(markup.geometry, Geometry::Polygon { .. }), &at);
+        } else if how.active == Some(markup.id) && !matches!(markup.geometry, Geometry::Ink { .. }) {
+            paint_handles(painter, &markup.geometry, how.active_vertex, closed, &at);
         } else if how.active == Some(markup.id) || how.picked.contains(&markup.id) {
             // Picked out with it: outlined as a drawn markup is. Only the one
             // the page has picked out offers its corners to drag.
@@ -753,7 +1022,7 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
             Ok(q) => q.text(markup.kind, &units, precision),
             Err(e) => Some(e.to_string()),
         };
-        if let (Some(text), Some(middle)) = (text, label_spot(&markup.geometry, &points, &at)) {
+        if let (Some(text), Some(middle)) = (text, label_spot(&markup.geometry, &points, &triangles, &at)) {
             let label = Label {
                 colour: to_color32(markup.style.label_colour.unwrap_or(markup.style.stroke)),
                 font: markup.style.label_font,
@@ -775,19 +1044,16 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     let scale = crate::app::scale::page_scale(doc, page);
     let units = scale.map_or(Default::default(), |s| s.display);
     let precision = scale.map_or(Default::default(), |s| s.precision);
-    let Some((on, kind, points)) = how.placing.filter(|(on, ..)| *on == page) else { return };
-    // Drawn from the shape the points would make, so a circle shows as a
-    // circle while it is being placed rather than as the line across it.
-    let geometry = geometry_of(*kind, points);
-    let screen: Vec<Pos2> = outline_of(&geometry).iter().map(|&p| at(p)).collect();
-    let placed: Vec<Pos2> = points.iter().map(|&(x, y)| at(Pt::new(f64::from(x), f64::from(y)))).collect();
-    let colour = to_color32(how.colour);
+    let Some(Preview { kind, points, geometry, .. }) = how.placing.filter(|preview| preview.page == page) else { return };
+    let outline = outline_of(geometry);
+    let screen: Vec<Pos2> = outline.iter().copied().map(at).collect();
+    let placed: Vec<Pos2> = points.iter().map(|&point| at(pdf_pt(point))).collect();
+    let colour = to_color32(how.colour).gamma_multiply(how.opacity);
     let stroke = Stroke::new((how.width * per_point).max(1.0), colour);
     // The one being placed changes every frame anyway, so its triangles are
     // worked out here.
-    let placing_triangles: Vec<[Pos2; 3]> = if *kind == MarkupKind::Area && !how.cutting_out {
-        let ring: Vec<Pt> = screen.iter().map(|p| Pt::new(f64::from(p.x), f64::from(p.y))).collect();
-        markup_model::geom::triangulate(&ring).into_iter().map(|t| [pos2(t[0].x as f32, t[0].y as f32), pos2(t[1].x as f32, t[1].y as f32), pos2(t[2].x as f32, t[2].y as f32)]).collect()
+    let placing_triangles: Vec<[Pos2; 3]> = if *kind == MarkupKind::Area {
+        markup_model::geom::triangulate(&outline).into_iter().map(|t| t.map(at)).collect()
     } else {
         Vec::new()
     };
@@ -796,11 +1062,12 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
         _ => {
             let closed = *kind == MarkupKind::Area;
             let patterned = line_style::is_dashed(how.dash, per_point);
-            paint_shape(painter, &screen, &placing_triangles, closed, how.fill, if patterned { Stroke::NONE } else { stroke });
+            let fill = how.fill.filter(|_| !how.cutting_out);
+            paint_shape(painter, &screen, &placing_triangles, closed, fill, if patterned { Stroke::NONE } else { stroke });
             if patterned { line_style::paint_dashed(painter, &screen, closed, stroke, how.dash, per_point); }
             // Ruled while it is being placed as well as once it is down: an
             // area drawn with a hatch should look hatched as it is drawn.
-            if let (MarkupKind::Area, Some(fill)) = (*kind, how.fill.filter(|f| f.pattern.is_ruled())) {
+            if let (MarkupKind::Area, Some(fill)) = (*kind, fill.filter(|f| f.pattern.is_ruled())) {
                 if !placing_triangles.is_empty() {
                     paint_pattern(painter, std::slice::from_ref(&screen), fill, per_point);
                 }
@@ -810,9 +1077,12 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     if *kind == MarkupKind::Angle {
         paint_arc(painter, &placed, stroke, how.dash, per_point);
     }
+    if *kind == MarkupKind::Arrow {
+        paint_arrow_tip(painter, geometry, f64::from(how.width), stroke, &at);
+    }
     // The circle grows with the line as it is drawn, so its size is there
     // before the second click.
-    if let Some(circle) = implied_circle(*kind, &geometry) {
+    if let Some(circle) = implied_circle(*kind, geometry) {
         let circle: Vec<_> = circle.iter().map(|&p| at(p)).collect();
         if !line_style::paint_dashed(painter, &circle, false, stroke, how.dash, per_point) {
             painter.add(Shape::line(circle, stroke));
@@ -821,9 +1091,10 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     for point in &placed {
         painter.circle_filled(*point, 3.0, colour);
     }
-    if points.len() >= least_points(*kind) {
-        if let Some(q) = measured(*kind, points, *on, scale) {
-            if let (Some(text), Some(middle)) = (q.text(*kind, &units, precision), label_spot(&geometry, &screen, &at)) {
+    if points.len() >= least_points(*kind) || (*kind == MarkupKind::Area && !placing_triangles.is_empty()) {
+        let markup = MeasureMarkup::new(page as u32, *kind, geometry.clone());
+        if let Ok(q) = quantities(&markup, scale) {
+            if let (Some(text), Some(middle)) = (q.text(*kind, &units, precision), label_spot(geometry, &screen, &placing_triangles, &at)) {
                 paint_label(painter, middle, &text, how.label, per_point);
             }
         }
@@ -833,12 +1104,42 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
 
 /// Where a measurement's number is written: in the middle of what a count or
 /// a circle covers, and otherwise along or inside the shape itself.
-fn label_spot(geometry: &Geometry, points: &[Pos2], at: &impl Fn(Pt) -> Pos2) -> Option<Pos2> {
+fn label_spot(geometry: &Geometry, points: &[Pos2], triangles: &[[Pos2; 3]], at: &impl Fn(Pt) -> Pos2) -> Option<Pos2> {
     match geometry {
         Geometry::Points { .. } | Geometry::Ellipse { .. } => geometry.bounds().map(|b| at(b.center())),
-        Geometry::Polygon { .. } => label_at(points, true),
-        _ => label_at(points, false),
+        Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. } => {
+            let area = |t: &[Pos2; 3]| {
+                let (ab, ac) = (t[1] - t[0], t[2] - t[0]);
+                (ab.x * ac.y - ab.y * ac.x).abs()
+            };
+            triangles.iter().max_by(|a, b| area(a).total_cmp(&area(b)))
+                .map(|t| t[0] + ((t[1] - t[0]) + (t[2] - t[0])) / 3.0)
+                .or_else(|| points.first().copied())
+        }
+        _ => geometry.path_label_anchor().map(at),
     }
+}
+
+/// A solid head aligned with the final edge, even when the shaft is dashed.
+fn paint_arrow_tip(painter: &egui::Painter, geometry: &Geometry, width: f64, stroke: Stroke, at: &impl Fn(Pt) -> Pos2) {
+    if let Some((from, to)) = arrow_tip(geometry) {
+        let [left, right] = markup_model::geom::arrow_head(from, to, width);
+        painter.add(Shape::line(vec![at(left), at(to), at(right)], stroke));
+    }
+}
+
+fn arrow_tip(geometry: &Geometry) -> Option<(Pt, Pt)> {
+    let (anchors, controls): (&[Pt], &[Option<Pt>]) = match geometry {
+        Geometry::Line { a, b } => return Some((*a, *b)),
+        Geometry::Polyline { pts } => (pts, &[]),
+        Geometry::CurvedPath { anchors, controls } => (anchors, controls),
+        _ => return None,
+    };
+    anchors.windows(2).enumerate().rev().find_map(|(i, pair)| {
+        let (a, tip) = (pair[0], pair[1]);
+        let from = controls.get(i).copied().flatten().filter(|&c| c != tip).unwrap_or(a);
+        (from != tip).then_some((from, tip))
+    })
 }
 
 /// A cross at each place counted, so a mark shows where it was put without
@@ -880,44 +1181,6 @@ fn paint_arc(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: &[f
         .collect();
     if !line_style::paint_dashed(painter, &arc, false, stroke, dash, scale) {
         painter.add(Shape::line(arc, stroke));
-    }
-}
-
-/// Where a shape's label goes: half way along a line, and inside an area
-/// rather than at the average of its corners, which for a shape with a notch
-/// in it can fall outside the shape altogether.
-fn label_at(points: &[Pos2], area: bool) -> Option<Pos2> {
-    match points {
-        [] => None,
-        [one] => Some(*one),
-        many if area => {
-            // The middle of its largest triangle is always within it.
-            let ring: Vec<Pt> = many.iter().map(|p| Pt::new(f64::from(p.x), f64::from(p.y))).collect();
-            let biggest = markup_model::geom::triangulate(&ring).into_iter().max_by(|a, b| {
-                markup_model::geom::signed_area(a).abs().total_cmp(&markup_model::geom::signed_area(b).abs())
-            });
-            match biggest {
-                Some(t) => Some(pos2(
-                    ((t[0].x + t[1].x + t[2].x) / 3.0) as f32,
-                    ((t[0].y + t[1].y + t[2].y) / 3.0) as f32,
-                )),
-                None => Some(many[0]),
-            }
-        }
-        many => {
-            // Half way along, by length, so a long run labels where the eye
-            // follows it rather than where its corners happen to average.
-            let total: f32 = many.windows(2).map(|w| w[0].distance(w[1])).sum();
-            let mut left = total / 2.0;
-            for w in many.windows(2) {
-                let step = w[0].distance(w[1]);
-                if left <= step || step == 0.0 {
-                    return Some(w[0] + (w[1] - w[0]) * if step > 0.0 { left / step } else { 0.0 });
-                }
-                left -= step;
-            }
-            many.last().copied()
-        }
     }
 }
 
@@ -1106,8 +1369,9 @@ pub(super) fn outline_for(markup: &MeasureMarkup) -> Vec<Pt> {
 
 pub(super) fn outline_of(geometry: &Geometry) -> Vec<Pt> {
     match geometry {
-        Geometry::Line { a, b } => vec![*a, *b],
-        Geometry::Polyline { pts } | Geometry::Points { pts } | Geometry::Polygon { pts, .. } => pts.clone(),
+        Geometry::Line { .. } | Geometry::Polyline { .. } | Geometry::CurvedPath { .. } => geometry.flattened_path(),
+        Geometry::Points { pts } | Geometry::Polygon { pts, .. } => pts.clone(),
+        Geometry::CurvedPolygon { .. } => geometry.flattened_polygon().map_or_else(Vec::new, |(outer, _)| outer),
         // Drawn as a ring of points around the rim, closing on itself.
         Geometry::Ellipse { rect } => rim(rect.center(), rect.width() / 2.0, rect.height() / 2.0),
         Geometry::Ink { strokes } => strokes.first().cloned().unwrap_or_default(),
@@ -1188,13 +1452,23 @@ fn paint_handles(painter: &egui::Painter, geometry: &Geometry, active: Option<(u
     // A count's marks aren't joined up, so there are no edges to add one in.
     let joined = !matches!(geometry, Geometry::Points { .. });
     for (r, ring) in rings.iter().enumerate() {
-        let edges = match (joined, closed && ring.len() > 2) {
+        let closes = closed && (ring.len() > 2 || (ring.len() == 2 && matches!(geometry, Geometry::CurvedPolygon { .. })));
+        let edges = match (joined, closes) {
             (false, _) => 0,
             (true, true) => ring.len(),
             (true, false) => ring.len().saturating_sub(1),
         };
         for i in 0..edges {
-            let middle = at(ring[i]).lerp(at(ring[(i + 1) % ring.len()]), 0.5);
+            let (a, b) = (ring[i], ring[(i + 1) % ring.len()]);
+            let controls = match geometry {
+                Geometry::CurvedPath { controls, .. } => Some(controls),
+                Geometry::CurvedPolygon { controls, .. } if r == 0 => Some(controls),
+                Geometry::CurvedPolygon { hole_controls, .. } => hole_controls.get(r - 1),
+                _ => None,
+            };
+            let middle = controls.and_then(|c| c.get(i)).copied().flatten().map_or_else(
+                || at(a).lerp(at(b), 0.5), |c| at(markup_model::geom::quadratic_point(a, c, b, 0.5)),
+            );
             let box_ = Rect::from_center_size(middle, vec2(6.0, 6.0));
             painter.rect_filled(box_, CornerRadius::same(1), SURFACE);
             painter.rect_stroke(box_, CornerRadius::same(1), Stroke::new(1.0, ACCENT), StrokeKind::Middle);
@@ -1209,6 +1483,7 @@ fn paint_handles(painter: &egui::Painter, geometry: &Geometry, active: Option<(u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::tests::HeadlessOutput;
     use markup_model::markup::Geometry;
 
     #[test]
@@ -1331,18 +1606,395 @@ mod tests {
     #[test]
     fn points_are_taken_back_and_put_down_again_while_drawing() {
         let mut placing = Placing::new(MarkupKind::Area, 0, (10.0, 10.0));
-        placing.place((20.0, 10.0));
-        placing.place((20.0, 20.0));
+        placing.place((20.0, 10.0), None);
+        placing.place((20.0, 20.0), None);
         assert!(placing.take_back() && placing.take_back());
         assert_eq!(placing.points, [(10.0, 10.0)]);
         assert!(placing.put_back());
         assert_eq!(placing.points, [(10.0, 10.0), (20.0, 10.0)]);
         // Placing another point is a new course: what was taken back is gone.
-        placing.place((30.0, 30.0));
+        placing.place((30.0, 30.0), None);
         assert!(!placing.put_back());
         // Taking back every point leaves the tool in hand, with nothing drawn.
         assert!(placing.take_back() && placing.take_back() && placing.take_back());
         assert!(placing.points.is_empty() && !placing.take_back());
+    }
+
+    struct Gesture {
+        app: App,
+        ctx: egui::Context,
+        frame: eframe::Frame,
+    }
+
+    impl Gesture {
+        fn new(tool: Option<MeasureTool>) -> Self {
+            let (mut app, ctx) = super::super::tests::app_with_a_document();
+            let page = PageGeometry { rotation: 0, bounds: PdfBox { left: 17.0, bottom: 23.0, right: 617.0, top: 823.0 } };
+            app.doc.as_mut().unwrap().geometry = vec![Some(page); 3];
+            if let Some(tool) = tool {
+                app.set_measure_tool(Some(tool));
+            } else {
+                app.take_up_drawing(crate::domain::MarkupKind::Line);
+            }
+            let mut gesture = Self { app, ctx, frame: eframe::Frame::_new_kittest() };
+            for _ in 0..2 {
+                gesture.run(Modifiers::NONE, vec![]);
+            }
+            gesture
+        }
+
+        fn run(&mut self, modifiers: Modifiers, mut events: Vec<egui::Event>) {
+            events.insert(0, egui::Event::ModifiersChanged(modifiers));
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0))), events, ..Default::default() };
+            let mut output = HeadlessOutput(self.ctx.run_ui(raw, |ui| eframe::App::ui(&mut self.app, ui, &mut self.frame)));
+            output.textures_delta.clear();
+        }
+
+        fn at(&self, x: f32, y: f32) -> Pos2 {
+            let rect = self.app.page_rects[&0];
+            rect.min + vec2(x * rect.width(), y * rect.height())
+        }
+
+        fn pdf(&self, pos: Pos2) -> Pt {
+            pdf_pt(self.app.pdf_point(0, pos).unwrap())
+        }
+
+        fn control(&self, pivot: Pos2, pointer: Pos2) -> Pt {
+            let point = |pos| self.app.pdf_point(0, pos).unwrap();
+            pdf_pt(super::super::drag::incoming_control(point(pivot), point(pointer)))
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+            self.run(modifiers, vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                pos, pressed, modifiers, button: egui::PointerButton::Primary,
+            }]);
+        }
+
+        fn click(&mut self, pos: Pos2, modifiers: Modifiers) {
+            self.button(pos, true, modifiers);
+            self.button(pos, false, modifiers);
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            self.run(modifiers, vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        }
+
+        fn saved(&self) -> Vec<(MarkupKind, Geometry)> {
+            self.app.doc.as_ref().unwrap().session.measures().iter().map(|(m, _)| (m.kind, m.geometry.clone())).collect()
+        }
+    }
+
+    #[test]
+    fn ctrl_drag_length_down_and_right_bends_up_and_left_from_the_fixed_endpoint() {
+        let mut ui = Gesture::new(Some(MeasureTool::Length));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b) = (ui.at(0.2, 0.15), ui.at(0.7, 0.15));
+        let drag = b + vec2(12.0, 18.0);
+        ui.click(a, ctrl); // No incoming segment yet.
+        ui.button(b, true, ctrl);
+        assert!(ui.saved().is_empty());
+        ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(drag)]); // Releasing Ctrl doesn't change the gesture.
+        let preview = ui.app.placing_preview().unwrap().geometry;
+        let Geometry::CurvedPath { anchors, controls } = &preview else { panic!("expected a curved path") };
+        let (start, end, pointer) = (ui.pdf(a), ui.pdf(b), ui.pdf(drag));
+        assert_eq!(*anchors, vec![start, end]);
+        let control = controls[0].unwrap();
+        // PDF user space is y-up, unlike the pointer's screen coordinates.
+        assert!(pointer.x > end.x && pointer.y < end.y);
+        assert!(control.x < end.x && control.y > end.y);
+        assert!(control.midpoint(pointer).dist(end) < 0.001);
+        let halfway = markup_model::geom::quadratic_point(start, control, end, 0.5);
+        let on_chord = markup_model::geom::quadratic_point(start, end, end, 0.5);
+        assert!(halfway.x < on_chord.x && halfway.y > on_chord.y);
+        assert_eq!(outline_of(&preview), preview.flattened_path());
+        assert!(outline_of(&preview).len() > 2 && ui.saved().is_empty());
+        ui.button(drag, false, Modifiers::NONE);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Length, preview)]);
+        assert!(ui.app.placing.is_none());
+        ui.app.undo_step(false);
+        assert!(ui.saved().is_empty());
+    }
+
+    #[test]
+    fn ctrl_click_length_with_small_slip_keeps_legacy_line_and_press_position() {
+        let mut ui = Gesture::new(Some(MeasureTool::Length));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b) = (ui.at(0.2, 0.15), ui.at(0.7, 0.15));
+        ui.click(a, ctrl);
+        ui.button(b, true, ctrl);
+        ui.button(b + vec2(1.0, 1.0), false, ctrl);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Length, Geometry::Line { a: ui.pdf(a), b: ui.pdf(b) })]);
+    }
+
+    #[test]
+    fn polyline_draft_undo_redo_cancel_and_finish_keep_controls_with_their_segments() {
+        let mut ui = Gesture::new(Some(MeasureTool::Polylength));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b, c, d, e) = (ui.at(0.2, 0.15), ui.at(0.45, 0.15), ui.at(0.7, 0.15), ui.at(0.5, 0.29), ui.at(0.75, 0.34));
+        ui.click(a, ctrl);
+        ui.click(b, ctrl);
+        ui.button(c, true, ctrl);
+        ui.button(d, false, ctrl);
+        let expected = Geometry::CurvedPath { anchors: vec![ui.pdf(a), ui.pdf(b), ui.pdf(c)], controls: vec![None, Some(ui.control(c, d))] };
+        assert_eq!(ui.app.placing.as_ref().unwrap().preview(None).geometry, expected);
+        ui.app.undo_step(false);
+        assert!(matches!(ui.app.placing.as_ref().unwrap().preview(None).geometry, Geometry::Polyline { .. }));
+        ui.app.undo_step(true);
+        assert_eq!(ui.app.placing.as_ref().unwrap().preview(None).geometry, expected);
+        ui.button(e, true, ctrl);
+        ui.run(ctrl, vec![egui::Event::PointerMoved(d)]);
+        ui.app.undo_step(false); // Cancels the uncommitted drag, not the previous segment.
+        ui.button(d, false, ctrl);
+        assert_eq!(ui.app.placing.as_ref().unwrap().preview(None).geometry, expected);
+        ui.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Polylength, expected)]);
+        ui.click(a, ctrl);
+        ui.button(b, true, ctrl);
+        ui.run(ctrl, vec![egui::Event::PointerMoved(d)]);
+        ui.key(Key::Escape, ctrl);
+        ui.button(d, false, Modifiers::NONE);
+        assert!(ui.app.placing.is_none() && ui.saved().len() == 1);
+
+        ui.click(a, ctrl);
+        ui.button(c, true, ctrl);
+        ui.button(d, false, ctrl);
+        ui.click(c, ctrl); // A repeat on the last anchor finishes without adding one.
+        assert!(ui.app.placing.is_none());
+        assert!(ui.saved().contains(&(MarkupKind::Polylength, Geometry::CurvedPath {
+            anchors: vec![ui.pdf(a), ui.pdf(c)], controls: vec![Some(ui.control(c, d))],
+        })));
+    }
+
+    #[test]
+    fn draw_line_click_then_ctrl_drag_curves_but_ordinary_drag_stays_straight() {
+        let mut ui = Gesture::new(None);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b, c) = (ui.at(0.2, 0.15), ui.at(0.7, 0.15), ui.at(0.5, 0.3));
+        ui.click(a, Modifiers::NONE);
+        assert!(ui.saved().is_empty());
+        ui.button(b, true, ctrl);
+        ui.button(c, false, ctrl);
+        let curve = (MarkupKind::Line, Geometry::CurvedPath { anchors: vec![ui.pdf(a), ui.pdf(b)], controls: vec![Some(ui.control(b, c))] });
+        assert_eq!(ui.saved(), vec![curve.clone()]);
+        ui.click(b, Modifiers::NONE); // A prior anchor must not affect an ordinary drag.
+        ui.button(a, true, Modifiers::NONE);
+        ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(c)]);
+        ui.button(c, false, Modifiers::NONE);
+        let straight = (MarkupKind::Line, Geometry::Line { a: ui.pdf(a), b: ui.pdf(c) });
+        let saved = ui.saved();
+        assert!(saved.len() == 2 && saved.contains(&curve) && saved.contains(&straight), "{saved:?}");
+        assert!(ui.app.placing.is_none());
+    }
+
+    #[test]
+    fn draw_line_clicks_open_notes_and_dismiss_popups_without_leaving_a_draft() {
+        let mut ui = Gesture::new(None);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (bare, note, legacy) = (ui.at(0.5, 0.1), ui.at(0.22, 0.15), ui.at(0.75, 0.15));
+        let bounds = |at: Pos2| {
+            let p = ui.pdf(at);
+            PdfBox::spanning([p.x as f32 - 10.0, p.y as f32 - 5.0], [p.x as f32 + 10.0, p.y as f32 + 5.0])
+        };
+        let (note_bounds, legacy_bounds) = (bounds(note), bounds(legacy));
+        let doc = ui.app.doc.as_mut().unwrap();
+        doc.session.apply(Command::AddHighlights(vec![Highlight {
+            key: None, page: 0, quads: vec![note_bounds], color: [1.0, 1.0, 0.0],
+            comment: "Highlight note".into(), author: String::new(), snippet: String::new(),
+        }]));
+        doc.session.apply(Command::AddMarkup(Markup {
+            key: None, page: 0, kind: crate::domain::MarkupKind::Rectangle, points: vec![], bounds: legacy_bounds,
+            color: [1.0, 0.0, 0.0], width: 1.0, style: Default::default(), name: String::new(),
+            comment: "Markup note".into(), author: String::new(),
+        }));
+
+        ui.click(bare, Modifiers::NONE);
+        assert!(ui.app.placing.is_some(), "the bare page can anchor a curve");
+        ui.click(note, Modifiers::NONE);
+        assert!(matches!(ui.app.popup.as_ref().map(|p| &p.mode), Some(PopupMode::Edit(_))));
+        assert!(ui.app.placing.is_none(), "opening a note drops the previous anchor");
+        ui.click(bare, Modifiers::NONE);
+        assert!(ui.app.popup.is_none() && ui.app.placing.is_none(), "dismissal is not an anchor click");
+
+        ui.click(bare, Modifiers::NONE);
+        assert!(ui.app.placing.is_some());
+        ui.click(legacy, ctrl); // A captured Ctrl press that doesn't become a drag still opens the note.
+        assert!(matches!(ui.app.popup.as_ref().map(|p| &p.mode), Some(PopupMode::Markup(_))));
+        assert!(ui.app.placing.is_none());
+        ui.click(bare, Modifiers::NONE);
+        assert!(ui.app.popup.is_none() && ui.app.placing.is_none());
+        ui.key(Key::Z, ctrl);
+        assert!(ui.app.doc.as_ref().unwrap().session.markups().is_empty(), "Ctrl+Z undoes the document edit");
+    }
+
+    #[test]
+    fn ordinary_area_drag_still_places_a_straight_rectangle() {
+        let mut ui = Gesture::new(Some(MeasureTool::Area));
+        let none = Modifiers::NONE;
+        let (a, b) = (ui.at(0.25, 0.18), ui.at(0.7, 0.45));
+        ui.button(a, true, none);
+        ui.run(none, vec![egui::Event::PointerMoved(b)]);
+        ui.button(b, false, none);
+        let (a, b) = (ui.pdf(a), ui.pdf(b));
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, Geometry::Polygon {
+            pts: vec![a, Pt::new(b.x, a.y), b, Pt::new(a.x, b.y)], holes: vec![],
+        })]);
+    }
+
+    #[test]
+    fn area_curves_incoming_and_closing_edges_and_cutout_controls_survive_undo() {
+        let mut ui = Gesture::new(Some(MeasureTool::Area));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let none = Modifiers::NONE;
+        let (a, b, c, d) = (ui.at(0.25, 0.18), ui.at(0.7, 0.18), ui.at(0.7, 0.45), ui.at(0.25, 0.45));
+        let (outgoing_drag, closing_drag) = (ui.at(0.92, 0.24), ui.at(0.32, 0.05));
+        ui.click(a, none);
+        ui.button(b, true, ctrl);
+        ui.button(outgoing_drag, false, ctrl);
+        ui.app.undo_step(false);
+        assert!(ui.app.placing.as_ref().unwrap().controls.is_empty());
+        ui.app.undo_step(true);
+        ui.click(c, none);
+        ui.click(d, none);
+        // Closing locks onto the first anchor even if the press is a little off.
+        ui.button(a + vec2(1.0, 0.0), true, ctrl);
+        ui.run(ctrl, vec![egui::Event::PointerMoved(closing_drag)]);
+        let outer = vec![ui.pdf(a), ui.pdf(b), ui.pdf(c), ui.pdf(d)];
+        let controls = vec![Some(ui.control(b, outgoing_drag)), None, None, Some(ui.control(a, closing_drag))];
+        let before = Geometry::CurvedPolygon { pts: outer.clone(), controls: controls.clone(), holes: vec![], hole_controls: vec![] };
+        assert_eq!(ui.app.placing_preview().unwrap().geometry, before);
+        assert!(ui.saved().is_empty());
+        ui.button(closing_drag, false, ctrl);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, before.clone())]);
+
+        let mut styled = MeasureMarkup::new(0, MarkupKind::Area, before.clone());
+        super::super::tools::ToolSettings::new(super::super::tools::ToolKey::Measure(MeasureTool::Area)).apply(&mut styled);
+        assert!(styled.style.fill.is_some());
+
+        ui.app.set_measure_tool(Some(MeasureTool::Cutout));
+        let (e, f, g, drag) = (ui.at(0.34, 0.25), ui.at(0.54, 0.25), ui.at(0.44, 0.36), ui.at(0.34, 0.17));
+        ui.click(e, none);
+        ui.click(f, none);
+        ui.click(g, none);
+        ui.button(e, true, ctrl);
+        ui.button(drag, false, ctrl);
+        let after = Geometry::CurvedPolygon {
+            pts: outer, controls,
+            holes: vec![vec![ui.pdf(e), ui.pdf(f), ui.pdf(g)]],
+            hole_controls: vec![vec![None, None, Some(ui.control(e, drag))]],
+        };
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, after.clone())]);
+        let (flat_outer, flat_holes) = after.flattened_polygon().unwrap();
+        assert!(flat_outer.len() > 4 && flat_holes[0].len() > 3);
+        assert_ne!(flat_outer.first(), flat_outer.last());
+        assert_ne!(flat_holes[0].first(), flat_holes[0].last());
+        ui.app.undo_step(false);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, before)]);
+        ui.app.undo_step(true);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, after)]);
+    }
+
+    #[test]
+    fn two_anchor_area_accepts_a_d_or_lens_but_not_a_straight_foldback() {
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let none = Modifiers::NONE;
+        for (outgoing, closing) in [(false, true), (true, false), (true, true)] {
+            let mut ui = Gesture::new(Some(MeasureTool::Area));
+            let (a, b, outgoing_drag, closing_drag) = (ui.at(0.25, 0.24), ui.at(0.7, 0.24), ui.at(0.92, 0.36), ui.at(0.02, 0.08));
+            ui.click(a, none);
+            if outgoing {
+                ui.button(b, true, ctrl);
+                ui.button(outgoing_drag, false, ctrl);
+            } else {
+                ui.click(b, none);
+                ui.key(Key::Enter, none);
+                assert!(ui.saved().is_empty());
+                ui.click(a, none);
+                assert!(ui.saved().is_empty());
+                assert_eq!(ui.app.placing.as_ref().unwrap().points.len(), 2, "no duplicate anchor on a rejected close");
+            }
+            if closing {
+                ui.button(a, true, ctrl);
+                ui.button(closing_drag, false, ctrl);
+            } else {
+                ui.key(Key::Enter, none);
+            }
+            let expected = Geometry::CurvedPolygon {
+                pts: vec![ui.pdf(a), ui.pdf(b)],
+                controls: vec![outgoing.then(|| ui.control(b, outgoing_drag)), closing.then(|| ui.control(a, closing_drag))],
+                holes: vec![], hole_controls: vec![],
+            };
+            assert_eq!(ui.saved(), vec![(MarkupKind::Area, expected.clone())]);
+            assert!(quantities(&MeasureMarkup::new(0, MarkupKind::Area, expected), None).is_ok());
+        }
+    }
+
+    #[test]
+    fn cutout_promotes_an_existing_polygon_only_when_a_hole_is_curved() {
+        let ring = |n| vec![Pt::new(n, n), Pt::new(n + 1.0, n), Pt::new(n, n + 1.0)];
+        let mut polygon = Geometry::Polygon { pts: ring(0.0), holes: vec![] };
+        push_cutout(&mut polygon, Geometry::Polygon { pts: ring(1.0), holes: vec![] });
+        assert!(matches!(polygon, Geometry::Polygon { .. }));
+        let control = Some(Pt::new(2.4, 2.3));
+        push_cutout(&mut polygon, Geometry::polygon_with_controls(ring(2.0), vec![control], vec![], vec![]));
+        push_cutout(&mut polygon, Geometry::Polygon { pts: ring(3.0), holes: vec![] });
+        assert_eq!(polygon, Geometry::CurvedPolygon {
+            pts: ring(0.0), controls: vec![None; 3], holes: vec![ring(1.0), ring(2.0), ring(3.0)],
+            hole_controls: vec![vec![None; 3], vec![control, None, None], vec![None; 3]],
+        });
+    }
+
+    #[test]
+    fn draw_arrow_and_pen_can_curve_without_changing_ordinary_drags() {
+        use crate::domain::MarkupKind as Draw;
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        for (tool, kind) in [(Draw::Arrow, MarkupKind::Arrow), (Draw::Pen, MarkupKind::Pen)] {
+            let mut ui = Gesture::new(None);
+            ui.app.take_up_drawing(tool);
+            let (a, b, c, d) = (ui.at(0.2, 0.15), ui.at(0.7, 0.15), ui.at(0.5, 0.3), ui.at(0.65, 0.4));
+            ui.click(a, Modifiers::NONE);
+            ui.button(b, true, ctrl);
+            ui.run(ctrl, vec![egui::Event::PointerMoved(c)]);
+            let control = ui.control(b, c);
+            let expected = Geometry::CurvedPath { anchors: vec![ui.pdf(a), ui.pdf(b)], controls: vec![Some(control)] };
+            assert_eq!(ui.app.placing_preview().unwrap().geometry, expected);
+            if kind == MarkupKind::Arrow {
+                assert_eq!(arrow_tip(&expected), Some((control, ui.pdf(b))));
+            }
+            let at = |p: Pt| pos2(2.0 * p.x as f32, p.y as f32);
+            assert_eq!(label_spot(&expected, &[], &[], &at), expected.path_label_anchor().map(at));
+            ui.button(c, false, ctrl);
+            assert_eq!(ui.saved(), vec![(kind, expected)]);
+            ui.button(a, true, Modifiers::NONE);
+            ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(c)]);
+            ui.button(d, false, Modifiers::NONE);
+            let saved = ui.saved();
+            assert_eq!(saved.len(), 2);
+            assert!(saved.iter().any(|(k, g)| *k == kind && match (kind, g) {
+                (MarkupKind::Arrow, Geometry::Line { a: start, b: end }) => *start == ui.pdf(a) && *end == ui.pdf(d),
+                (MarkupKind::Pen, Geometry::Ink { strokes }) => strokes[0].len() >= 3,
+                _ => false,
+            }), "{saved:?}");
+        }
+    }
+
+    #[test]
+    fn ctrl_drag_without_a_draw_anchor_leaves_arrow_and_radius_straight() {
+        let mut ui = Gesture::new(None);
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b, c) = (ui.at(0.2, 0.15), ui.at(0.7, 0.15), ui.at(0.5, 0.3));
+        ui.app.take_up_drawing(crate::domain::MarkupKind::Arrow);
+        ui.button(a, true, ctrl);
+        ui.run(ctrl, vec![egui::Event::PointerMoved(c)]);
+        ui.button(c, false, ctrl);
+        let arrow = (MarkupKind::Arrow, Geometry::Line { a: ui.pdf(a), b: ui.pdf(c) });
+        assert_eq!(ui.saved(), vec![arrow.clone()]);
+        ui.app.set_measure_tool(Some(MeasureTool::Radius));
+        ui.click(a, ctrl);
+        ui.button(b, true, ctrl);
+        ui.button(c, false, ctrl);
+        let radius = (MarkupKind::Radius, Geometry::Line { a: ui.pdf(a), b: ui.pdf(b) });
+        let saved = ui.saved();
+        assert!(saved.len() == 2 && saved.contains(&arrow) && saved.contains(&radius), "{saved:?}");
     }
 
     #[test]

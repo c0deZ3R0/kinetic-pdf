@@ -1,8 +1,10 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips keep their annotation slots.
+//! Curves publish sampled /Vertices or /InkList and a cubic appearance;
+//! /KPDF retains exact anchors and controls.
 //!
 //! PATH: crates/pdf-io/src/write.rs
-//! CONSUMED BY: pdf_io::append, Kinetic PDF saves and unsaved verification renders
+//! CONSUMED BY: pdf_io::append, document saves, verification renders and persistence tests
 
 use std::collections::{HashMap, HashSet};
 
@@ -14,6 +16,7 @@ use pdf_content::lopdf::{dictionary, Dictionary, Document, IncrementalDocument, 
 pub use pdf_content::objects::copy_object;
 
 use crate::appearance::{appearance, form_dict};
+use crate::curve;
 use crate::measure::measure_dict;
 use crate::values::{name, pdf_date, points, real, reals, text};
 use crate::Error;
@@ -27,6 +30,8 @@ use crate::Error;
 /// sees the shape and the appearance, and its quantity in /Contents.
 fn subtype(kind: MarkupKind, geometry: &Geometry) -> Result<(&'static str, Option<&'static str>), Error> {
     match (kind, geometry) {
+        (MarkupKind::Length, Geometry::Polyline { .. }) => Ok(("PolyLine", Some("PolyLineDimension"))),
+        (MarkupKind::Line | MarkupKind::Arrow, Geometry::Polyline { .. }) => Ok(("PolyLine", None)),
         (MarkupKind::Length, _) => Ok(("Line", Some("LineDimension"))),
         (MarkupKind::Polylength, _) => Ok(("PolyLine", Some("PolyLineDimension"))),
         (MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume, _) => Ok(("Polygon", Some("PolygonDimension"))),
@@ -182,7 +187,28 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 }
 
 fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Markup, page: ObjectId, now_ms: i64) -> Result<Dictionary, Error> {
-    let (subtype, intent) = subtype(m.kind, &m.geometry)?;
+    let fallback = curve::fallback(m.kind, &m.geometry)?;
+    if matches!(m.kind, MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume) {
+        if let Geometry::Polygon { pts, holes } = &m.geometry {
+            if pts.len() < 3 || holes.iter().any(|h| h.len() < 3) {
+                return Err(Error::Invalid("a straight polygon ring needs at least three vertices".into()));
+            }
+        }
+    }
+    // Removing a pen path's last curve can leave a straight line or polyline
+    // in the model. Save it as one ordinary Ink stroke, never /L or /Vertices.
+    let straight_pen = match (m.kind, &m.geometry) {
+        (MarkupKind::Pen, Geometry::Line { .. } | Geometry::Polyline { .. }) => {
+            let pts = m.geometry.flattened_path();
+            if !curve::valid_vertices(&pts, 2) {
+                return Err(Error::Invalid("a pen path without usable /InkList".into()));
+            }
+            Some(Geometry::Ink { strokes: vec![pts] })
+        }
+        _ => None,
+    };
+    let standard = fallback.as_ref().or(straight_pen.as_ref()).unwrap_or(&m.geometry);
+    let (subtype, intent) = subtype(m.kind, standard)?;
     let resolved = measures.scales.resolve(m.page, m.geometry.first_point(), m.scale_ref);
     let scale = resolved.map(|(s, _)| s);
     let result = quantities(m, scale);
@@ -250,7 +276,7 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
     if let Some(fill) = m.style.fill {
         d.set("IC", reals(fill.map(f64::from)));
     }
-    match &m.geometry {
+    match standard {
         Geometry::Line { a, b } => {
             d.set("L", points(&[*a, *b]));
             // An arrow's head is the line's end, as other programs write it.
@@ -261,7 +287,14 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
         }
         // A frame or an oval is its box, whose corners are in /KPDF.
         Geometry::Polygon { .. } if matches!(m.kind, MarkupKind::Box | MarkupKind::Ellipse) => {}
-        Geometry::Polyline { pts } | Geometry::Polygon { pts, .. } => d.set("Vertices", points(pts)),
+        Geometry::Polyline { pts } => {
+            d.set("Vertices", points(pts));
+            legacy_chord(&mut d, m.kind, pts);
+            if m.kind == MarkupKind::Arrow {
+                d.set("LE", vec![name("None"), name("OpenArrow")]);
+            }
+        }
+        Geometry::Polygon { pts, .. } => d.set("Vertices", points(pts)),
         // A count's marks go in /KPDF /Points, below; /Vertices carries them
         // too, since a /Polygon must have it, and every viewer draws the
         // appearance in preference to it.
@@ -270,13 +303,20 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
         Geometry::Ellipse { .. } => {}
         Geometry::Ink { strokes } if m.kind == MarkupKind::Pen => d.set("InkList", strokes.iter().map(|s| points(s)).collect::<Vec<_>>()),
         Geometry::Ink { .. } => return Err(Error::Invalid(format!("{:?} markup with the wrong geometry", m.kind))),
+        Geometry::CurvedPath { .. } | Geometry::CurvedPolygon { .. } => unreachable!("curves have sampled standard geometry"),
     }
     // Only what is measured carries a /Measure: a frame drawn round a piece
     // of the drawing is no measurement, whatever the page's scale.
     if let (Some((s, _)), true) = (resolved, m.kind.is_measurement()) {
         d.set("Measure", measures.reference(update, s.id)?);
     }
-    d.set("KPDF", kpdf(m, &result, resolved.map(|(s, v)| v.map_or_else(|| s.id.to_nm(), |v| v.to_nm())), scale));
+    let mut private = kpdf(m, &result, resolved.map(|(s, v)| v.map_or_else(|| s.id.to_nm(), |v| v.to_nm())), scale);
+    if let Some(fallback) = &fallback {
+        curve::write(&mut private, &m.geometry, fallback);
+    } else if let Some(ink) = &straight_pen {
+        private.set("GeomHash", text(&geom_hash_hex(ink, scale)));
+    }
+    d.set("KPDF", private);
 
     // Keys read from the file that nothing here models go back as they were,
     // unless we now write that key ourselves.
@@ -286,6 +326,14 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
         }
     }
     Ok(d)
+}
+
+/// Older Kinetic PDF builds read these kinds from /L regardless of subtype.
+/// Standard readers use /Vertices for a /PolyLine; give older builds a chord.
+fn legacy_chord(annot: &mut Dictionary, kind: MarkupKind, pts: &[markup_model::Pt]) {
+    if matches!(kind, MarkupKind::Length | MarkupKind::Line | MarkupKind::Arrow) && pts.len() >= 2 {
+        annot.set("L", points(&[pts[0], pts[pts.len() - 1]]));
+    }
 }
 
 /// A clip as a stamp: its drawing, copied in from the PDF it carries, is the
@@ -471,7 +519,7 @@ pub(crate) fn kpdf(
     }
     k.set("GeomHash", text(&geom_hash_hex(&m.geometry, scale)));
     for (key, value) in &m.extras.raw_kpdf {
-        if !k.has(key) {
+        if !k.has(key) && !curve::KEYS.contains(&key.as_slice()) {
             k.set(key.clone(), crate::values::from_raw(value));
         }
     }

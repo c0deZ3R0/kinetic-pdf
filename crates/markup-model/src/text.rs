@@ -4,11 +4,15 @@
 //!
 //! The box itself is the markup's geometry: its four corners, the text's
 //! bottom left first and on round anticlockwise, as a clip's are. Its border
-//! and background are the markup's `Style`: the line, and the fill.
+//! and background are the markup's `Style`. Callout controls are PDF points;
+//! the view and PDF appearance share the curved leader's drawing geometry.
+//!
+//! PATH: crates/markup-model/src/text.rs
+//! CONSUMED BY: markup editing, text layout and PDF appearances
 
 use serde::{Deserialize, Serialize};
 
-use crate::geom::Pt;
+use crate::geom::{quadratic_bounds, quadratic_point, Pt, Rect};
 use crate::markup::Rgb;
 
 /// A text box's words and how they're set.
@@ -30,6 +34,67 @@ pub struct TextBox {
     /// pointing at the same place.
     #[serde(default)]
     pub callout: Option<Pt>,
+    /// Quadratic Bézier control in user space; absent for a straight leader.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callout_control: Option<Pt>,
+}
+
+/// Curved leader shaft and tangent-aligned arrowhead, in one coordinate space.
+/// The shaft is an exact subcurve, ending inside the head rather than leaving
+/// a stroke cap exposed at the tip.
+#[derive(Clone, Copy, Debug)]
+pub struct CurvedCallout {
+    pub from: Pt,
+    pub control: Pt,
+    pub end: Pt,
+    pub head: [Pt; 3],
+}
+
+impl CurvedCallout {
+    pub fn new(from: Pt, control: Pt, tip: Pt, head_length: f64) -> Option<Self> {
+        let (leg, chord) = (tip - control, tip - from);
+        let tangent = if leg.len() > f64::EPSILON { leg } else { chord };
+        let length = tangent.len();
+        if !length.is_finite() || length <= f64::EPSILON {
+            return None;
+        }
+        let axis = tangent * (1.0 / length);
+        let normal = Pt::new(-axis.y, axis.x);
+        let base = tip - axis * head_length;
+        let wing = normal * (head_length * 0.4);
+
+        // Walk backwards from the tip within the triangle. A quadratic can
+        // double back, so search each triangle edge's first exit separately:
+        // each side starts at zero and has at most one positive crossing;
+        // along the tangent, stop at the projection's first maximum.
+        let speed = 2.0 * leg.dot(axis);
+        let accel = chord.dot(axis) - speed;
+        let mut trim = if accel < 0.0 { (-speed / (2.0 * accel)).min(1.0) } else { 1.0 };
+        let side = chord.dot(normal).abs();
+        if side > 0.0 {
+            let denominator = side - 0.4 * accel;
+            if denominator > 0.0 {
+                trim = trim.min(0.4 * speed / denominator);
+            }
+        }
+        if trim * (speed + accel * trim) > head_length * 0.75 {
+            let (mut lo, mut hi) = (0.0, trim);
+            for _ in 0..24 {
+                let mid = (lo + hi) * 0.5;
+                if mid * (speed + accel * mid) > head_length * 0.75 { hi = mid; } else { lo = mid; }
+            }
+            trim = lo;
+        }
+        let t = 1.0 - trim;
+        Some(Self { from, control: from * (1.0 - t) + control * t, end: quadratic_point(from, control, tip, t), head: [tip, base + wing, base - wing] })
+    }
+
+    /// Bounds of the round-stroked shaft and filled head after a rigid mapping.
+    pub fn bounds(self, width: f64, map: impl Fn(Pt) -> Pt) -> Rect {
+        let [tip, left, right] = self.head.map(&map);
+        quadratic_bounds(map(self.from), map(self.control), map(self.end)).expand(width / 2.0)
+            .union(Rect::from_corners(tip, tip)).union(Rect::from_corners(left, right))
+    }
 }
 
 /// One paragraph: runs of text in one line of flow, aligned as a whole.
@@ -140,7 +205,7 @@ impl VAlign {
 impl TextBox {
     /// A box holding `text`, one paragraph a line of it, all in `format`.
     pub fn plain(text: &str, format: &RunFormat, align: HAlign) -> TextBox {
-        TextBox { paragraphs: paragraphs_of(text, format, align), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None }
+        TextBox { paragraphs: paragraphs_of(text, format, align), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None, callout_control: None }
     }
 
     /// Its words, a line to a paragraph.

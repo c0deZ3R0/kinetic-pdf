@@ -1,5 +1,8 @@
 //! Every markup in a document, the one place they're held, with each one's
-//! quantities kept up to date as its geometry or scale changes.
+//! quantities and fill triangles kept up to date as its geometry or scale changes.
+//!
+//! PATH: crates/markup-model/src/store.rs
+//! CONSUMED BY: the app's session, rendering, and selection.
 
 use std::collections::HashMap;
 
@@ -28,17 +31,26 @@ pub struct Measured {
 
 fn measure(m: &Markup, scales: &ScaleStore) -> Measured {
     let resolved = scales.resolve(m.page, m.geometry.first_point(), m.scale_ref);
+    let result = quantity::quantities(m, resolved.map(|(s, _)| s));
     let triangles = match &m.geometry {
         // An ellipse drawn on the page is held as the four corners of its box,
         // and filled as the ring round it.
         crate::markup::Geometry::Polygon { pts, .. } if m.kind == crate::markup::MarkupKind::Ellipse => crate::geom::triangulate(&crate::geom::oval_ring(pts, 64)),
         crate::markup::Geometry::Polygon { pts, holes } => crate::geom::triangulate_with_holes(pts, holes),
+        Geometry::CurvedPolygon { .. } if m.geometry.has_valid_polygon_controls() && m.geometry.is_finite() => {
+            // An invalid slope/depth doesn't invalidate the drawing, but a
+            // crossing outline or cutout must not produce filled material.
+            match &result {
+                Err(QuantityError::TooFewPoints { .. } | QuantityError::SelfIntersecting | QuantityError::BadCutout { .. }) => Vec::new(),
+                _ => m.geometry.flattened_polygon().map_or_else(Vec::new, |(pts, holes)| crate::geom::triangulate_with_holes(&pts, &holes)),
+            }
+        }
         _ => Vec::new(),
     };
     Measured {
         scale: resolved.map(|(s, _)| s.id),
         viewport: resolved.and_then(|(_, v)| v),
-        result: quantity::quantities(m, resolved.map(|(s, _)| s)),
+        result,
         triangles,
     }
 }
