@@ -290,8 +290,11 @@ pub struct Measurements {
 /// The measurements to write into the file, and those to take out of it.
 #[derive(Clone, Debug, Default)]
 pub struct MeasureChanges {
-    /// New measurements, and changed ones, which are written afresh.
+    /// New measurements, and those whose model or resolved scale changed.
     pub written: Vec<MeasureMarkup>,
+    /// The scale snapshot for appearances when there is no `ScaleChanges`.
+    /// It does not cause any /VP writes.
+    pub unchanged_scales: ScaleStore,
     /// The page and /NM of each annotation to take out: those gone, and
     /// those about to be written again.
     pub removed: Vec<(usize, String)>,

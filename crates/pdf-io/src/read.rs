@@ -359,6 +359,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
     };
 
     let nm = read_text(doc, dict, b"NM");
+    let missing_pdf_name = nm.is_none();
     let (id, foreign_nm) = match nm.as_deref().and_then(MarkupId::from_nm) {
         Some(id) => (id, None),
         None => (MarkupId::new(), nm),
@@ -443,6 +444,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         group: text_of(b"Group"),
         z: kpdf.and_then(|k| number(doc, k, b"Z")).unwrap_or(0.0),
         foreign_nm,
+        missing_pdf_name,
         changed_externally: false,
         raw: unknown_entries(dict, ANNOT_KEYS),
         raw_kpdf,

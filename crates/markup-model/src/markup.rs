@@ -821,6 +821,9 @@ pub struct Extras {
     /// The /NM a markup from another program came with, written back
     /// unchanged.
     pub foreign_nm: Option<String>,
+    /// Read from a PDF without an /NM, so it cannot be refreshed by name.
+    #[serde(skip)]
+    pub missing_pdf_name: bool,
     /// Set on load when the geometry no longer matches the hash this app
     /// wrote: something else edited the markup.
     pub changed_externally: bool,
