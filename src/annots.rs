@@ -1,4 +1,4 @@
-//! Reading and writing highlights in the PDF itself.
+//! Reading PDF highlights and persisting annotation edits.
 //!
 //! The PDF is the only store -- there is no sidecar file. A highlight is a real
 //! /Highlight annotation with /QuadPoints and /Contents, so the notes show up in
@@ -293,7 +293,7 @@ pub struct Appended {
     pub bytes: Vec<u8>,
     /// Where each of the changes' new markups went, in order.
     pub markups: Vec<AnnotKey>,
-    /// The pages that gained or lost a markup or measurement.
+    /// The pages that gained, lost or rewrote a markup or measurement.
     pub redrawn: BTreeSet<usize>,
 }
 
@@ -315,15 +315,13 @@ pub fn append_unsaved(bytes: Vec<u8>, changes: &Changes) -> Result<Appended, Str
             let written: Vec<&markup_model::Markup> = measures.written.iter().collect();
             let removed: Vec<pdf_io::write::Removal> =
                 measures.removed.iter().map(|(page, nm)| pdf_io::write::Removal { page: *page as u32, nm: nm.clone() }).collect();
-            let empty = crate::domain::ScaleStore::default();
-            let store = scales.as_ref().map_or(&empty, |s| &s.scales);
+            let store = scales.as_ref().map_or(&measures.unchanged_scales, |s| &s.scales);
             let layers = changes.layers.as_ref();
             let changes = pdf_io::write::Changes { viewport_pages: &pages, markups: &written, removed: &removed, layers };
             pdf_io::append(bytes, store, &changes, now).map_err(|e| e.to_string())?
         }
     };
-    // A measurement is drawn into the page by its appearance, so pages that
-    // gained or lost one are drawn again.
+    // Rewriting a measurement changes the page's cached appearance too.
     redrawn.extend(measures.written.iter().map(|m| m.page as usize));
     redrawn.extend(measures.removed.iter().map(|(page, _)| *page));
     Ok(Appended { bytes, markups, redrawn })

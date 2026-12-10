@@ -1,5 +1,5 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
-//! Original bytes stay untouched; replacement clips keep their annotation slots.
+//! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
 //! /KPDF retains exact anchors and controls.
 //!
@@ -167,12 +167,12 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         let mut annot = annot;
         crate::layers::tag(&mut annot, m.layer, &groups);
         let changes = by_page.entry(page).or_default();
-        if m.kind == MarkupKind::Clip {
+        if m.kind == MarkupKind::Clip || m.kind.is_measurement() {
             let nm = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
             if changes.removed.contains(nm.as_str()) {
                 let index = changes.added.len();
                 // A repeated name isn't enough to identify a replacement slot.
-                changes.clips.entry(nm).and_modify(|slot| *slot = None).or_insert(Some(index));
+                changes.replacements.entry(nm).and_modify(|slot| *slot = None).or_insert(Some(index));
             }
         }
         changes.added.push(Some(update.new_document.add_object(annot).into()));
@@ -526,13 +526,13 @@ pub(crate) fn kpdf(
     k
 }
 
-/// Changes to one page's `/Annots`. Only explicit clip replacements use an
+/// Changes to one page's `/Annots`. Explicit clip and measurement replacements use an
 /// existing slot; all other additions keep their original append behavior.
 #[derive(Default)]
 struct AnnotationChanges<'a> {
     removed: HashSet<&'a str>,
     added: Vec<Option<Object>>,
-    clips: HashMap<String, Option<usize>>,
+    replacements: HashMap<String, Option<usize>>,
 }
 
 impl AnnotationChanges<'_> {
@@ -578,7 +578,7 @@ impl AnnotationChanges<'_> {
         }
 
         let mut counts = HashMap::new();
-        for name in names.iter().flatten().filter(|nm| self.clips.contains_key(*nm)) {
+        for name in names.iter().flatten().filter(|nm| self.replacements.contains_key(*nm)) {
             *counts.entry(name.as_str()).or_insert(0) += 1;
         }
         let mut output = Vec::with_capacity(entries.len() + self.added.len());
@@ -587,7 +587,7 @@ impl AnnotationChanges<'_> {
                 None => output.push(entry),
                 // Ambiguous names keep the prior remove-then-append behavior.
                 Some(nm) if counts.get(nm) == Some(&1) => {
-                    if let Some(Some(slot)) = self.clips.get(nm) {
+                    if let Some(Some(slot)) = self.replacements.get(nm) {
                         output.extend(self.added[*slot].take());
                     }
                 }

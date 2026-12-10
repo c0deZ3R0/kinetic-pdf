@@ -2,9 +2,9 @@
 //!
 //! The UI never edits them directly: it hands the session a `Command`, which
 //! the session applies and remembers, so any change can be undone and redone.
-//! What a save must write -- new annotations, deleted ones, changed notes -- is
-//! worked out from the session's state rather than kept in lists of its own,
-//! so undoing back to the file as saved leaves nothing to save.
+//! Save plans are diffed against the saved state, including scale changes
+//! that affect measurement appearances, so undoing back to the saved state
+//! leaves nothing to save.
 //!
 //! Each highlight and markup has a `uid` for as long as the document is open.
 //! A save moves annotations within the file, so their keys change; the session
@@ -456,21 +456,28 @@ impl Session {
         self.refresh();
     }
 
-    /// Measurements not in the file yet, or changed since it was written.
-    fn measures_to_write(&self) -> Vec<&MeasureMarkup> {
-        self.measures
-            .iter()
-            .map(|(m, _)| m)
-            .filter(|m| self.file_measures.get(&m.id).is_none_or(|written| written != *m))
-            .collect()
+    /// Measurements not in the file yet, or whose saved annotation is stale.
+    fn measures_to_write(&self, scales_changed: bool) -> impl Iterator<Item = &MeasureMarkup> {
+        self.measures.iter().map(|(m, _)| m).filter(move |m| {
+            self.file_measures.get(&m.id).is_none_or(|written| {
+                if written != *m { return true; }
+                // Counts and angles can carry /Measure too; leaving its old
+                // definition can shadow a recalibrated scale with the same ID.
+                if !scales_changed || !m.kind.is_measurement() || written.extras.missing_pdf_name {
+                    return false;
+                }
+                let at = m.geometry.first_point();
+                self.scales.resolve(m.page, at, m.scale_ref) != self.file_scales.resolve(m.page, at, m.scale_ref)
+            })
+        })
     }
 
     /// Measurements the file holds that are no longer shown, or are about to
-    /// be written again: what a save takes out of it.
-    fn measures_to_remove(&self) -> Vec<(usize, String)> {
+    /// be written again. Use the saved page and name to find the old annotation.
+    fn measures_to_remove(&self, written: &[MeasureMarkup]) -> Vec<(usize, String)> {
         let nm = |m: &MeasureMarkup| m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
         let gone = self.file_measures.values().filter(|m| self.measures.get(m.id).is_none());
-        let replaced = self.measures_to_write().into_iter().filter(|m| self.file_measures.contains_key(&m.id));
+        let replaced = written.iter().filter_map(|m| self.file_measures.get(&m.id));
         gone.chain(replaced).map(|m| (m.page as usize, nm(m))).collect()
     }
 
@@ -769,6 +776,7 @@ impl Session {
                 // Drawn now, so in front of what's on its layer already.
                 let mates: Vec<&MeasureMarkup> = self.measures.on_layer(markup.layer).filter(|m| m.id != markup.id).collect();
                 markup.extras.z = markup_model::next_z(&mates);
+                markup.extras.missing_pdf_name = false;
                 self.perform(Command::ChangeMeasure(markup))
             }
             Command::ChangeMeasure(markup) => {
@@ -995,8 +1003,8 @@ impl Session {
             || self.scales != self.file_scales
             || self.layers != self.file_layers
             || self.pins != self.file_pins
-            || !self.measures_to_write().is_empty()
-            || !self.measures_to_remove().is_empty()
+            || self.measures_to_write(false).next().is_some()
+            || self.file_measures.keys().any(|&id| self.measures.get(id).is_none())
             || !self.erasures.is_empty();
         let mut erased: Vec<Markup> = self
             .removed
@@ -1107,29 +1115,31 @@ impl Session {
         (changes, omissions)
     }
 
-    /// A snapshot for printing; leaves dirty state and undo history unchanged.
+    /// A write plan shared by saves and transient PDF output; leaves dirty
+    /// state and undo history unchanged.
     pub fn changes(&self, author: String) -> Changes {
         let adds: Vec<&HighlightEntry> = self.new_highlights().collect();
         let new_markups: Vec<&MarkupEntry> = self.new_markups().collect();
         let deleted: Vec<(u64, AnnotKey)> = self.deleted().collect();
+        let scales_changed = self.scales != self.file_scales;
+        let written: Vec<_> = self.measures_to_write(scales_changed).cloned().collect();
+        let removed = self.measures_to_remove(&written);
+        let unchanged_scales = if !scales_changed && !written.is_empty() { self.scales.clone() } else { ScaleStore::default() };
         Changes {
             page_labels: (self.page_labels != self.file_page_labels).then(|| self.page_labels.clone()),
             adds: adds.iter().map(|e| NewHighlight { page: e.hl.page, quads: e.hl.quads.clone(), color: e.hl.color, comment: e.hl.comment.clone() }).collect(),
             markups: new_markups.iter().map(|e| e.markup.clone()).collect(),
             deletes: deleted.iter().map(|(_, key)| *key).collect(),
             edits: self.edits().collect(),
-            // Only the pages whose viewports changed are written; the rest of
-            // the file's /VP arrays are left alone.
             layers: (self.layers != self.file_layers).then(|| self.layers.clone()),
             pins: (self.pins != self.file_pins).then(|| self.pins.clone()),
-            scales: (self.scales != self.file_scales).then(|| ScaleChanges {
+            // Only the pages whose viewports changed are written; the rest of
+            // the file's /VP arrays are left alone.
+            scales: scales_changed.then(|| ScaleChanges {
                 pages: scale_pages_changed(&self.file_scales, &self.scales),
                 scales: self.scales.clone(),
             }),
-            measures: MeasureChanges {
-                written: self.measures_to_write().into_iter().cloned().collect(),
-                removed: self.measures_to_remove(),
-            },
+            measures: MeasureChanges { written, removed, unchanged_scales },
             erasures: self.erasures.clone(),
             author,
         }
@@ -1164,7 +1174,7 @@ impl Session {
         for e in &new_markups {
             expected.entry((e.markup.page, true)).or_default().push(e.uid);
         }
-        let scales = (self.scales != self.file_scales).then(|| Box::new(self.scales.clone()));
+        let scales = changes.scales.as_ref().map(|s| Box::new(s.scales.clone()));
         let layers = changes.layers.clone().map(Box::new);
         let measures: Vec<MeasureMarkup> = changes.measures.written.clone();
         let measures_removed: Vec<MarkupId> =

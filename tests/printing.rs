@@ -1,4 +1,6 @@
-//! Shared print planning and image output, plus an opt-in Windows driver check.
+//! Print planning, rendered previews and opt-in Windows driver checks, including measurement labels.
+//! PATH: tests/printing.rs
+//! CONSUMED BY: Cargo integration tests.
 mod common;
 use common::{build_pdf_rotated, Spec};
 use kinetic_pdf::{printing::*, worker};
@@ -52,6 +54,74 @@ fn preview_reflects_markups_colour_layout_and_clipping() {
     config.options.auto_rotate = false;
     let (_, positions) = preview(&marked, &[1], &config).unwrap();
     assert!(positions[0].rect[0] < positions[0].clip[0], "actual-size landscape page clips on portrait paper");
+}
+
+// Compare the worker's unsaved measurement against an already-baked reference. The
+// third page image has identical geometry but the fallback label: this also catches
+// a print pipeline that simply omits labels or skips annotations altogether.
+fn compare_print_labels(driver: Option<Printer>) {
+    use kinetic_pdf::{arrange::Sheet, model::{Reply, Request}, session::{Command, Session}};
+    use markup_model::{Geometry, Markup, MarkupKind, Pt, Rect, Scale, ScaleId, ScaleStore};
+    use pdf_io::write::Changes;
+
+    let dir = tempfile::tempdir().unwrap();
+    let blank = common::build_pdf(1, &[]);
+    let mut scales = ScaleStore::default();
+    let scale = Scale::from_ratio(ScaleId::new(), 100.).unwrap();
+    scales.set_page_scale(0, Rect::from_corners(Pt::new(0., 0.), Pt::new(612., 792.)), scale.id);
+    scales.set_scale(scale);
+    let line = Markup::new(0, MarkupKind::Length, Geometry::Line { a: Pt::new(120., 300.), b: Pt::new(192., 300.) });
+    let calibrated = pdf_io::append(blank.clone(), &scales, &Changes { viewport_pages: &[0], ..Default::default() }, 0).unwrap();
+    let reference = pdf_io::append(calibrated.clone(), &scales, &Changes { markups: &[&line], ..Default::default() }, 0).unwrap();
+    let (tx, rx, _, ctx) = common::start_worker_with_context();
+    let mut images = Vec::new();
+    for (i, bytes) in [reference, calibrated, blank].into_iter().enumerate() {
+        let generation = i as u64 + 1;
+        let path = dir.path().join(format!("source-{i}.pdf"));
+        std::fs::write(&path, bytes).unwrap();
+        common::open_and_read_all(&tx, &rx, generation, path);
+        let mut session = Session::default();
+        if i == 1 { session.load_scales(scales.clone()); }
+        if i != 0 { session.apply(Command::AddMeasure(Box::new(line.clone()))); }
+        let snapshot = Arc::new(Snapshot { id: generation, changes: session.changes("tester".into()), arrangement: vec![Sheet::of_page(0)], new_pages: vec![] });
+        let pixels = if let Some(printer) = &driver {
+            let path = dir.path().join(format!("printed-{i}.pdf"));
+            let job = Job { printer: printer.clone(), options: Options { paper: printer.default_paper, ..Options::default() }, pages: vec![0], cancelled: Arc::new(AtomicBool::new(false)), output: Some(path.clone()) };
+            tx.send(Request::Print { generation, snapshot, job }).unwrap();
+            loop {
+                if let Reply::Printed { result, .. } = common::next_reply(&rx) { assert!(result.unwrap()); break; }
+            }
+            let pdfium = worker::bind().unwrap();
+            let printed = (0..100).find_map(|_| {
+                let doc = pdfium.load_pdf_from_file(&path, None).ok().filter(|doc| doc.pages().len() == 1);
+                if doc.is_none() { std::thread::sleep(std::time::Duration::from_millis(100)); }
+                doc
+            }).expect("driver produced the printed PDF");
+            render_page(&printed.pages().get(0).unwrap(), [612, 792], false, Colour::Colour).unwrap()
+        } else {
+            let configured = Configured { printer: fake_printer(), metrics: Metrics { paper: [612., 792.], printable: [0., 0., 612., 792.], dpi: [300, 300] }, options: Options::default() };
+            tx.send(Request::PrintPreview { generation, snapshot, configured, pages: vec![0], serial: 1 }).unwrap();
+            loop {
+                if let Reply::PrintPreview { result, .. } = common::next_reply(&rx) {
+                    let texture = result.unwrap().0;
+                    break common::take_pixels(&ctx)[&texture.id()].1.iter().flat_map(|pixel| pixel.to_array()).collect();
+                }
+            }
+        };
+        images.push(pixels);
+    }
+    assert!(images[0] == images[1], "print must render the unsaved label exactly like the calibrated reference");
+    assert!(images[1] != images[2], "the genuinely uncalibrated line must render a different label");
+}
+
+#[test]
+fn preview_keeps_calibrated_labels_on_unsaved_measurements() { compare_print_labels(None); }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "Exercises the installed Microsoft Print to PDF driver, writing only temporary PDFs"]
+fn printed_pdf_keeps_calibrated_labels_on_unsaved_measurements() {
+    compare_print_labels(Some(load_printer("Microsoft Print to PDF").unwrap()));
 }
 
 #[cfg(windows)]
