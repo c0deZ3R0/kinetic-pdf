@@ -175,6 +175,15 @@ fn group_extent(m: &MeasureMarkup, axis: Pt) -> Option<(f64, f64)> {
         let radius = (rect.width() * axis.x / 2.0).hypot(rect.height() * axis.y / 2.0);
         include(mid - radius);
         include(mid + radius);
+    } else if matches!(m.geometry, Geometry::CurvedPath { .. } | Geometry::CurvedPolygon { .. }) {
+        // Anchors alone miss the bow of the curve. In frame coordinates the
+        // model's exact Bézier bounds include extrema along the requested axis.
+        let mut projected = m.geometry.clone();
+        projected.for_each_point_mut(|p| *p = Pt::new(p.dot(axis), 0.0));
+        if let Some(bounds) = projected.bounds() {
+            include(bounds.min.x);
+            include(bounds.max.x);
+        }
     } else {
         for p in m.geometry.rings().into_iter().flatten() {
             include(p.dot(axis));
@@ -555,6 +564,16 @@ pub(super) fn paint_turn_pointer(ctx: &egui::Context, pos: Pos2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_frame_includes_curve_extrema_along_its_own_axes() {
+        let axis = Pt::new(0.6, 0.8);
+        let along = Pt::new(-0.8, 0.6);
+        let curve = Geometry::CurvedPath { anchors: vec![along * -10.0, along * 10.0], controls: vec![Some(axis * 40.0)] };
+        let m = MeasureMarkup::new(0, MeasureKind::Polylength, curve);
+        let (lo, hi) = group_extent(&m, axis).unwrap();
+        assert!(lo.abs() < 1e-9 && (hi - 20.0).abs() < 1e-9);
+    }
 
     #[test]
     fn a_turned_box_stays_a_box_and_other_drawings_turn_point_by_point() {
