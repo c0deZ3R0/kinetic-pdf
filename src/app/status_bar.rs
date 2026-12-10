@@ -162,7 +162,7 @@ impl App {
             .font(FontId::proportional(12.0));
         let response = ui
             .add_sized(vec2(PAGE_BOX_WIDTH, SLIM_HEIGHT), field)
-            .on_hover_text("Go to a page (Ctrl+G): type a number and press Enter");
+            .on_hover_text("Go to a page (Ctrl+L): type a number and press Enter");
         if std::mem::take(&mut self.page_box_focus) {
             self.page_box.clear();
             response.request_focus();

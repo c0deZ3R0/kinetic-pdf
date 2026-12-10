@@ -63,8 +63,12 @@ impl Viewer {
     }
 
     fn key(&mut self, key: Key) {
+        self.chord(CTRL, key);
+    }
+
+    fn chord(&mut self, modifiers: Modifiers, key: Key) {
         for pressed in [true, false] {
-            self.frame(CTRL, [Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: CTRL }]);
+            self.frame(modifiers, [Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers }]);
         }
     }
 
@@ -206,7 +210,8 @@ fn named_takeoff_rotates_resizes_and_reopens_as_one_quantity_row() {
     let member = Pt::new(200.0, 480.0);
     v.click(v.at(member), PointerButton::Primary, Modifiers::NONE);
     v.click(v.at(Pt::new(200.0, 570.0)), PointerButton::Primary, CTRL);
-    v.menu_action(v.at(member), "Group");
+    v.key(Key::G);
+    assert_eq!(v.session().group_members(ids[0]).len(), 2, "Ctrl+G groups the selection");
     let name = "Pipe, north";
     let rename = v.session().rename_group_command(ids[0], name).expect("editable group");
     v.app.doc.as_mut().unwrap().session.apply(rename);
@@ -270,7 +275,7 @@ fn named_takeoff_rotates_resizes_and_reopens_as_one_quantity_row() {
     for row in csv.lines().skip(1) {
         assert!(row.ends_with(&format!(",{group_id},\"Pipe, north\"")), "CSV group membership: {row}");
     }
-    v.menu_action(v.at(midpoint(v.session())), "Ungroup");
+    v.chord(CTRL | Modifiers::SHIFT, Key::G);
     for id in ids { assert!(v.session().group_members(id).is_empty()); }
     assert!((length(v.session()) - scaled_length).abs() < 0.01, "ungroup does not lose transformed geometry");
 }

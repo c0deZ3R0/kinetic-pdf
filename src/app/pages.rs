@@ -1535,7 +1535,13 @@ impl App {
                             if item.apart {
                                 ui.separator();
                             }
-                            if ui.button(item.label).clicked() {
+                            let button = egui::Button::new(item.label);
+                            let button = match item.action {
+                                context::Action::Group => button.shortcut_text("Ctrl+G"),
+                                context::Action::Ungroup => button.shortcut_text("Ctrl+Shift+G"),
+                                _ => button,
+                            };
+                            if ui.add(button).clicked() {
                                 chose = Some(item.action);
                                 ui.close();
                             }

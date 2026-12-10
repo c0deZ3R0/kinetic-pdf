@@ -7,10 +7,11 @@ attach a note to it.
   the PDF as standard annotations, so they show up in Edge or any
   other viewer.
 - To group drawings or measurements on one page, Ctrl-click them with Select,
-  then right-click **Group**. Drag the group's outer handles to resize it;
+  then press **Ctrl+G** or right-click **Group**. Drag the group's outer handles to resize it;
   click the selected group again to switch to rotation handles. In **Quantities**,
   double-click the group name to rename it or expand the row to see its members.
-  **Ungroup** restores individual editing without undoing the transforms.
+  **Ctrl+Shift+G** ungroups and restores individual editing without undoing the transforms.
+  **Ctrl+L** focuses the page number.
 - Search, zoom, and quick scrolling, even through large drawing sets.
 - PDFs with detected digital signatures open read-only to protect signed content.
   The Windows signing preview creates/imports encrypted `.pfx` digital IDs, places
