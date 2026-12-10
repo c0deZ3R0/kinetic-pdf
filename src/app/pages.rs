@@ -1,5 +1,5 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
-//! keeping textures within budget, drawing them, and routing page gestures.
+//! keeping textures within budget, drawing markup overlays, and routing page gestures.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -505,11 +505,15 @@ impl App {
         // Everything picked out, the one the page has and any picked out with
         // it in the table, split into measurements and the rest by uid.
         let picked = self.picked_rows();
-        let picked_measures: Vec<MarkupId> = picked.iter().filter_map(|id| match id { RowId::Measure(id) => Some(*id), _ => None }).collect();
+        let selection = self.selection();
+        let group_frame = selection.as_ref().is_some_and(|s| s.group_row().is_some());
+        let picked_measures: Vec<MarkupId> = if group_frame { Vec::new() } else {
+            picked.iter().filter_map(|id| match id { RowId::Measure(id) => Some(*id), _ => None }).collect()
+        };
         let picked_uids: Vec<u64> = picked.iter().filter_map(|id| match id { RowId::Note(uid) | RowId::Drawing(uid) => Some(*uid), _ => None }).collect();
-        // Outline every selected member, but don't paint an individual edit
-        // handle where a drag will actually move the group.
-        let individual = self.active_measure.filter(|id| !self.is_grouped_markup(*id));
+        // The group frame replaces member outlines and never enables member
+        // edit handles, including for text boxes and clips.
+        let individual = self.active_measure.filter(|id| picked_measures.contains(id) && !self.is_grouped_markup(*id));
         let painting = measure::Painting {
             active: individual,
             picked: &picked_measures,
@@ -555,8 +559,6 @@ impl App {
         let mut context_pick = None;
         self.page_rects.clear();
 
-        // The frame round what's picked out, to turn and stretch it by.
-        let selection = self.selection();
         let Some(doc) = self.doc.as_mut() else { return };
         if doc.arrange.edited() { self.signatures.placement.clear(); }
 
@@ -1434,6 +1436,8 @@ impl App {
                             && pins::marker_rect(rect.min + vec2(x * rect.width(), y * rect.height())).contains(pos)
                     }) {
                         ctx.set_cursor_icon(CursorIcon::Grab);
+                    } else if selection.as_ref().filter(|s| s.page == page).and_then(|s| s.group_body_at((px, py), PICK_SLACK * sizes[sheet].x / rect.width())).is_some() {
+                        ctx.set_cursor_icon(CursorIcon::Move);
                     } else if let Some((id, hit)) = measure::measurement_at_in(doc, page, (px, py), PICK_SLACK * sizes[sheet].x / rect.width()) {
                         // What a press would take hold of. A clip is taken
                         // by its corners to resize it, and anywhere else to
@@ -1441,7 +1445,9 @@ impl App {
                         let markup = doc.session.measures().get(id);
                         let clip = markup.is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
                         ctx.set_cursor_icon(match hit {
-                            _ if markup.is_some_and(|m| m.group_id.is_some()) => CursorIcon::Move,
+                            _ if markup.is_some_and(|m| m.group_id.is_some()) => {
+                                if picked::editable_group(&doc.session, id).is_some() { CursorIcon::Move } else { CursorIcon::Default }
+                            },
                             markup_model::Hit::Vertex { .. } if clip => CursorIcon::ResizeNwSe,
                             markup_model::Hit::Vertex { .. } | markup_model::Hit::Midpoint { .. } if !clip => CursorIcon::Grab,
                             _ => CursorIcon::Move,
@@ -1482,7 +1488,9 @@ impl App {
                 let at = response.hover_pos().zip(geometry).map(|(pos, g)| to_pdf(rect, &g, pos));
                 let target = at.map_or(context::Target::Page, |(px, py)| {
                     let slack = PICK_SLACK * sizes[sheet].x / rect.width();
-                    if let Some((id, _)) = measure::measurement_at_in(doc, page, (px, py), slack) {
+                    if selection.as_ref().filter(|s| s.page == page).and_then(|s| s.group_body_at((px, py), slack)).is_some() {
+                        context::Target::Picked
+                    } else if let Some((id, _)) = measure::measurement_at_in(doc, page, (px, py), slack) {
                         context::Target::Measurement(id)
                     } else if let Some(uid) = markup_at(doc, page, rect, (px, py)) {
                         context::Target::Drawing(uid)
@@ -1707,7 +1715,9 @@ impl App {
                 self.pick_pin(pin);
             } else if self.selecting() {
                 // A double click on a text box opens it to be typed into.
-                match self.text_box_at(sheet, pos).filter(|id| double_clicked && !ctrl && !self.is_grouped_markup(*id)) {
+                match self.text_box_at(sheet, pos).filter(|id| {
+                    double_clicked && !ctrl && !self.is_grouped_markup(*id) && self.picked_group_body_at(sheet, pos).is_none()
+                }) {
                     Some(id) => self.edit_text(id),
                     None => self.click_to_pick(sheet, pos, ctrl),
                 }

@@ -1,7 +1,7 @@
 //! Picked - Selection and Select-tool gestures.
 //!
 //! Expands modern markup groups at selection boundaries, rejects protected
-//! groups as a unit, and moves selected page items in a single undo step.
+//! groups as a unit, and dispatches move and outer-frame gestures.
 //!
 //! PATH: src/app/picked.rs
 //! CONSUMED BY: Page viewer, quantities table, selection commands.
@@ -26,7 +26,7 @@ pub(super) struct Picked {
 
 /// `None` means the row or any member is unavailable; an empty list means
 /// the row is editable and ungrouped.
-fn editable_group(session: &Session, id: MarkupId) -> Option<Vec<MarkupId>> {
+pub(super) fn editable_group(session: &Session, id: MarkupId) -> Option<Vec<MarkupId>> {
     let editable = |id| session.measures().get(id).is_some_and(|m| session.layers().is_editable(m));
     if !editable(id) { return None; }
     let members = session.group_members(id);
@@ -408,11 +408,12 @@ impl App {
         if ctrl {
             return;
         }
+        let body = self.picked_group_body_at(sheet, pos);
         let tip = self.callout_tip_at(sheet, pos);
-        if let Some(id) = tip.filter(|&id| !self.is_grouped_markup(id)) {
+        if let Some(id) = tip.filter(|&id| body.is_none() && !self.is_grouped_markup(id)) {
             return self.pick(&[RowId::Measure(id)]);
         }
-        let hit = tip.map(RowId::Measure).or_else(|| self.pick_at(sheet, pos));
+        let hit = body.or_else(|| tip.map(RowId::Measure)).or_else(|| self.pick_at(sheet, pos));
         self.reshaping.pressed_picked = hit.is_some_and(|id| self.picked_rows().contains(&id));
         match hit {
             Some(_) if self.reshaping.pressed_picked => {}
@@ -429,12 +430,16 @@ impl App {
         if self.handle_at(sheet, pos).is_some() {
             return self.swap_handles();
         }
+        let body = self.picked_group_body_at(sheet, pos);
         let hit = self.callout_tip_at(sheet, pos).map(RowId::Measure).or_else(|| self.pick_at(sheet, pos));
-        // A click on what was picked out already swaps the frame's handles:
-        // stretching ones for turning ones, and back.
+        let hit = if ctrl { hit.or(body) } else { body.or(hit) };
+        // A click on what was picked out already swaps the frame's handles.
+        // In a mixed pick, clicking a group first gives it its own frame.
         if !ctrl && hit.is_some() && std::mem::take(&mut self.reshaping.pressed_picked) {
             if let Some(row @ RowId::Measure(id)) = hit {
-                if self.is_grouped_markup(id) { return self.pick(&[row]); }
+                if self.is_grouped_markup(id) && self.selection().and_then(|s| s.group_row()).is_none() {
+                    return self.pick(&[row]);
+                }
             }
             self.swap_handles();
             return;
@@ -480,6 +485,11 @@ impl App {
             return self.start_reshape(sheet, pos, handle);
         }
         if !ctrl {
+            if let Some(row) = self.picked_group_body_at(sheet, pos) {
+                self.drag_picked_row(sheet, pos, row);
+                self.popup = None;
+                return;
+            }
             // A text box's arrow is pointed by its tip, which is off the box.
             if let Some(id) = self.callout_tip_at(sheet, pos) {
                 if self.is_grouped_markup(id) {
@@ -855,6 +865,156 @@ mod tests {
         app.start_select_drag(0, at_corner, false);
         assert!(matches!(app.drag, Some(Drag::MeasureVertex { id, .. }) if id == length));
         assert_eq!(app.picked_rows(), [RowId::Measure(length)]);
+    }
+
+    fn group_angles(app: &App, ids: [MarkupId; 2]) -> [f64; 2] {
+        ids.map(|id| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().group_angle)
+    }
+
+    fn group_lines(app: &App, ids: [MarkupId; 2]) -> [[markup_model::Pt; 2]; 2] {
+        ids.map(|id| match app.doc.as_ref().unwrap().session.measures().get(id).unwrap().geometry {
+            Geometry::Line { a, b } => [a, b],
+            _ => panic!("expected a line"),
+        })
+    }
+
+    fn group_handle(app: &App, handle: reshape::Handle) -> Pos2 {
+        let selection = app.selection().unwrap();
+        let g = app.doc.as_ref().unwrap().sheet_geometry(0).unwrap();
+        let pos = reshape::handles(&selection, app.page_rects[&0], &g).into_iter().find(|(h, _, _)| *h == handle).unwrap().1;
+        assert_eq!(app.handle_at(0, pos), Some(handle));
+        pos
+    }
+
+    #[test]
+    fn an_oriented_group_turn_wraps_on_a_rotated_sheet_and_undoes_as_one() {
+        use markup_model::{Affine, Pt};
+        let (Page { mut app, .. }, ids, _) = grouped_page();
+        let start_angle = 170.0_f64.to_radians();
+        let middle = Pt::new(275.0, 650.0);
+        let doc = app.doc.as_mut().unwrap();
+        doc.arrange.select_all();
+        assert!(doc.arrange.rotate(1));
+        app.page_rects.insert(0, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        for id in ids {
+            let mut m = doc.session.measures().get(id).unwrap().transformed(&Affine::rotate_about(middle, start_angle));
+            m.group_angle = start_angle;
+            doc.session.apply(Command::ChangeMeasure(Box::new(m)));
+        }
+        app.pick(&[RowId::Measure(ids[0])]);
+        let before = group_lines(&app, ids);
+        let f = app.selection().unwrap().frame;
+        assert!((f.width - 350.0).abs() < 1e-8 && (f.height - 100.0).abs() < 1e-8);
+        assert!(f.to_user(f.width / 2.0, f.height / 2.0).dist(middle) < 1e-8);
+        assert!(f.across.dist(Pt::new(start_angle.cos(), start_angle.sin())) < 1e-8);
+        let screen = |app: &App, p: Pt| app.screen_point(0, (p.x as f32, p.y as f32)).unwrap();
+        let body = screen(&app, middle);
+        app.press_to_pick(0, body, false);
+        app.click_to_pick(0, body, false);
+        assert!(app.selection().unwrap().turning, "repeated click on the group body toggles handles");
+        app.press_to_pick(0, body, false);
+        app.click_to_pick(0, body, false);
+        assert!(!app.selection().unwrap().turning);
+        let handle = reshape::Handle::Corner(1);
+        let pos = group_handle(&app, handle);
+        app.press_to_pick(0, pos, false);
+        app.click_to_pick(0, pos, false);
+        assert!(app.selection().unwrap().turning, "clicking the outer handle also toggles");
+        let pos = group_handle(&app, handle);
+        let ray = app.pdf_point(0, pos).unwrap();
+        let ray = Pt::new(f64::from(ray.0), f64::from(ray.1));
+        app.start_select_drag(0, pos, false);
+        assert!(matches!(app.drag, Some(Drag::Reshape(_))));
+        for degrees in [15.0_f64, 40.0] {
+            let pointer = screen(&app, Affine::rotate_about(middle, degrees.to_radians()).apply(ray));
+            app.drag_reshape(pointer, false, false);
+        }
+        let after = group_lines(&app, ids);
+        let angles = group_angles(&app, ids);
+        assert_eq!(angles[0], angles[1]);
+        assert!((angles[0] - (-150.0_f64).to_radians()).abs() < 1e-5, "{angles:?}");
+        let expected = Affine::rotate_about(middle, 40.0_f64.to_radians());
+        for (a, b) in after.into_iter().flatten().zip(before.into_iter().flatten()) {
+            assert!(a.dist(expected.apply(b)) < 1e-3, "{a:?}");
+        }
+        let f = app.selection().unwrap().frame;
+        assert!((f.width - 350.0).abs() < 1e-8 && (f.height - 100.0).abs() < 1e-8);
+        app.drag = None;
+        app.doc.as_mut().unwrap().session.end_merge();
+        app.undo(false);
+        assert_eq!(group_lines(&app, ids), before);
+        assert_eq!(group_angles(&app, ids), [start_angle; 2]);
+        app.undo(true);
+        assert_eq!(group_lines(&app, ids), after);
+        assert_eq!(group_angles(&app, ids), angles);
+    }
+
+    #[test]
+    fn a_group_side_stretches_along_its_axes_then_the_gap_moves_the_whole_group() {
+        use markup_model::{Affine, Pt};
+        let (Page { mut app, .. }, ids, _) = grouped_page();
+        let angle = 0.6;
+        let doc = app.doc.as_mut().unwrap();
+        for id in ids {
+            let mut m = doc.session.measures().get(id).unwrap().transformed(&Affine::rotate_about(Pt::new(275.0, 650.0), angle));
+            m.group_angle = angle;
+            doc.session.apply(Command::ChangeMeasure(Box::new(m)));
+        }
+        app.pick(&[RowId::Measure(ids[0])]);
+        let f = app.selection().unwrap().frame;
+        let before = group_lines(&app, ids);
+        let pos = group_handle(&app, reshape::Handle::Side(1));
+        let ray = app.pdf_point(0, pos).unwrap();
+        let ray = Pt::new(f64::from(ray.0), f64::from(ray.1));
+        let (x, y) = f.to_box(ray);
+        let end = f.to_user(2.0 * x, y);
+        app.start_select_drag(0, pos, false);
+        app.drag_reshape(at(end.x as f32, end.y as f32), false, false);
+        let stretched = group_lines(&app, ids);
+        let scale = Affine::scale_along(&f, f.origin, 2.0, 1.0);
+        for (a, b) in stretched.into_iter().flatten().zip(before.into_iter().flatten()) {
+            assert!(a.dist(scale.apply(b)) < 1e-3);
+        }
+        let resized = app.selection().unwrap().frame;
+        assert!((resized.width - 700.0).abs() < 1e-3 && (resized.height - 100.0).abs() < 1e-3);
+        assert_eq!(group_angles(&app, ids), [angle; 2]);
+        app.drag = None;
+        app.doc.as_mut().unwrap().session.end_merge();
+        app.undo(false);
+        assert_eq!(group_lines(&app, ids), before);
+        app.undo(true);
+        assert_eq!(group_lines(&app, ids), stretched);
+
+        let body = resized.to_user(resized.width / 2.0, resized.height / 2.0);
+        let from = at(body.x as f32, body.y as f32);
+        app.press_to_pick(0, from, false);
+        app.start_select_drag(0, from, false);
+        let Some(Drag::MovePicked { from, .. }) = app.drag else { panic!("the gap is a body drag") };
+        let delta = Pt::new(20.0, -10.0);
+        app.move_picked(0, from, at((body.x + delta.x) as f32, (body.y + delta.y) as f32));
+        for (a, b) in group_lines(&app, ids).into_iter().flatten().zip(stretched.into_iter().flatten()) {
+            assert!(a.dist(b + delta) < 1e-3);
+        }
+        assert_eq!(group_angles(&app, ids), [angle; 2]);
+    }
+
+    #[test]
+    fn a_group_handle_stops_when_a_member_becomes_protected() {
+        let (Page { mut app, .. }, ids, layer) = grouped_page();
+        app.pick(&[RowId::Measure(ids[0])]);
+        let pos = group_handle(&app, reshape::Handle::Side(1));
+        let before = group_lines(&app, ids);
+        app.start_select_drag(0, pos, false);
+        assert!(matches!(app.drag, Some(Drag::Reshape(_))));
+        let session = &mut app.doc.as_mut().unwrap().session;
+        let mut layers = session.layers().clone();
+        layers.set_locked(layer, true);
+        session.apply(Command::SetLayers(layers));
+        assert!(app.selection().is_none());
+        assert!(app.handle_at(0, pos).is_none());
+        app.drag_reshape(pos + vec2(50.0, 0.0), false, false);
+        assert!(app.drag.is_none());
+        assert_eq!(group_lines(&app, ids), before);
     }
 
     #[test]
