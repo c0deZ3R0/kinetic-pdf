@@ -1432,4 +1432,45 @@ mod written {
         assert_eq!(alone.layers, vec![original], "only the original opposite a blank");
         assert!(compare_layers(&Document::load_mem(&pdf_content::fixtures::stamped_pdf()).unwrap()).is_none(), "any other PDF isn't one");
         let _ = std::fs::remove_dir_all(&dir);
-    }}
+    }
+
+    #[test]
+    fn a_sets_own_layers_fade_with_the_set() {
+        // A CAD sheet draws on layers of its own: marked content inside the
+        // set's. Left on those, none of it would follow the overlay's slider.
+        let dir = tempfile::tempdir().unwrap();
+        let (input, out) = (dir.path().join("layered.pdf"), dir.path().join("over.pdf"));
+        let mut doc = Document::with_version("1.7");
+        let pages = doc.new_object_id();
+        let layer = doc.add_object(dictionary! { "Type" => "OCG", "Name" => Object::string_literal("Walls") });
+        let image = doc.add_object(Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Image", "Width" => 1, "Height" => 1, "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8,
+        }, vec![0]));
+        let content = doc.add_object(Stream::new(Dictionary::new(),
+            b"0 g 0 0 10 10 re f /OC /L BDC 20 0 10 10 re f q 10 0 0 10 40 0 cm /Im Do Q EMC".to_vec()));
+        let page = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages, "Contents" => content,
+            "MediaBox" => vec![0.into(), 0.into(), 60.into(), 10.into()],
+            "Resources" => dictionary! { "Properties" => dictionary! { "L" => layer }, "XObject" => dictionary! { "Im" => image } },
+        });
+        doc.objects.insert(pages, dictionary! { "Type" => "Pages", "Kids" => vec![page.into()], "Count" => 1 }.into());
+        let root = doc.add_object(dictionary! {
+            "Type" => "Catalog", "Pages" => pages,
+            "OCProperties" => dictionary! { "OCGs" => vec![layer.into()], "D" => dictionary! { "Order" => vec![layer.into()] } },
+        });
+        doc.trailer.set("Root", root);
+        doc.save(&input).unwrap();
+        write(&input, &input, &[[Some(0), Some(0)]], &out).unwrap();
+        let written = Document::load(&out).unwrap();
+        let sets = compare_layers(&written).unwrap();
+        let shapes = gpu_lines::page_shapes(&written, 1, 0.05, 1.0).unwrap();
+        assert!(shapes.not_drawn.is_empty(), "{:?}", shapes.not_drawn);
+        assert_eq!(shapes.layers, sets.to_vec(), "nothing is drawn on the sheet's own layer");
+        for side in 1..=2u16 {
+            let on: Vec<_> = shapes.runs.iter().filter(|r| r.layer == side).flat_map(|r| &shapes.primitives[r.start..r.start + r.len]).collect();
+            assert!(on.iter().any(|p| shapes.styles[p.style as usize].is_image()), "set {side}'s image fades with it");
+            assert!(on.iter().filter(|p| !shapes.styles[p.style as usize].is_image()).count() >= 4, "and both its squares");
+        }
+        assert!(shapes.runs.iter().all(|r| r.layer == 1 || r.layer == 2));
+    }
+}

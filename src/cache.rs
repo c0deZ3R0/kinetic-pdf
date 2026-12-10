@@ -82,8 +82,9 @@ const FAST_EXTENSION: &str = "fast2";
 /// The shapes a page was read into for the GPU (see crates/gpu-lines), Zstd
 /// compressed. They count against the whole pages' share of the limit, which
 /// suits them: a page the GPU draws needs no image of itself.
-// Discard shapes and thumbnails prepared before CID glyph zero was rendered.
-const SHAPE_EXTENSION: &str = "shape3";
+// Discard shapes and thumbnails prepared before CID glyph zero was rendered,
+// and shapes read before an overlay's sets kept their own layers' drawing.
+const SHAPE_EXTENSION: &str = "shape4";
 const THUMB_EXTENSION: &str = "thumb3";
 // GPU uploads are capped at 1 GiB; allow room for serialized metadata too.
 const MAX_SHAPE_BYTES: usize = 2 * 1024 * 1024 * 1024;
@@ -91,7 +92,7 @@ const MAX_SHAPE_BYTES: usize = 2 * 1024 * 1024 * 1024;
 /// taken out and its stamps' lines merged (see merge.rs); empty when there was
 /// nothing to change.
 const COPY_EXTENSION: &str = "copy2";
-const OLD_EXTENSIONS: [&str; 6] = ["page", "tile", "fast", "copy", "shape1", "shape2"];
+const OLD_EXTENSIONS: [&str; 7] = ["page", "tile", "fast", "copy", "shape1", "shape2", "shape3"];
 
 fn copy_name(file: u64) -> String {
     format!("{file:016x}-drawn.{COPY_EXTENSION}")

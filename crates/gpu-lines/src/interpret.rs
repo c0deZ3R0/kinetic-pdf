@@ -180,6 +180,20 @@ pub struct Interpreter<'d> {
     marked_layers: Vec<u16>,
     /// Set in recording mode: painted paths go here rather than into `shapes`.
     paths: Option<Recorder>,
+    /// A Kinetic Compare overlay's two layers, one for each drawing set. A
+    /// set's own layers are nested inside its one, and what's drawn on them
+    /// stays on the set's, so the whole set fades together.
+    compare: Option<[(u32, u16); 2]>,
+}
+
+/// The two layers a Kinetic Compare overlay says its sets are on, under
+/// `/KPDFCompare` in the catalogue.
+fn compare_layers(doc: &Document) -> Option<[(u32, u16); 2]> {
+    let marker = dict(doc, doc.catalog().ok()?.get(b"KPDFCompare").ok()?)?;
+    match doc.dereference(marker.get(b"Layers").ok()?).ok()?.1.as_array().ok()?.as_slice() {
+        [Object::Reference(a), Object::Reference(b)] => Some([*a, *b]),
+        _ => None,
+    }
 }
 
 impl<'d> Interpreter<'d> {
@@ -203,6 +217,7 @@ impl<'d> Interpreter<'d> {
             shapes: Shapes::default(),
             marked_layers: Vec::new(),
             paths: None,
+            compare: compare_layers(doc),
         }
     }
 
@@ -550,8 +565,13 @@ impl<'d> Interpreter<'d> {
                 frame.marked.push(group.is_none_or(|oc| self.is_visible(oc)));
                 // Drawn on a layer of its own, where the group is one (rather
                 // than a membership of several), so it can be faded apart.
+                // Inside one of an overlay's two sets it stays on the set's:
+                // the drawing's own layers fade with the set they belong to.
+                let in_a_set = self.compare.is_some_and(|sets| {
+                    usize::from(self.shapes.layer).checked_sub(1).and_then(|at| self.shapes.layers.get(at)).is_some_and(|on| sets.contains(on))
+                });
                 let layer = match group {
-                    Some(Object::Reference(id)) => self.shapes.layer_for(*id),
+                    Some(Object::Reference(id)) if !in_a_set => self.shapes.layer_for(*id),
                     _ => self.shapes.layer,
                 };
                 self.marked_layers.push(layer);
