@@ -1,5 +1,5 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
-//! keeping textures within budget, and drawing them.
+//! keeping textures within budget, drawing them, and routing page gestures.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -447,6 +447,11 @@ impl App {
             || self.print_options.is_some() || self.tool_creator.is_some() || self.discarding.is_some();
         let signature_paused = signature_modal || self.lifecycle.status() != Status::Idle || self.printing
             || self.signature_working();
+        let focused = ctx.input(|i| i.focused);
+        if busy || signature_placing || signature_modal || signature_signing || !focused {
+            self.cancel_clip_curve_press();
+            self.clipping.curve_capture = false;
+        }
 
         // The column is the arrangement's sheets, so everything laid out down
         // it -- tops, scales, sizes -- is indexed by sheet. What is kept about
@@ -490,6 +495,9 @@ impl App {
         // How measurements are drawn, and the one being placed, worked out
         // before the document is borrowed to draw the pages.
         let preview = self.placing_preview();
+        let clip_preview = self.clipping.placing.as_ref().and_then(|(sheet, _)| {
+            self.clip_preview(*sheet).map(|points| (*sheet, points))
+        });
         // What it is being drawn in comes from the tool's own settings, so a
         // measurement looks the same while it is being placed as it does once
         // it is down. See `tools.rs`.
@@ -506,6 +514,7 @@ impl App {
             active_vertex: self.active_vertex,
             placing: preview.as_ref(),
             colour: held.as_ref().map_or(self.markup_color, |s| s.style.stroke),
+            opacity: held.as_ref().map_or(1.0, |s| s.style.opacity),
             width: held.as_ref().map_or(self.markup_width, |s| s.style.width as f32),
             dash: held.as_ref().map_or(&[][..], |s| s.style.dash.as_slice()),
             label: measure::Label {
@@ -1338,9 +1347,9 @@ impl App {
                         }
                     }
                 }
-                if let Some(Drag::PutText { sheet: box_sheet, start, end, arrow }) = self.drag {
+                if let Some(Drag::PutText { sheet: box_sheet, start, end, arrow, control }) = self.drag {
                     if box_sheet == sheet {
-                        text::paint_text_drag(painter, rect, &g, start, end, arrow);
+                        text::paint_text_drag_with_control(painter, rect, &g, start, end, arrow, control);
                     }
                 }
                 // The Clip tool's box.
@@ -1349,8 +1358,8 @@ impl App {
                         clip::paint_clip_box(painter, rect, &g, start, end);
                     }
                 }
-                if let Some((_, points)) = self.clipping.placing.as_ref().filter(|(on, _)| *on == sheet) {
-                    clip::paint_clip_outline(painter, rect, &g, points, ctx.pointer_latest_pos());
+                if let Some((_, points)) = clip_preview.as_ref().filter(|(on, _)| *on == sheet) {
+                    clip::paint_clip_outline(painter, rect, &g, points, None);
                     ctx.request_repaint();
                 }
 
@@ -1566,6 +1575,7 @@ impl App {
             self.set_shrink_wide(!shrink_wide);
         }
         if signature_placing {
+            self.cancel_curve_press();
             self.signatures.placement.finish_frame(ui);
             return; // This drag must never be delivered to annotation tools.
         }
@@ -1595,7 +1605,21 @@ impl App {
             if let Some(pin) = self.pin_at(sheet, pos) { self.pick_pin(pin); }
             else { self.press_to_pick(sheet, pos, ctrl); }
         }
-        if let Some((sheet, pos)) = drag_start {
+        if ctx.input(|i| i.pointer.primary_pressed()) {
+            self.curve_capture = false;
+            self.cancel_curve_press();
+            self.cancel_clip_curve_press();
+            self.clipping.curve_capture = false;
+        }
+        if busy || signature_modal || signature_signing {
+            self.cancel_curve_press();
+        }
+        let clip_curve_started = focused && pressed.is_some_and(|(sheet, _)| self.start_clip_curve_press(sheet));
+        self.clipping.curve_capture |= clip_curve_started;
+        let clip_curve_input = self.clipping.curve_capture;
+        let curve_started = focused && !clip_curve_input && pressed.is_some_and(|(sheet, _)| self.start_curve_press(sheet));
+        let curve_input = self.curve_capture;
+        if let Some((sheet, pos)) = drag_start.filter(|_| focused && !curve_input && !clip_curve_input) {
             if self.selecting() && self.pin_at(sheet, pos).is_some() {
                 self.start_pin_drag(sheet, pos);
             } else {
@@ -1611,7 +1635,12 @@ impl App {
                             }
                         }
                     }
-                    DragStart::Draw => self.start_markup(sheet, pos),
+                    DragStart::Draw => {
+                        if measure::curved_draw_kind(self.tool).is_some() {
+                            self.placing = None;
+                        }
+                        self.start_markup(sheet, pos);
+                    }
                     DragStart::TextBox => {
                         if let Some(point) = self.pdf_point(sheet, pos) {
                             self.drag = Some(Drag::Box { sheet, start: point, end: point });
@@ -1627,7 +1656,7 @@ impl App {
                     DragStart::Select => self.start_select_drag(sheet, pos, ctrl),
                     DragStart::Clip => self.start_clip(sheet, pos),
                     DragStart::PutText if std::mem::take(&mut self.text_closed) => {}
-                    DragStart::PutText => self.start_text(sheet, pos),
+                    DragStart::PutText => self.start_text(sheet, pos, ctrl),
                 }
             }
         }
@@ -1635,7 +1664,13 @@ impl App {
             self.update_drag(ui);
         }
         self.paint_snap(ui);
-        if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some_and(|t| t.kind().is_some())) {
+        if clip_curve_input {
+            self.update_clip_curve_press(clip_curve_started);
+            self.clipping.curve_capture = ctx.input(|i| i.pointer.primary_down() && i.focused);
+        } else if curve_input {
+            self.update_curve_press(curve_started, double_clicked, clicked);
+            self.curve_capture = ctx.input(|i| i.pointer.primary_down() && i.focused);
+        } else if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some_and(|t| t.kind().is_some())) {
             self.measure_click(sheet, pos, double_clicked);
         } else if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some()) {
             // Calibrating or checking: the first press puts an end down, the
@@ -1663,6 +1698,8 @@ impl App {
                 } else {
                     self.click_text(sheet, pos, arrow);
                 }
+            } else if measure::curved_draw_kind(self.tool).is_some() {
+                self.click_draw_anchor(sheet, pos);
             } else if !self.measure_tool.is_some_and(|t| t.kind().is_some()) {
                 self.click_page(sheet, pos);
             }

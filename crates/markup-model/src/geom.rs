@@ -1,9 +1,12 @@
-//! Points, boxes and the plane geometry quantities come from, all in `f64`.
+//! Plane geometry for markups: points, boxes, paths, and area/length maths.
 //!
 //! Everything here works in whatever units it's given. Stored geometry is in
 //! PDF user space (points, origin at the bottom-left of the MediaBox, y up);
 //! the scaled functions take metres per point along x and y separately, so a
 //! drawing with an exaggerated vertical scale measures correctly.
+//!
+//! PATH: crates/markup-model/src/geom.rs
+//! CONSUMED BY: markup geometry, quantities, hit testing, and drawing code.
 
 use std::ops::{Add, Mul, Sub};
 
@@ -163,6 +166,71 @@ pub fn signed_area(ring: &[Pt]) -> f64 {
 /// The length of an open path through `points`, each axis scaled.
 pub fn path_length(points: &[Pt], sx: f64, sy: f64) -> f64 {
     points.windows(2).map(|w| (w[1] - w[0]).scaled(sx, sy).len()).sum()
+}
+
+/// Position on the quadratic Bézier from `a` to `b` with control `c`, for `t` in 0..=1.
+pub fn quadratic_point(a: Pt, c: Pt, b: Pt, t: f64) -> Pt {
+    let lerp = |from: Pt, to: Pt| from * (1.0 - t) + to * t;
+    lerp(lerp(a, c), lerp(c, b))
+}
+
+/// The two controls and shared anchor when splitting a quadratic at t = 0.5.
+pub(crate) fn quadratic_halves(a: Pt, c: Pt, b: Pt) -> (Pt, Pt, Pt) {
+    let left = a * 0.5 + c * 0.5;
+    let right = c * 0.5 + b * 0.5;
+    (left, left * 0.5 + right * 0.5, right)
+}
+
+/// Tight axis-aligned bounds of a quadratic Bézier, excluding the control itself.
+pub(crate) fn quadratic_bounds(a: Pt, c: Pt, b: Pt) -> Rect {
+    let mut bounds = Rect::from_corners(a, b);
+    for (start, control, end) in [(a.x, c.x, b.x), (a.y, c.y, b.y)] {
+        // The derivative along this axis is zero where the two legs balance.
+        let (u, v) = (control - start, control - end);
+        let t = u / (u + v);
+        if 0.0 < t && t < 1.0 {
+            let p = quadratic_point(a, c, b, t);
+            bounds = bounds.union(Rect::from_corners(p, p));
+        }
+    }
+    bounds
+}
+
+/// Shared drawing tolerance in PDF user-space points.
+pub(crate) const PATH_FLATNESS: f64 = 0.01;
+
+/// Appends a quadratic's sampled points, excluding its starting point.
+pub(crate) fn flatten_quadratic(a: Pt, c: Pt, b: Pt, tolerance: f64, out: &mut Vec<Pt>) {
+    fn append(a: Pt, c: Pt, b: Pt, tolerance: f64, depth: u8, out: &mut Vec<Pt>) {
+        // Maximum deviation from the same-parameter point on the chord.
+        // Using both legs also catches collinear curves that double back.
+        let deviation = ((c - a) * 0.25 + (c - b) * 0.25).len();
+        if depth == 0 || deviation <= tolerance || !deviation.is_finite() {
+            out.push(b);
+        } else {
+            let (left, middle, right) = quadratic_halves(a, c, b);
+            append(a, left, middle, tolerance, depth - 1, out);
+            append(middle, right, b, tolerance, depth - 1, out);
+        }
+    }
+    append(a, c, b, tolerance, 12, out);
+}
+
+/// The length of a quadratic Bézier, with each axis scaled before measuring.
+pub fn quadratic_length(a: Pt, c: Pt, b: Pt, sx: f64, sy: f64) -> f64 {
+    fn length(u: Pt, v: Pt, depth: u8) -> f64 {
+        let chord = (u + v).len();
+        let polygon = u.len() + v.len();
+        // The chord and control polygon bracket the true length. Subdivide
+        // until they agree relative to the scaled length, not the page size.
+        if depth == 0 || polygon - chord <= polygon * 1e-7 || !polygon.is_finite() {
+            return chord + (polygon - chord) / 3.0;
+        }
+        let (u, v) = (u * 0.5, v * 0.5);
+        let middle = u * 0.5 + v * 0.5;
+        length(u, middle, depth - 1) + length(middle, v, depth - 1)
+    }
+    length((c - a).scaled(sx, sy), (b - c).scaled(sx, sy), 16)
 }
 
 /// The length around a closed ring, each axis scaled.
@@ -460,38 +528,54 @@ pub fn triangulate(ring: &[Pt]) -> Vec<[Pt; 3]> {
 /// ring joined to its cutouts touches itself along each bridge, so this can't
 /// ask for a simple ring.
 fn triangulate_ring(ring: &[Pt]) -> Vec<[Pt; 3]> {
-    let mut left: Vec<Pt> = ring.to_vec();
-    let mut out = Vec::with_capacity(left.len().saturating_sub(2));
-    let mut guard = left.len() * left.len();
-    while left.len() > 3 && guard > 0 {
-        guard -= 1;
-        let n = left.len();
-        let ear = (0..n).find(|&i| {
-            let (a, b, c) = (left[(i + n - 1) % n], left[i], left[(i + 1) % n]);
-            // A corner that turns anticlockwise, with no other corner inside it.
-            if (b - a).cross(c - b) <= 0.0 {
-                return false;
-            }
-            !left.iter().enumerate().any(|(j, &p)| {
-                let corner = j == i || j == (i + n - 1) % n || j == (i + 1) % n;
-                // A ring joined to its cutouts walks along each bridge twice,
-                // so a corner may appear twice: one sitting on this ear's edge
-                // doesn't block it, only one properly inside does.
-                !corner && p != a && p != b && p != c && in_triangle(p, a, b, c)
-            })
-        });
-        match ear {
-            Some(i) => {
-                let n = left.len();
-                out.push([left[(i + n - 1) % n], left[i], left[(i + 1) % n]]);
-                left.remove(i);
-            }
-            // No ear found: the ring isn't as simple as it looked.
-            None => return out,
-        }
+    #[derive(Clone, Copy)]
+    struct Corner {
+        prev: usize,
+        next: usize,
+        // Non-convex corners have no ear; convex ones may be blocked.
+        blockers: Option<usize>,
     }
-    if let [a, b, c] = left[..] {
-        out.push([a, b, c]);
+    let n = ring.len();
+    let mut out = Vec::with_capacity(n.saturating_sub(2));
+    if n < 3 {
+        return out;
+    }
+    let mut corners: Vec<_> = (0..n).map(|i| Corner { prev: (i + n - 1) % n, next: (i + 1) % n, blockers: None }).collect();
+    let triangle = |i: usize, corner: Corner| [ring[corner.prev], ring[i], ring[corner.next]];
+    let blockers = |i: usize, corners: &[Corner]| {
+        let [a, b, c] = triangle(i, corners[i]);
+        // A bridge may repeat a corner. Only points strictly inside block an ear.
+        ((b - a).cross(c - b) > 0.0).then(|| {
+            corners.iter().enumerate().filter(|&(j, node)| node.next != j && in_triangle(ring[j], a, b, c)).count()
+        })
+    };
+    for i in 0..n {
+        corners[i].blockers = blockers(i, &corners);
+    }
+    for _ in 0..n - 3 {
+        let Some(i) = corners.iter().position(|node| node.blockers == Some(0)) else { return out };
+        let Corner { prev, next, .. } = corners[i];
+        out.push(triangle(i, corners[i]));
+        corners[prev].next = next;
+        corners[next].prev = prev;
+        corners[i].next = i; // mark as removed
+        corners[i].blockers = None;
+        // Only the neighbors' triangles change. For all others it's enough
+        // to test the removed point once, so each iteration stays linear.
+        for (j, node) in corners.iter_mut().enumerate() {
+            if j != prev && j != next {
+                if let Some(count) = node.blockers.as_mut().filter(|count| **count > 0) {
+                    let [a, b, c] = [ring[node.prev], ring[j], ring[node.next]];
+                    *count -= usize::from(in_triangle(ring[i], a, b, c));
+                }
+            }
+        }
+        corners[prev].blockers = blockers(prev, &corners);
+        corners[next].blockers = blockers(next, &corners);
+    }
+    if let Some(i) = corners.iter().enumerate().position(|(i, node)| i != node.next) {
+        let j = corners[i].next;
+        out.push([ring[i], ring[j], ring[corners[j].next]]);
     }
     out
 }

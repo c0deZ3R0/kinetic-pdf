@@ -1,11 +1,14 @@
 //! Text boxes on the page: putting one down, typing into it where it is,
-//! resizing it by its corners and pointing its arrow, and drawing it.
+//! resizing it by its corners, and drawing straight or curved callouts.
 //!
 //! A box is drawn from the same layout its appearance in the file is written
 //! from (`text_layout`), in the same fonts -- each loaded into egui the first
 //! time a box is set in it -- so what's on screen is what the file shows.
 //! While a box is being typed into, an editor stands over it in its place,
 //! at the zoom in view, its text shrunk as the box would shrink it.
+//!
+//! PATH: src/app/text.rs
+//! CONSUMED BY: page rendering, drag handling and the text tools
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -16,6 +19,7 @@ use eframe::egui::epaint::TextShape;
 use eframe::egui::text::{LayoutJob, TextFormat};
 use eframe::egui::FontFamily;
 use markup_model::markup::{Geometry, MarkupKind as MeasureKind};
+use markup_model::text::CurvedCallout;
 use markup_model::{callout_start, Frame, Pt, RunFormat, TextBox};
 use text_layout::{catalogue, layout, Face, Laid};
 
@@ -257,12 +261,8 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
             let (sx, sy) = callout_start(w, h, (tx, ty));
             let (from, to) = (at(box_.frame.to_user(sx, sy)), at(tip));
             let width = (style.width.max(0.75) as f32 * box_.per_point).max(1.0);
-            let direction = (to - from).normalized();
             let head = (width * 4.0).max(6.0 * box_.per_point.min(2.0));
-            let base = to - direction * head;
-            let side = vec2(-direction.y, direction.x) * head * 0.4;
-            painter.line_segment([from, base], Stroke::new(width, line));
-            painter.add(Shape::convex_polygon(vec![to, base + side, base - side], line, Stroke::NONE));
+            paint_callout(painter, from, to, words.callout_control.map(&at), Stroke::new(width, line), head);
         }
 
         if active == Some(m.id) || picked.contains(&m.id) {
@@ -333,14 +333,16 @@ impl App {
         Some((right * (1.0 / right.len().max(f64::EPSILON)), up * (1.0 / up.len().max(f64::EPSILON))))
     }
 
-    /// Starts dragging out a text box, or with an arrow, its arrow from the
-    /// tip to where the box goes.
-    pub(super) fn start_text(&mut self, sheet: usize, pos: Pos2) {
+    /// Starts dragging out a box or a leader. A second Ctrl-drag pins the
+    /// attachment at the press, then pulls a tangent handle out from that
+    /// point. The incoming quadratic control is opposite the pointer.
+    pub(super) fn start_text(&mut self, sheet: usize, pos: Pos2, ctrl: bool) {
+        if !self.doc.as_ref().is_some_and(|doc| doc.session.can_edit()) { return; }
         if let (Some(arrow), Some(point)) = (self.text_tool, self.pdf_point(sheet, pos)) {
-            let start = if arrow {
-                self.callout_placing.filter(|(at, _)| *at == sheet).map_or(point, |(_, tip)| tip)
-            } else { point };
-            self.drag = Some(Drag::PutText { sheet, start, end: point, arrow });
+            let tip = self.callout_placing.filter(|(at, _)| arrow && *at == sheet).map(|(_, tip)| tip);
+            let start = tip.unwrap_or(point);
+            let control = (ctrl && tip.is_some()).then(|| ((start.0 + point.0) * 0.5, (start.1 + point.1) * 0.5));
+            self.drag = Some(Drag::PutText { sheet, start, end: point, arrow, control });
             self.popup = None;
         }
     }
@@ -354,19 +356,31 @@ impl App {
     }
 
     pub(super) fn finish_text_placement(&mut self, sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool) {
+        self.finish_text_with_control(sheet, start, end, arrow, None);
+    }
+
+    pub(super) fn finish_text_with_control(&mut self, sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool, control: Option<(f32, f32)>) {
+        if !self.doc.as_ref().is_some_and(|doc| doc.session.can_edit()) {
+            self.callout_placing = None;
+            return;
+        }
         if arrow && !self.callout_placing.is_some_and(|(at, _)| at == sheet) {
             self.callout_placing = Some((sheet, start));
             self.ctx.request_repaint();
             return;
         }
         self.callout_placing = None;
-        self.put_down_text(sheet, start, end, arrow);
+        self.put_down_text_with_control(sheet, start, end, arrow, control);
     }
 
-    /// Puts a text box down: dragged out from `start` to `end` -- or with an
-    /// arrow, pointing at `start` from a box at `end` -- and opens it to be
-    /// typed into. A click, going nowhere, puts one down a usual size.
-    pub(super) fn put_down_text(&mut self, sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool) {
+    #[cfg(test)]
+    fn put_down_text(&mut self, sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool) {
+        self.put_down_text_with_control(sheet, start, end, arrow, None);
+    }
+
+    /// Puts a text box down and opens it to be typed into. A leader points
+    /// at `start` and its box attaches at `end`.
+    fn put_down_text_with_control(&mut self, sheet: usize, start: (f32, f32), end: (f32, f32), arrow: bool, control: Option<(f32, f32)>) {
         let Some((right, up)) = self.sheet_axes(sheet) else { return };
         let Some(doc) = self.doc.as_ref() else { return };
         let Some(page) = doc.sheet_page(sheet) else { return };
@@ -375,7 +389,7 @@ impl App {
         let (origin, width, height, tip) = if arrow {
             // The box beside where the drag ended, on the far side from the
             // tip, a usual size.
-            let end = if start.dist(end) < 4.0 { start + right * f64::from(CLICKED_ARROW.0) + up * f64::from(CLICKED_ARROW.1) } else { end };
+            let end = if control.is_none() && start.dist(end) < 4.0 { start + right * f64::from(CLICKED_ARROW.0) + up * f64::from(CLICKED_ARROW.1) } else { end };
             // Place a side's midpoint at the second click, using the same
             // attachment rule as the rendered arrow. A corner at the click
             // would make the line jump when the box appears.
@@ -404,6 +418,7 @@ impl App {
         settings.apply(&mut markup);
         if let Some(text) = markup.extras.text.as_mut() {
             text.callout = tip;
+            text.callout_control = tip.and(control).map(|(x, y)| Pt::new(f64::from(x), f64::from(y)));
         }
         let now = chrono::Utc::now().timestamp_millis();
         markup.meta.author = self.author_name();
@@ -680,7 +695,10 @@ impl App {
         let Some(frame) = Frame::of(pts) else { return };
         let mut changed = markup.clone();
         if let Some(text) = changed.extras.text.as_mut() {
-            text.callout = on.then(|| frame.to_user(-36.0, -36.0));
+            if !on || text.callout.is_none() {
+                text.callout = on.then(|| frame.to_user(-36.0, -36.0));
+                text.callout_control = None;
+            }
         }
         doc.session.apply(Command::ChangeMeasure(Box::new(changed)));
     }
@@ -744,8 +762,30 @@ fn job_of(ctx: &egui::Context, fonts: &mut Fonts, words: &TextBox, typing: Optio
     job
 }
 
-/// Draws the text box being dragged out: its box, and an arrow's line.
+fn paint_callout(painter: &egui::Painter, from: Pos2, tip: Pos2, control: Option<Pos2>, stroke: Stroke, head: f32) {
+    let pt = |p: Pos2| Pt::new(f64::from(p.x), f64::from(p.y));
+    let pos = |p: Pt| pos2(p.x as f32, p.y as f32);
+    if let Some(curve) = control.and_then(|c| CurvedCallout::new(pt(from), pt(c), pt(tip), f64::from(head))) {
+        painter.add(egui::epaint::QuadraticBezierShape::from_points_stroke(
+            [from, pos(curve.control), pos(curve.end)], false, Color32::TRANSPARENT, stroke,
+        ));
+        painter.add(Shape::convex_polygon(curve.head.map(pos).to_vec(), stroke.color, Stroke::NONE));
+    } else {
+        let direction = (tip - from).normalized();
+        let base = tip - direction * head;
+        let side = vec2(-direction.y, direction.x) * head * 0.4;
+        painter.line_segment([from, base], stroke);
+        painter.add(Shape::convex_polygon(vec![tip, base + side, base - side], stroke.color, Stroke::NONE));
+    }
+}
+
+/// Draws the text box being dragged out: its box, or an arrow's line.
 pub(super) fn paint_text_drag(painter: &egui::Painter, rect: Rect, g: &PageGeometry, start: (f32, f32), end: (f32, f32), arrow: bool) {
+    paint_text_drag_with_control(painter, rect, g, start, end, arrow, None);
+}
+
+/// Takes the same already-reflected `control` that will be committed.
+pub(super) fn paint_text_drag_with_control(painter: &egui::Painter, rect: Rect, g: &PageGeometry, start: (f32, f32), end: (f32, f32), arrow: bool, control: Option<(f32, f32)>) {
     let at = |(x, y): (f32, f32)| {
         let (fx, fy) = g.to_view(x, y);
         pos2(rect.min.x + fx * rect.width(), rect.min.y + fy * rect.height())
@@ -753,8 +793,13 @@ pub(super) fn paint_text_drag(painter: &egui::Painter, rect: Rect, g: &PageGeome
     let (from, to) = (at(start), at(end));
     let stroke = Stroke::new(1.5, ACCENT);
     if arrow {
-        painter.line_segment([from, to], stroke);
-        painter.circle_filled(from, 3.0, ACCENT);
+        if let Some(control) = control {
+            let per_point = if g.rotation % 2 == 1 { rect.width() / g.bounds.height() } else { rect.width() / g.bounds.width() };
+            paint_callout(painter, to, from, Some(at(control)), stroke, (stroke.width * 4.0).max(6.0 * per_point.min(2.0)));
+        } else {
+            painter.line_segment([from, to], stroke);
+            painter.circle_filled(from, 3.0, ACCENT);
+        }
     } else {
         let area = Rect::from_two_pos(from, to);
         painter.rect_filled(area, CornerRadius::ZERO, ACCENT.gamma_multiply(0.06));
@@ -916,6 +961,66 @@ mod tests {
         app.finish_text_placement(0, (50.0, 50.0), (50.0, 50.0), true);
         app.take_up_text(false);
         assert!(app.callout_placing.is_none());
+    }
+
+    #[test]
+    fn second_ctrl_drag_reflects_the_handle_at_the_fixed_attachment() {
+        use super::super::drag::incoming_control;
+        use super::super::tests::{app_with_a_document, HeadlessOutput};
+        for curved in [false, true] {
+            let (mut app, ctx) = app_with_a_document();
+            let page = PageGeometry { rotation: 1, bounds: crate::domain::PdfBox { left: 17.0, bottom: 23.0, right: 617.0, top: 823.0 } };
+            app.doc.as_mut().unwrap().geometry = vec![Some(page); 3];
+            app.take_up_text(true);
+            let mut frame = eframe::Frame::_new_kittest();
+            let run = |app: &mut App, frame: &mut eframe::Frame, modifiers, mut events: Vec<egui::Event>| {
+                events.insert(0, egui::Event::ModifiersChanged(modifiers));
+                let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 900.0))), events, ..Default::default() };
+                let _output = HeadlessOutput(ctx.run_ui(raw, |ui| eframe::App::ui(app, ui, frame)));
+            };
+            for _ in 0..2 { run(&mut app, &mut frame, Modifiers::NONE, vec![]); }
+            let rect = app.page_rects[&0];
+            let at = |x, y| rect.min + vec2(x * rect.width(), y * rect.height());
+            let (tip, attach, bend) = (at(0.3, 0.4), at(0.55, 0.4), at(0.53, 0.6));
+            let pt = |(x, y): (f32, f32)| Pt::new(f64::from(x), f64::from(y));
+            let (tip_pdf, attach_pdf, bend_pdf) = (app.pdf_point(0, tip).unwrap(), app.pdf_point(0, attach).unwrap(), app.pdf_point(0, bend).unwrap());
+            let expected = curved.then(|| incoming_control(attach_pdf, bend_pdf));
+            if let Some(control) = expected {
+                assert!(pt(control).midpoint(pt(bend_pdf)).dist(pt(attach_pdf)) < 0.001, "the pointer and incoming control lie on opposite sides of the attachment");
+            }
+            let modifiers = if curved { Modifiers { ctrl: true, command: true, ..Modifiers::NONE } } else { Modifiers::NONE };
+            let button = |pos, pressed| vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }];
+            run(&mut app, &mut frame, modifiers, button(tip, true));
+            run(&mut app, &mut frame, modifiers, button(tip, false));
+            assert!(boxes(&app).is_empty());
+            run(&mut app, &mut frame, modifiers, button(attach, true));
+            run(&mut app, &mut frame, modifiers, vec![egui::Event::PointerMoved(bend)]);
+            let Some(Drag::PutText { end, control, .. }) = &app.drag else { panic!("preview while dragging") };
+            assert_eq!(*end, if curved { attach_pdf } else { bend_pdf });
+            assert_eq!(*control, expected);
+            let preview = control.map(pt);
+            run(&mut app, &mut frame, modifiers, button(bend, false));
+            let [put] = &boxes(&app)[..] else { panic!("one callout after the second gesture") };
+            let words = put.extras.text.as_ref().unwrap();
+            assert_eq!(words.callout, Some(pt(tip_pdf)));
+            assert_eq!(words.callout_control, preview, "commit uses the same curve as the preview");
+            let Geometry::Polygon { pts, .. } = &put.geometry else { panic!("box corners") };
+            let frame = Frame::of(pts).unwrap();
+            let (x, y) = callout_start(frame.width, frame.height, frame.to_box(pt(tip_pdf)));
+            assert!(frame.to_user(x, y).dist(pt(if curved { attach_pdf } else { bend_pdf })) < 0.01);
+        }
+    }
+
+    #[test]
+    fn signature_protection_cancels_pending_callout_placement() {
+        let mut table = upright();
+        let app = &mut table.app;
+        app.take_up_text(true);
+        app.finish_text_placement(0, (100.0, 100.0), (100.0, 100.0), true);
+        assert!(app.callout_placing.is_some());
+        app.doc.as_mut().unwrap().session.set_signature_discovery(crate::domain::SignatureDiscovery::Present { count: 1 });
+        app.finish_text_with_control(0, (100.0, 100.0), (200.0, 200.0), true, Some((150.0, 250.0)));
+        assert!(app.callout_placing.is_none() && app.text_editing.is_none() && boxes(app).is_empty());
     }
 
     #[test]

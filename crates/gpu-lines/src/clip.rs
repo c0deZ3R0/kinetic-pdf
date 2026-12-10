@@ -13,7 +13,11 @@
 //!
 //! Annotations shown on the page are cut down the same way, and what the app
 //! draws over the page itself -- markups not saved yet, measurements,
-//! highlights -- is laid over it from content streams it hands in.
+//! highlights -- is laid over it from content streams it hands in. Erasing
+//! rewrites the original page and clips surviving artwork around the region.
+//!
+//! PATH: crates/gpu-lines/src/clip.rs
+//! CONSUMED BY: the app's area tools and PDF save pipeline
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -1281,6 +1285,45 @@ mod tests {
         let shapes = crate::page::page_shapes(&doc, 1, 0.05, 1.0).unwrap();
         assert!(shapes.not_drawn.is_empty(), "{:?}", shapes.not_drawn);
         assert_eq!(shapes.lines, 2, "two lines left to draw");
+    }
+
+    #[test]
+    fn reopening_a_saved_erasure_preserves_square_and_sampled_curve_holes_in_vector_clips() {
+        let square = vec![[50.0, 50.0], [150.0, 50.0], [150.0, 150.0], [50.0, 150.0]];
+        let mut arch = vec![[50.0, 50.0], [150.0, 50.0]];
+        // The saved region stores line segments, not curve operators. Sample
+        // the quadratic from (150, 100) via (100, 150) to (50, 100).
+        arch.extend((0..=32).map(|i| {
+            let t = i as f32 / 32.0;
+            [150.0 - 100.0 * t, 100.0 + 100.0 * t * (1.0 - t)]
+        }));
+        for (name, region, hole, blue) in [
+            ("square", square, [91.0, 121.0], [91.0, 161.0]),
+            ("arch", arch, [91.0, 121.0], [91.0, 130.0]),
+        ] {
+            let mut doc = page_of("0 0 1 rg 0 0 200 200 re f", Dictionary::new());
+            assert!(erased(&mut doc, &[region]).contains("W* n"));
+            let mut pdf = Vec::new();
+            doc.save_to(&mut pdf).unwrap();
+            let reopened = Document::load_mem(&pdf).unwrap();
+            let shapes = crate::page::page_shapes(&reopened, 1, 0.05, 1.0).unwrap();
+            assert!(shapes.not_drawn.is_empty(), "{name}: {:?}", shapes.not_drawn);
+            assert_eq!(shapes.triangles, 2, "keep the original vector paint");
+            let [run] = &shapes.runs[..] else { panic!("expected one blue fill") };
+            let set = run.clip.unwrap_or_else(|| panic!("{name}: the hole must go to the stencil, not the convex shader"));
+            let allows = |point: [f32; 2]| shapes.clips.sets[set].iter().all(|&shape| {
+                shapes.clips.vertices[shapes.clips.shapes[shape].clone()].chunks_exact(3).any(|tri| {
+                    let side = |i: usize| {
+                        let ([ax, ay], [bx, by]) = (tri[i], tri[(i + 1) % 3]);
+                        (bx - ax) * (point[1] - ay) - (by - ay) * (point[0] - ax)
+                    };
+                    let sides = [side(0), side(1), side(2)];
+                    sides.iter().all(|&s| s >= 0.0) || sides.iter().all(|&s| s <= 0.0)
+                })
+            });
+            assert!(!allows(hole), "{name}: the erasure must exclude {hole:?}");
+            assert!(allows(blue), "{name}: the blue fill must show at {blue:?}");
+        }
     }
 
     #[test]

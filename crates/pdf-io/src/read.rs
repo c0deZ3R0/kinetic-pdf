@@ -1,7 +1,9 @@
-//! Reading measurement markups, viewports and scales back from a PDF: ours in
-//! full, and standard ISO dimension annotations from other programs as far as
-//! the standard goes. Other vendors' own structures come with import
-//! (milestone 9).
+//! Reads Kinetic PDF markups and viewports, plus standard ISO dimension
+//! annotations from other PDF readers. Private curves are restored only
+//! while their sampled polygon, polyline, or ink fallback is intact.
+//!
+//! PATH: crates/pdf-io/src/read.rs
+//! CONSUMED BY: Kinetic PDF's document loaders and PDF persistence tests
 
 use std::collections::HashMap;
 
@@ -10,6 +12,7 @@ use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, Style, Wi
 use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
+use crate::curve;
 use crate::measure::read_measure;
 use crate::values::{get, number, numbers, parse_pdf_date, read_name, read_points, read_text, resolve, to_raw, unknown_entries};
 use crate::write::kind_name;
@@ -39,7 +42,7 @@ const ANNOT_KEYS: &[&[u8]] = &[
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
     b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
-    b"Corners", b"Text", b"Z", b"LayerId",
+    b"Corners", b"Text", b"Z", b"LayerId", curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
 
 /// Scales already read, by the object or contents they came from.
@@ -206,24 +209,93 @@ fn colour(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f32; 3]> {
     }
 }
 
+fn open_path_geometry(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>, kind: MarkupKind) -> Result<Geometry, Error> {
+    let points_of = |key: &[u8]| dict.get(key).ok().and_then(|o| read_points(doc, o));
+    let has_private_path = kpdf.is_some_and(curve::present);
+    let is_polyline = read_name(doc, dict, b"Subtype") == Some(b"PolyLine");
+    if has_private_path || (is_polyline && kind != MarkupKind::Polylength) {
+        if let Some(pts) = dict.get(b"Vertices").ok().and_then(|o| curve::read_vertices(doc, o, 2)) {
+            let fallback = Geometry::Polyline { pts };
+            return Ok(kpdf.filter(|_| is_polyline).and_then(|k| curve::read(doc, k, &fallback)).unwrap_or(fallback));
+        }
+        if kind == MarkupKind::Polylength {
+            return Err(Error::Invalid("a curved path without usable /Vertices".into()));
+        }
+    }
+    // Straight legacy annotations, or an old-reader /L left alongside a
+    // damaged /PolyLine annotation's unusable /Vertices.
+    if kind == MarkupKind::Polylength {
+        return Ok(Geometry::Polyline { pts: points_of(b"Vertices").ok_or_else(|| Error::Invalid("no /Vertices".into()))? });
+    }
+    match points_of(b"L").as_deref() {
+        Some([a, b, ..]) if !(has_private_path || is_polyline) || curve::valid_vertices(&[*a, *b], 2) => Ok(Geometry::Line { a: *a, b: *b }),
+        _ => Err(Error::Invalid(format!("a {kind:?} without usable /L"))),
+    }
+}
+
+/// Keep the usable sampled rings or strokes, but don't trust exact curve
+/// metadata if any samples are malformed or missing from a present array.
+fn sampled_arrays(doc: &Document, dict: &Dictionary, key: &[u8], min: usize) -> (Vec<Vec<Pt>>, bool) {
+    if !dict.has(key) {
+        return (Vec::new(), true);
+    }
+    let Some(entries) = get(doc, dict, key).and_then(|o| o.as_array().ok()) else { return (Vec::new(), false) };
+    let arrays: Vec<_> = entries.iter().filter_map(|o| curve::read_vertices(doc, o, min)).collect();
+    let complete = arrays.len() == entries.len();
+    (arrays, complete)
+}
+
+fn polygon_geometry(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>) -> Result<Geometry, Error> {
+    let vertices = dict.get(b"Vertices").map_err(|_| Error::Invalid("no /Vertices".into()))?;
+    if let Some(kpdf) = kpdf.filter(|k| curve::present(k)) {
+        let pts = curve::read_vertices(doc, vertices, 3).ok_or_else(|| Error::Invalid("a curved polygon without usable /Vertices".into()))?;
+        let (holes, complete) = sampled_arrays(doc, kpdf, b"Holes", 3);
+        let fallback = Geometry::Polygon { pts, holes };
+        if complete && read_name(doc, dict, b"Subtype") == Some(b"Polygon") {
+            if let Some(geometry) = curve::read(doc, kpdf, &fallback) {
+                return Ok(geometry);
+            }
+        }
+        return Ok(fallback);
+    }
+    let holes = kpdf
+        .and_then(|k| get(doc, k, b"Holes"))
+        .and_then(|o| o.as_array().ok())
+        .map(|rings| rings.iter().filter_map(|r| read_points(doc, r)).collect())
+        .unwrap_or_default();
+    Ok(Geometry::Polygon { pts: read_points(doc, vertices).ok_or_else(|| Error::Invalid("no /Vertices".into()))?, holes })
+}
+
+fn ink_geometry(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>) -> Result<Geometry, Error> {
+    if let Some(kpdf) = kpdf.filter(|k| curve::present(k)) {
+        let (strokes, complete) = sampled_arrays(doc, dict, b"InkList", 1);
+        let single_path = complete && matches!(strokes.as_slice(), [stroke] if stroke.len() >= 2);
+        if strokes.is_empty() {
+            return Err(Error::Invalid("a curved pen stroke without usable /InkList".into()));
+        }
+        let fallback = Geometry::Ink { strokes };
+        if single_path && read_name(doc, dict, b"Subtype") == Some(b"Ink") {
+            if let Some(geometry) = curve::read(doc, kpdf, &fallback) {
+                return Ok(geometry);
+            }
+        }
+        return Ok(fallback);
+    }
+    let strokes: Vec<Vec<Pt>> =
+        get(doc, dict, b"InkList").and_then(|o| o.as_array().ok()).map(|a| a.iter().filter_map(|s| read_points(doc, s)).collect()).unwrap_or_default();
+    if strokes.is_empty() {
+        return Err(Error::Invalid("a pen stroke without /InkList".into()));
+    }
+    Ok(Geometry::Ink { strokes })
+}
+
 fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String)>, page: PageIndex, dict: &Dictionary) -> Result<Markup, Error> {
     let kpdf = get(doc, dict, b"KPDF").and_then(|o| o.as_dict().ok());
     let kind = kind_from(doc, dict, kpdf).ok_or_else(|| Error::Unsupported("a markup kind this doesn't know".into()))?;
     let points_of = |key: &[u8]| dict.get(key).ok().and_then(|o| read_points(doc, o));
     let geometry = match kind {
-        MarkupKind::Length => match points_of(b"L").as_deref() {
-            Some([a, b, ..]) => Geometry::Line { a: *a, b: *b },
-            _ => return Err(Error::Invalid("a length without /L".into())),
-        },
-        MarkupKind::Polylength => Geometry::Polyline { pts: points_of(b"Vertices").ok_or_else(|| Error::Invalid("no /Vertices".into()))? },
-        MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => {
-            let holes = kpdf
-                .and_then(|k| get(doc, k, b"Holes"))
-                .and_then(|o| o.as_array().ok())
-                .map(|rings| rings.iter().filter_map(|r| read_points(doc, r)).collect())
-                .unwrap_or_default();
-            Geometry::Polygon { pts: points_of(b"Vertices").ok_or_else(|| Error::Invalid("no /Vertices".into()))?, holes }
-        }
+        MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Line | MarkupKind::Arrow => open_path_geometry(doc, dict, kpdf, kind)?,
+        MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => polygon_geometry(doc, dict, kpdf)?,
         MarkupKind::Count => {
             // A count's marks are its own, in /KPDF; /Vertices carries them too
             // for anything that only knows the standard.
@@ -263,18 +335,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
             Some(pts) if pts.len() == 4 => Geometry::Polygon { pts, holes: Vec::new() },
             _ => return Err(Error::Invalid("a frame or oval without its corners".into())),
         },
-        MarkupKind::Line | MarkupKind::Arrow => match points_of(b"L").as_deref() {
-            Some([a, b, ..]) => Geometry::Line { a: *a, b: *b },
-            _ => return Err(Error::Invalid("a line or arrow without /L".into())),
-        },
-        MarkupKind::Pen => {
-            let strokes: Vec<Vec<Pt>> =
-                get(doc, dict, b"InkList").and_then(|o| o.as_array().ok()).map(|a| a.iter().filter_map(|s| read_points(doc, s)).collect()).unwrap_or_default();
-            if strokes.is_empty() {
-                return Err(Error::Invalid("a pen stroke without /InkList".into()));
-            }
-            Geometry::Ink { strokes }
-        }
+        MarkupKind::Pen => ink_geometry(doc, dict, kpdf)?,
         other => return Err(Error::Unsupported(format!("reading {other:?} markups"))),
     };
     let clip = match kind {

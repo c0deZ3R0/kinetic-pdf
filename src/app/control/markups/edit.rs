@@ -113,12 +113,12 @@ fn checked_text(text: &str, what: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// Every point of a geometry, to check they stay on the page.
-fn every_point(geometry: &Geometry) -> Vec<Pt> {
-    match geometry {
-        Geometry::Ellipse { rect } => vec![rect.min, rect.max],
-        other => other.rings().into_iter().flatten().copied().collect(),
-    }
+/// Test the painted path, not only the anchors (too small) or the controls (too large).
+fn inside_page(markup: &Markup, page: crate::domain::PdfBox) -> bool {
+    markup.placement_bounds().is_some_and(|b| {
+        b.min.x >= f64::from(page.left) && b.max.x <= f64::from(page.right)
+            && b.min.y >= f64::from(page.bottom) && b.max.y <= f64::from(page.top)
+    })
 }
 
 impl App {
@@ -322,21 +322,32 @@ impl App {
             }
             GeometryChange::AddCutout { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
-                let Geometry::Polygon { holes, .. } = &mut m.geometry else {
-                    return Err(invalid("Only areas and volumes take cutouts"));
+                let holes = match &mut m.geometry {
+                    Geometry::Polygon { holes, .. } | Geometry::CurvedPolygon { holes, .. } => holes,
+                    _ => return Err(invalid("Only areas and volumes take cutouts")),
                 };
                 if resolved.points.len() < 3 {
                     return Err(invalid("A cutout needs at least 3 points"));
                 }
                 holes.push(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())).collect());
+                if let Geometry::CurvedPolygon { hole_controls, .. } = &mut m.geometry {
+                    hole_controls.push(vec![None; resolved.points.len()]);
+                }
             }
             GeometryChange::RemoveCutout { number } => {
-                let Geometry::Polygon { holes, .. } = &mut m.geometry else {
-                    return Err(invalid("Only areas and volumes have cutouts"));
+                let holes = match &mut m.geometry {
+                    Geometry::Polygon { holes, .. } | Geometry::CurvedPolygon { holes, .. } => holes,
+                    _ => return Err(invalid("Only areas and volumes have cutouts")),
                 };
                 let at = (*number as usize).checked_sub(1).filter(|at| *at < holes.len());
                 let at = at.ok_or_else(|| invalid(format!("There is no cutout {number}; list with vertices to see them")))?;
                 holes.remove(at);
+                if let Geometry::CurvedPolygon { pts, holes, controls, hole_controls } = &mut m.geometry {
+                    hole_controls.remove(at);
+                    if controls.iter().chain(hole_controls.iter().flatten()).all(Option::is_none) {
+                        m.geometry = Geometry::Polygon { pts: std::mem::take(pts), holes: std::mem::take(holes) };
+                    }
+                }
             }
             GeometryChange::AddMarks { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
@@ -346,13 +357,40 @@ impl App {
                 pts.extend(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())));
             }
         }
-        let bounds = geometry.bounds;
-        let on_page = |p: &Pt| bounds.contains(p.x as f32, p.y as f32);
-        if !every_point(&m.geometry).iter().all(on_page) {
+        if !inside_page(&m, geometry.bounds) {
             return Err(invalid("The change takes the item off the visible page; keep it inside page_bounds"));
         }
         check_shape(&m)?;
         Ok(m)
+    }
+}
+
+#[cfg(test)]
+mod geometry_tests {
+    use super::*;
+
+    #[test]
+    fn page_validation_uses_the_bend_not_the_chord_or_control() {
+        let page = crate::domain::PdfBox { left: 0.0, bottom: 0.0, right: 100.0, top: 100.0 };
+        let arch = |y| Markup::new(0, Kind::Length, Geometry::CurvedPath {
+            anchors: vec![Pt::new(10.0, 50.0), Pt::new(90.0, 50.0)], controls: vec![Some(Pt::new(50.0, y))],
+        });
+        assert!(inside_page(&arch(150.0), page), "the bend touches the boundary");
+        assert!(!inside_page(&arch(152.0), page), "the anchors fit, but the bend crosses the boundary");
+    }
+
+    #[test]
+    fn replacing_the_outer_ring_keeps_curved_cutouts() {
+        let hole = vec![Pt::new(15.0, 15.0), Pt::new(30.0, 15.0), Pt::new(15.0, 30.0)];
+        let bends = vec![Some(Pt::new(25.0, 12.0)), None, None];
+        let mut area = Markup::new(0, Kind::Area, Geometry::polygon_with_controls(
+            vec![Pt::new(0.0, 0.0), Pt::new(90.0, 0.0), Pt::new(0.0, 90.0)], vec![None; 3], vec![hole.clone()], vec![bends.clone()],
+        ));
+        replace_points(&mut area, &[[0.0, 0.0], [95.0, 0.0], [0.0, 95.0]]).unwrap();
+        let Geometry::CurvedPolygon { controls, holes, hole_controls, .. } = area.geometry else { panic!("curve lost on replace") };
+        assert_eq!(controls, vec![None; 3]);
+        assert_eq!(holes, vec![hole]);
+        assert_eq!(hole_controls, vec![bends]);
     }
 }
 
@@ -368,13 +406,13 @@ fn replace_points(m: &mut Markup, points: &[[f32; 2]]) -> Result<(), Error> {
         Some(ToolKey::Draw(drawn)) => place::drawing(drawn, points, file_page)?,
         _ => return Err(Error::new(ErrorCode::Unsupported, "Text boxes and other items cannot be redrawn; move them instead")),
     };
-    let holes = match &mut m.geometry {
-        Geometry::Polygon { holes, .. } => std::mem::take(holes),
-        _ => Vec::new(),
+    m.geometry = match (&mut m.geometry, replacement.geometry) {
+        (Geometry::Polygon { holes, .. }, Geometry::Polygon { pts, .. }) => Geometry::Polygon { pts, holes: std::mem::take(holes) },
+        (Geometry::CurvedPolygon { holes, hole_controls, .. }, Geometry::Polygon { pts, .. }) => {
+            let controls = vec![None; pts.len()];
+            Geometry::polygon_with_controls(pts, controls, std::mem::take(holes), std::mem::take(hole_controls))
+        }
+        (_, replacement) => replacement,
     };
-    m.geometry = replacement.geometry;
-    if let Geometry::Polygon { holes: new_holes, .. } = &mut m.geometry {
-        *new_holes = holes;
-    }
     Ok(())
 }

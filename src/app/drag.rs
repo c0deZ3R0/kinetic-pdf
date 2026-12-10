@@ -1,7 +1,14 @@
-//! The highlighter: selecting text by dragging, and whole boxes of it with
-//! Ctrl held.
+//! Page drag updates, incoming curve handles, highlight selection, and note clicks.
+//! PATH: src/app/drag.rs
+//! CONSUMED BY: the page viewer and app placement tools.
 
 use super::*;
+
+/// A drag pulls the outgoing tangent; the incoming quadratic control lies
+/// the same distance on the opposite side of the fixed page-space endpoint.
+pub(super) fn incoming_control(endpoint: (f32, f32), pointer: (f32, f32)) -> (f32, f32) {
+    (endpoint.0 + (endpoint.0 - pointer.0), endpoint.1 + (endpoint.1 - pointer.1))
+}
 
 /// The selected character range on each sheet a drag covers, first sheet
 /// first. A drag runs down the column, so it is measured in sheets; the text
@@ -105,8 +112,12 @@ impl App {
             } else if let Some(Drag::PutText { sheet, .. }) = self.drag {
                 // A text box stays on the page it started on.
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                if let (Some(point), Some(Drag::PutText { end, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
-                    *end = point;
+                if let (Some(point), Some(Drag::PutText { end, control, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
+                    if let Some(control) = control {
+                        *control = incoming_control(*end, point);
+                    } else {
+                        *end = point;
+                    }
                 }
             } else if let Some(Drag::Clip { sheet, .. }) = self.drag {
                 // A clip's box stays on the page it started on.
@@ -208,11 +219,13 @@ impl App {
             }
             Some(Drag::Pick { sheet, start, end, adding }) => return self.finish_box(sheet, start, end, adding),
             Some(Drag::Clip { sheet, start, end }) => return self.finish_clip(sheet, start, end),
-            Some(Drag::PutText { sheet, start, end, arrow }) => return self.finish_text_placement(sheet, start, end, arrow),
+            Some(Drag::PutText { sheet, start, end, arrow, control }) => return self.finish_text_with_control(sheet, start, end, arrow, control),
             Some(Drag::AreaRectangle { start, end, .. }) => {
                 if let Some(points) = super::measure::rectangle_points(start, end) {
                     if let Some(placing) = self.placing.as_mut() {
-                        placing.points = points;
+                        for point in points.into_iter().skip(1) {
+                            placing.place(point, None);
+                        }
                     }
                     self.finish_measurement();
                 }
@@ -280,17 +293,18 @@ impl App {
         });
     }
 
-    /// A plain click on an existing highlight or markup opens its note.
-    pub(super) fn click_page(&mut self, sheet: usize, pos: Pos2) {
+    /// Open a note or dismiss the popup as usual. Returns true only for a
+    /// bare page click that didn't dismiss a popup, so Line may anchor there.
+    pub(super) fn click_page(&mut self, sheet: usize, pos: Pos2) -> bool {
         // A measurement was picked out when the button went down.
         if self.measurement_at(sheet, pos).is_some() {
             self.popup = None;
-            return;
+            return false;
         }
-        let Some(doc) = &self.doc else { return };
-        let Some(page) = doc.sheet_page(sheet) else { return };
-        let Some(rect) = self.page_rects.get(&sheet) else { return };
-        let Some(geometry) = doc.sheet_geometry(sheet) else { return };
+        let Some(doc) = &self.doc else { return false };
+        let Some(page) = doc.sheet_page(sheet) else { return false };
+        let Some(rect) = self.page_rects.get(&sheet) else { return false };
+        let Some(geometry) = doc.sheet_geometry(sheet) else { return false };
         let (x, y) = to_pdf(*rect, &geometry, pos);
         let hit = doc
             .session
@@ -313,11 +327,13 @@ impl App {
             None => match markup_at(doc, page, *rect, (x, y)) {
                 Some(uid) => self.open_markup_popup(uid),
                 None => {
-                    self.popup = None;
+                    let dismissed = self.popup.take().is_some();
                     self.active = None;
+                    return !dismissed;
                 }
             },
         }
+        false
     }
 }
 

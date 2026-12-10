@@ -1922,6 +1922,27 @@ mod tests {
     }
 
     #[test]
+    fn undo_and_redo_a_mixed_run_as_one_placement() {
+        use markup_model::{Geometry, Markup, MarkupKind, Pt};
+        let mut s = opened();
+        let (scales, _) = scales_at(100.0);
+        s.load_scales(scales);
+        let geometry = Geometry::CurvedPath {
+            anchors: vec![Pt::new(0.0, 0.0), Pt::new(50.0, 0.0), Pt::new(100.0, 0.0)],
+            controls: vec![None, Some(Pt::new(75.0, 80.0))],
+        };
+        let run = Markup::new(0, MarkupKind::Polylength, geometry.clone());
+        let id = run.id;
+        s.apply(Command::AddMeasure(Box::new(run)));
+        let length = s.measures().measured(id).unwrap().result.unwrap().length_m.unwrap();
+        assert!(s.undo());
+        assert!(s.measures().get(id).is_none());
+        assert!(s.redo());
+        assert_eq!(s.measures().get(id).unwrap().geometry, geometry);
+        assert_eq!(s.measures().measured(id).unwrap().result.unwrap().length_m, Some(length));
+    }
+
+    #[test]
     fn dragging_a_vertex_is_one_step_to_undo() {
         let mut s = opened();
         let (scales, _) = scales_at(100.0);

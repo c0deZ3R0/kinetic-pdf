@@ -6,14 +6,17 @@
 //! each as the shortest text that reads back to the same 32-bit value). A
 //! markup saved and read back hashes the same, though its 64-bit coordinates
 //! in memory were rounded on the way; one moved by anything visible does not.
+//!
+//! PATH: crates/markup-model/src/hash.rs
+//! CONSUMED BY: PDF annotation I/O.
 
 use twox_hash::XxHash3_64;
 
 use crate::markup::Geometry;
 use crate::scale::Scale;
 
-/// Bumped if what's hashed ever changes, so old hashes read as stale rather
-/// than as a match.
+/// Bump if an existing variant's hash encoding changes. New variants get
+/// new tags without invalidating existing hashes.
 const VERSION: u8 = 1;
 
 struct Bytes(Vec<u8>);
@@ -25,6 +28,20 @@ impl Bytes {
 
     fn count(&mut self, n: usize) {
         self.0.extend_from_slice(&(n as u32).to_le_bytes());
+    }
+
+    fn controls(&mut self, controls: &[Option<crate::geom::Pt>]) {
+        self.count(controls.len());
+        for control in controls {
+            match control {
+                None => self.tag(0),
+                Some(p) => {
+                    self.tag(1);
+                    self.real(p.x);
+                    self.real(p.y);
+                }
+            }
+        }
     }
 
     fn real(&mut self, v: f64) {
@@ -46,6 +63,8 @@ pub fn geom_hash(geometry: &Geometry, scale: Option<&Scale>) -> u64 {
         Geometry::Points { .. } => (4, geometry.rings()),
         Geometry::Ellipse { .. } => (5, geometry.rings()),
         Geometry::Ink { .. } => (6, geometry.rings()),
+        Geometry::CurvedPath { .. } => (7, geometry.rings()),
+        Geometry::CurvedPolygon { .. } => (8, geometry.rings()),
     };
     b.tag(tag);
     b.count(rings.len());
@@ -55,6 +74,17 @@ pub fn geom_hash(geometry: &Geometry, scale: Option<&Scale>) -> u64 {
             b.real(p.x);
             b.real(p.y);
         }
+    }
+    match geometry {
+        Geometry::CurvedPath { controls, .. } => b.controls(controls),
+        Geometry::CurvedPolygon { controls, hole_controls, .. } => {
+            b.controls(controls);
+            b.count(hole_controls.len());
+            for ring in hole_controls {
+                b.controls(ring);
+            }
+        }
+        _ => (),
     }
     match scale {
         None => b.tag(0),

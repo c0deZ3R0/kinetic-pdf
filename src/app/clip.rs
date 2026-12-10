@@ -21,6 +21,11 @@
 //! down only if its original document target and grant still admit it. A manual
 //! lift only publishes to the clipboard; Ctrl+V remains a separate gesture.
 //!
+//! Free outlines share a sampled polygon between the preview and region
+//! operations. Click to place anchors; Ctrl-drag from an endpoint (including
+//! the first anchor to close) to bend its incoming edge away from the
+//! pointer. Two anchors suffice when the sampled loop encloses an area.
+//!
 //! PATH: src/app/clip.rs
 //! CONSUMED BY: the page view's area tools (src/app/pages.rs), page content
 //! control (src/app/control/content.rs)
@@ -41,8 +46,91 @@ use super::*;
 /// was a click.
 const LEAST_SIDE: f32 = 2.0;
 
+type ClipPoint = (f32, f32);
+
+fn clip_pt((x, y): ClipPoint) -> Pt {
+    Pt::new(f64::from(x), f64::from(y))
+}
+
+/// Samples the open draft plus a prospective edge. The polygon consumer
+/// closes the ring implicitly, so even a curved close returns no duplicate
+/// first point. With no controls, the original clicked vertices are exact.
+fn clip_samples(points: &[ClipPoint], controls: &[Option<ClipPoint>], next: Option<(ClipPoint, Option<ClipPoint>)>, closing: bool) -> Vec<ClipPoint> {
+    debug_assert_eq!(controls.len(), points.len().saturating_sub(1));
+    let mut anchors = points.to_vec();
+    let mut controls = controls.to_vec();
+    if let Some((point, control)) = next {
+        anchors.push(point);
+        controls.push(control);
+    }
+    if controls.iter().any(Option::is_some) {
+        anchors = Geometry::CurvedPath {
+            anchors: anchors.into_iter().map(clip_pt).collect(),
+            controls: controls.into_iter().map(|control| control.map(clip_pt)).collect(),
+        }.flattened_path().into_iter().map(|point| (point.x as f32, point.y as f32)).collect();
+    }
+    if closing {
+        debug_assert_eq!(anchors.first(), anchors.last());
+        anchors.pop();
+    }
+    anchors
+}
+
+fn finite_clip_point(&(x, y): &ClipPoint) -> bool {
+    x.is_finite() && y.is_finite()
+}
+
+fn near_clip_point(a: ClipPoint, b: ClipPoint, slack: f32) -> bool {
+    (a.0 - b.0).hypot(a.1 - b.1) <= slack
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum CurveEnd {
+    Next(ClipPoint),
+    Close(ClipPoint),
+    Ignore,
+}
+
+fn curve_end(points: &[ClipPoint], endpoint: ClipPoint, slack: f32) -> CurveEnd {
+    let (Some(&first), Some(&last)) = (points.first(), points.last()) else { return CurveEnd::Ignore };
+    if near_clip_point(first, endpoint, slack) {
+        if points.len() >= 2 { CurveEnd::Close(first) } else { CurveEnd::Ignore }
+    } else if near_clip_point(last, endpoint, slack) {
+        CurveEnd::Ignore
+    } else {
+        CurveEnd::Next(endpoint)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ClipCurvePress {
+    sheet: usize,
+    origin: Pos2,
+    end: CurveEnd,
+    control: Option<ClipPoint>,
+}
+
+impl ClipCurvePress {
+    // Crossing the drag threshold is sticky, even after returning to the
+    // press position. Both input and paint track control motion this way.
+    fn follow(&mut self, app: &App, pos: Pos2, click_dist: f32) -> bool {
+        if self.control.is_some() || pos.distance(self.origin) > click_dist {
+            let Some(pointer) = app.pdf_point(self.sheet, pos).filter(finite_clip_point) else { return false };
+            let control = match self.end {
+                CurveEnd::Next(endpoint) | CurveEnd::Close(endpoint) => super::drag::incoming_control(endpoint, pointer),
+                CurveEnd::Ignore => pointer, // Keep the drag sticky, but never place this edge.
+            };
+            if !finite_clip_point(&control) {
+                return false;
+            }
+            self.control = Some(control);
+        }
+        true
+    }
+}
+
 /// The tools that take an area of a page, dragged out as a box or clicked
-/// round as a polygon: what they do with it.
+/// round as a straight or curved polygon: what they do with it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum AreaTool {
     /// Copies it -- the page, and everything drawn over it -- to paste as a
@@ -84,10 +172,13 @@ impl AreaTool {
 
     /// What its button says it does.
     pub(super) fn hint(self) -> &'static str {
+        macro_rules! hint {
+            ($effect:literal) => { concat!($effect, ". For outlines, Ctrl-drag from the next point to bend the incoming edge away from the pointer, or from the first point to bend and close. Ctrl+Z or Backspace takes back a point.") };
+        }
         match self {
-            AreaTool::Clip => "copy that part of the page, markups and all; Ctrl+V pastes it here or in another window",
-            AreaTool::Cut => "take that part of the page's drawing out and copy it, to paste somewhere else with Ctrl+V; markups stay",
-            AreaTool::Erase => "take that part of the page's drawing out; markups and measurements stay",
+            AreaTool::Clip => hint!("copy that part of the page, markups and all; Ctrl+V pastes it here or in another window"),
+            AreaTool::Cut => hint!("take that part of the page's drawing out and copy it, to paste somewhere else with Ctrl+V; markups stay"),
+            AreaTool::Erase => hint!("take that part of the page's drawing out; markups and measurements stay"),
         }
     }
 }
@@ -182,7 +273,12 @@ pub(super) struct Clipping {
     pub(super) drawings: ClipDrawings,
     /// A polygon being clicked round, on a sheet: its corners so far, in the
     /// user space of the page the sheet shows.
-    pub(super) placing: Option<(usize, Vec<(f32, f32)>)>,
+    pub(super) placing: Option<(usize, Vec<ClipPoint>)>,
+    /// One incoming control per anchor after the first, straight edges included.
+    controls: Vec<Option<ClipPoint>>,
+    curve_press: Option<ClipCurvePress>,
+    /// Owns the primary press through release, even after its edit is canceled.
+    pub(super) curve_capture: bool,
     /// For automation: the lift being waited for, by number, and where to put
     /// its piece down once it's on the clipboard.
     pub(super) then: Option<Then>,
@@ -190,6 +286,55 @@ pub(super) struct Clipping {
     pub(super) outcome: Option<Outcome>,
     /// Numbers automation's lifts.
     pub(super) lifts: u64,
+}
+
+impl Clipping {
+    fn drop_outline(&mut self) {
+        self.placing = None;
+        self.controls.clear();
+        self.curve_press = None;
+    }
+
+    fn append_corner(&mut self, point: ClipPoint, control: Option<ClipPoint>) {
+        if let Some((_, points)) = self.placing.as_mut() {
+            self.controls.push(control);
+            points.push(point);
+        }
+    }
+
+    fn take_back_corner(&mut self) -> bool {
+        if self.curve_press.take().is_some() {
+            return true;
+        }
+        let Some((_, points)) = self.placing.as_mut() else { return false };
+        points.pop();
+        self.controls.pop();
+        if points.is_empty() {
+            self.drop_outline();
+        }
+        true
+    }
+
+    fn can_close(&self, anchors: usize, curved_close: bool) -> bool {
+        anchors >= 3 || (anchors == 2 && (curved_close || self.controls.iter().any(Option::is_some)))
+    }
+
+    fn finished_outline(&self, close: Option<ClipPoint>) -> Option<(usize, Vec<ClipPoint>)> {
+        let (sheet, points) = self.placing.as_ref()?;
+        if !self.can_close(points.len(), close.is_some()) {
+            return None;
+        }
+        let next = close.map(|control| (points[0], Some(control)));
+        let samples = clip_samples(points, &self.controls, next, close.is_some());
+        // Validate what's actually being lifted: two anchors can enclose a
+        // D or a lens, but a flat or crossing sampled ring isn't a region.
+        if !samples.iter().all(finite_clip_point)
+            || !markup_model::geom::is_simple(&samples.iter().copied().map(clip_pt).collect::<Vec<_>>())
+        {
+            return None;
+        }
+        Some((*sheet, samples))
+    }
 }
 
 /// What to do once automation's lift is done.
@@ -244,53 +389,172 @@ impl App {
         self.set_measure_tool(None);
         self.tool = None;
         self.highlighter = false;
-        self.clipping.placing = None;
+        self.clipping.drop_outline();
         self.clipping.tool = Some(tool);
     }
 
     /// Puts the area tool down, and any polygon half clicked round with it.
     pub(super) fn put_down_clip(&mut self) {
         self.clipping.tool = None;
-        self.clipping.placing = None;
+        self.clipping.drop_outline();
     }
 
-    /// A click with the Clip tool: a corner of a polygon to lift what's
-    /// inside. One back on the first corner, or on the last -- the second
-    /// click of a double-click -- closes it.
+    /// A click with an area tool: one back on the first corner, or on the
+    /// last (the second click of a double-click), closes the outline.
     pub(super) fn clip_click(&mut self, sheet: usize, pos: Pos2) {
-        let Some(point) = self.pdf_point(sheet, pos) else { return };
+        let Some(point) = self.pdf_point(sheet, pos).filter(finite_clip_point) else { return };
         let slack = measure::PICK_SLACK * self.points_per_screen(sheet);
-        let near = |(x, y): (f32, f32)| (x - point.0).hypot(y - point.1) <= slack;
-        match self.clipping.placing.as_mut() {
+        match self.clipping.placing.as_ref() {
             Some((on, points)) if *on == sheet => {
-                let closing = points.len() >= 3 && (near(points[0]) || points.last().is_some_and(|&last| near(last)));
-                if closing {
+                let near_last = points.last().is_some_and(|&last| near_clip_point(last, point, slack));
+                if self.clipping.can_close(points.len(), false) && (near_clip_point(points[0], point, slack) || near_last) {
                     self.finish_clip_outline();
-                } else if !points.last().is_some_and(|&last| near(last)) {
-                    points.push(point);
+                } else if !near_last && point != points[0] {
+                    self.clipping.append_corner(point, None);
                 }
             }
-            _ => self.clipping.placing = Some((sheet, vec![point])),
+            _ => {
+                self.clipping.drop_outline();
+                self.clipping.placing = Some((sheet, vec![point]));
+            }
         }
     }
 
-    /// Lifts what's inside the polygon clicked round, if it has three
-    /// corners or more.
+    /// Defers an eligible Ctrl press until release. The press fixes the
+    /// endpoint; motion sets the quadratic control in the pressed sheet.
+    pub(super) fn start_clip_curve_press(&mut self, sheet: usize) -> bool {
+        let Some((on, points)) = self.clipping.placing.as_ref() else { return false };
+        if self.clipping.tool.is_none() || *on != sheet || points.is_empty() || self.drag.is_some() {
+            return false;
+        }
+        let press = self.ctx.input(|i| i.events.iter().rev().find_map(|event| match *event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((pos, modifiers)),
+            _ => None,
+        }));
+        let Some((origin, _)) = press.filter(|(_, modifiers)| modifiers.command) else { return false };
+        let Some(endpoint) = self.pdf_point(sheet, origin).filter(finite_clip_point) else { return false };
+        let end = curve_end(points, endpoint, measure::PICK_SLACK * self.points_per_screen(sheet));
+        self.clipping.curve_press = Some(ClipCurvePress { sheet, origin, end, control: None });
+        self.clipping.curve_capture = true;
+        true
+    }
+
+    /// Drops the pending segment, not the capture latch. The routing layer
+    /// must still swallow this gesture through release.
+    pub(super) fn cancel_clip_curve_press(&mut self) {
+        self.clipping.curve_press = None;
+    }
+
+    /// Replay motion and release even if the pointer has left the sheet or
+    /// if the entire gesture was delivered in one frame.
+    pub(super) fn update_clip_curve_press(&mut self, fresh: bool) {
+        use egui::{Event, PointerButton::Primary};
+        let (focused, down) = self.ctx.input(|i| (i.focused, i.pointer.primary_down()));
+        self.clipping.curve_capture &= focused && down;
+        let Some(mut press) = self.clipping.curve_press.take() else { return };
+        self.ctx.request_repaint();
+        if !focused {
+            return;
+        }
+        let click_dist = self.ctx.options(|o| o.input_options.max_click_dist);
+        let (events, clicked) = self.ctx.input(|i| {
+            let start = if fresh {
+                i.events.iter().rposition(|event| matches!(event, Event::PointerButton { button: Primary, pressed: true, .. })).map_or(0, |n| n + 1)
+            } else {
+                0
+            };
+            (i.events[start..].to_vec(), i.pointer.button_clicked(Primary))
+        });
+        for event in events {
+            let (pos, released) = match event {
+                Event::PointerMoved(pos) => (pos, false),
+                Event::PointerButton { pos, button: Primary, pressed: false, .. } => (pos, true),
+                Event::PointerGone | Event::PointerButton { button: Primary, pressed: true, .. } => return,
+                _ => continue,
+            };
+            if !press.follow(self, pos, click_dist) {
+                return;
+            }
+            if released {
+                if let Some(control) = press.control {
+                    match press.end {
+                        CurveEnd::Next(endpoint) => self.clipping.append_corner(endpoint, Some(control)),
+                        CurveEnd::Close(_) => self.close_clip_outline(Some(control)),
+                        CurveEnd::Ignore => {}
+                    }
+                } else if clicked && self.page_rects.get(&press.sheet).is_some_and(|rect| rect.contains(pos)) {
+                    self.clip_click(press.sheet, pos);
+                }
+                return;
+            }
+        }
+        if down {
+            self.clipping.curve_press = Some(press);
+        }
+    }
+
+    /// The outline in PDF user space, with its pending edge (the pointer
+    /// when idle, or the captured incoming/closing curve during a drag).
+    /// The painter closes the polygon implicitly, just like the region ops.
+    pub(super) fn clip_preview(&self, sheet: usize) -> Option<Vec<(f32, f32)>> {
+        let (on, points) = self.clipping.placing.as_ref()?;
+        if *on != sheet {
+            return None;
+        }
+        let (next, closing) = if let Some(mut press) = self.clipping.curve_press {
+            use egui::{Event, PointerButton::Primary};
+            // The viewer paints before dispatching input. Read current motion
+            // up through release (not pointer movement after release).
+            let click_dist = self.ctx.options(|o| o.input_options.max_click_dist);
+            self.ctx.input(|i| {
+                for event in &i.events {
+                    match *event {
+                        Event::PointerMoved(pos) => { if !press.follow(self, pos, click_dist) { break; } }
+                        Event::PointerButton { pos, button: Primary, pressed: false, .. } => {
+                            press.follow(self, pos, click_dist);
+                            break;
+                        }
+                        Event::PointerGone | Event::PointerButton { button: Primary, pressed: true, .. } => break,
+                        _ => {}
+                    }
+                }
+            });
+            match press.end {
+                CurveEnd::Next(point) => (Some((point, press.control)), false),
+                CurveEnd::Close(point) => (Some((point, press.control)), true),
+                CurveEnd::Ignore => (None, false),
+            }
+        } else {
+            let slack = measure::PICK_SLACK * self.points_per_screen(sheet);
+            let next = self.ctx.pointer_latest_pos()
+                .filter(|pos| self.page_rects.get(&sheet).is_some_and(|rect| rect.contains(*pos)))
+                .and_then(|pos| self.pdf_point(sheet, pos))
+                .filter(finite_clip_point)
+                .filter(|&point| !points.last().is_some_and(|&last| near_clip_point(last, point, slack))
+                    && point != points[0]
+                    && !(self.clipping.can_close(points.len(), false) && near_clip_point(points[0], point, slack)));
+            (next.map(|point| (point, None)), false)
+        };
+        Some(clip_samples(points, &self.clipping.controls, next, closing))
+    }
+
+    /// Click, Enter, and a dragged closing edge all use the same outline
+    /// validation and lift path (including the minimum size in `lift_as`).
     pub(super) fn finish_clip_outline(&mut self) {
-        let Some((sheet, points)) = self.clipping.placing.take() else { return };
-        if points.len() >= 3 {
+        self.close_clip_outline(None);
+    }
+
+    fn close_clip_outline(&mut self, control: Option<ClipPoint>) {
+        let outline = self.clipping.finished_outline(control);
+        self.clipping.drop_outline();
+        if let Some((sheet, points)) = outline {
             self.lift(sheet, &points, true);
         }
     }
 
-    /// Takes back the polygon's last corner. Says whether there was one.
+    /// Takes back a whole logical segment, not a sampled edge.
     pub(super) fn take_back_clip_corner(&mut self) -> bool {
-        let Some((_, points)) = self.clipping.placing.as_mut() else { return false };
-        points.pop();
-        if points.is_empty() {
-            self.clipping.placing = None;
-        }
-        true
+        self.clipping.take_back_corner()
     }
 
     /// Esc, Enter and Backspace while a polygon is being clicked round: Esc
@@ -301,15 +565,15 @@ impl App {
             return;
         }
         let (escape, enter, back) = ctx.input_mut(|i| {
-            (i.consume_key(Modifiers::NONE, Key::Escape), i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Backspace))
+            (i.consume_key(Modifiers::NONE, Key::Escape)
+                || (self.clipping.curve_capture && i.consume_key(Modifiers::COMMAND, Key::Escape)),
+                i.consume_key(Modifiers::NONE, Key::Enter), i.consume_key(Modifiers::NONE, Key::Backspace))
         });
         if escape {
-            self.clipping.placing = None;
-        }
-        if enter {
+            self.clipping.drop_outline();
+        } else if enter {
             self.finish_clip_outline();
-        }
-        if back {
+        } else if back {
             self.take_back_clip_corner();
         }
     }
@@ -407,7 +671,7 @@ impl App {
             g.bounds.width().max(1.0),
             g.bounds.height().max(1.0),
         );
-        // The area on the page, in its user space: the polygon as clicked, or
+        // The area on the page, in its user space: the sampled outline, or
         // the box's four corners, which a quarter-turned sheet keeps square.
         let region: Vec<[f32; 2]> = match outline {
             true => points.iter().map(|&(x, y)| [x, y]).collect(),
@@ -664,8 +928,10 @@ pub(super) fn paint_clip_outline(painter: &egui::Painter, rect: Rect, g: &PageGe
     let mut closed = ring.clone();
     closed.extend(ring.first().copied());
     painter.extend(Shape::dashed_line(&closed, Stroke::new(1.5, ACCENT), 6.0, 4.0));
-    for corner in points.iter().map(|&p| at(p)) {
-        painter.circle_filled(corner, 3.0, ACCENT);
+    // The ring may have hundreds of samples, not logical corners. Mark
+    // only the first anchor, which is also the curved-close target.
+    if let Some(&first) = ring.first() {
+        painter.circle_filled(first, 3.0, ACCENT);
     }
 }
 
@@ -685,6 +951,139 @@ pub(super) fn paint_clip_box(painter: &egui::Painter, rect: Rect, g: &PageGeomet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_removes_a_logical_corner_with_its_incoming_control() {
+        let mut clipping = Clipping { placing: Some((2, vec![(10.0, 20.0)])), ..Default::default() };
+        clipping.append_corner((300.0, 20.0), Some((100.0, -80.0)));
+        clipping.append_corner((300.0, 200.0), None);
+        assert!(clipping.finished_outline(None).unwrap().1.len() > 3);
+        assert!(clipping.take_back_corner());
+        assert_eq!(clipping.placing.as_ref().unwrap().1.len(), 2, "samples aren't logical anchors");
+        assert_eq!(clipping.controls, [Some((100.0, -80.0))]);
+        assert!(clipping.take_back_corner());
+        assert!(clipping.controls.is_empty());
+        assert_eq!(clipping.placing.as_ref().unwrap().1, [(10.0, 20.0)]);
+        assert!(clipping.take_back_corner());
+        assert!(!clipping.take_back_corner());
+    }
+
+    #[test]
+    fn closing_checks_the_sampled_ring_and_snaps_to_the_first_anchor() {
+        let mut clipping = Clipping { placing: Some((2, vec![(0.0, 0.0)])), ..Default::default() };
+        clipping.append_corner((100.0, 0.0), None);
+        clipping.append_corner((100.0, 100.0), None);
+        let (_, points) = clipping.placing.as_ref().unwrap();
+        assert_eq!(curve_end(points, (1.0, 2.0), 4.0), CurveEnd::Close(points[0]));
+        assert_eq!(curve_end(points, (101.0, 100.0), 4.0), CurveEnd::Ignore);
+        assert_eq!(clipping.finished_outline(None).unwrap().1, *points);
+        let (sheet, ring) = clipping.finished_outline(Some((0.0, 100.0))).unwrap();
+        assert_eq!(sheet, 2);
+        assert_eq!(ring[..3], points[..]);
+        assert!(ring.len() > 3 && ring.last() != ring.first());
+        assert!(clipping.finished_outline(Some((200.0, 100.0))).is_none(), "closing edge crosses the right edge");
+    }
+
+    #[test]
+    fn two_anchors_can_close_a_d_or_lens_but_not_a_flat_ring() {
+        let a = (0.0, 0.0);
+        let b = (100.0, 0.0);
+        let mut clipping = Clipping { placing: Some((0, vec![a])), ..Default::default() };
+        clipping.append_corner(b, None);
+        assert_eq!(curve_end(&[a, b], a, 4.0), CurveEnd::Close(a));
+        assert!(clipping.finished_outline(None).is_none());
+        assert!(clipping.finished_outline(Some((50.0, 0.0))).is_none());
+        let close = (50.0, -50.0);
+        let (_, d) = clipping.finished_outline(Some(close)).unwrap();
+        assert_eq!(d[..2], [a, b]);
+        assert!(d.len() > 2 && d.iter().skip(2).all(|&(_, y)| y < 0.0));
+        clipping.take_back_corner();
+        clipping.append_corner(b, Some((50.0, 50.0)));
+        let (_, d) = clipping.finished_outline(None).unwrap();
+        assert_eq!((d.first(), d.last()), (Some(&a), Some(&b)));
+        let (_, lens) = clipping.finished_outline(Some(close)).unwrap();
+        assert!(lens.iter().any(|&(_, y)| y > 0.0) && lens.iter().any(|&(_, y)| y < 0.0));
+        assert_eq!(lens.iter().filter(|&&point| point == a).count(), 1);
+    }
+
+    #[test]
+    fn reversed_incoming_and_closing_bends_match_the_preview_on_a_rotated_sheet() {
+        use egui::{Event, PointerButton::Primary};
+        let (mut app, ctx) = super::super::tests::app_with_a_document();
+        let geometry = PageGeometry { rotation: 1, bounds: PdfBox { left: 17.0, bottom: 23.0, right: 617.0, top: 823.0 } };
+        app.doc.as_mut().unwrap().geometry = vec![Some(geometry); 3];
+        app.page_rects.insert(0, Rect::from_min_size(pos2(10.0, 20.0), vec2(800.0, 600.0)));
+        app.take_up_area_tool(AreaTool::Erase);
+        let (a, b, c) = (pos2(200.0, 160.0), pos2(550.0, 160.0), pos2(550.0, 430.0));
+        let (b_drag, a_drag) = (pos2(725.0, 225.0), pos2(25.0, 70.0));
+        // Explicit screen-space reflections, deliberately independent of
+        // incoming_control. Closing is around a, not the off-centre press.
+        let (b_control, a_control) = (pos2(375.0, 95.0), pos2(375.0, 250.0));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let button = |pos, pressed| Event::PointerButton { pos, button: Primary, pressed, modifiers: ctrl };
+        let mut frame = |events, action: &mut dyn FnMut(&mut App)| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |_| action(&mut app));
+            output.textures_delta.clear();
+        };
+        frame(vec![Event::PointerMoved(b)], &mut |app| {
+            app.clip_click(0, a);
+            assert_eq!(app.clip_preview(0).unwrap(), [app.pdf_point(0, a).unwrap(), app.pdf_point(0, b).unwrap()]);
+            assert!(app.clip_preview(1).is_none());
+        });
+        frame(vec![button(b, true)], &mut |app| {
+            assert!(app.start_clip_curve_press(0));
+            app.update_clip_curve_press(true);
+        });
+        frame(vec![Event::PointerMoved(b_drag)], &mut |app| {
+            let pdf = |pos| app.pdf_point(0, pos).unwrap();
+            let expected = clip_samples(&[pdf(a)], &[], Some((pdf(b), Some(pdf(b_control)))), false);
+            assert_eq!(app.clip_preview(0).unwrap(), expected);
+            app.update_clip_curve_press(false);
+        });
+        frame(vec![button(b_drag, false)], &mut |app| {
+            app.update_clip_curve_press(false);
+            assert!(!app.clipping.curve_capture);
+            assert_eq!(app.clipping.controls, [Some(app.pdf_point(0, b_control).unwrap())]);
+        });
+        let mut preview = Vec::new();
+        frame(vec![button(a + vec2(1.0, 1.0), true), Event::PointerMoved(a_drag)], &mut |app| {
+            assert!(app.start_clip_curve_press(0));
+            app.update_clip_curve_press(true);
+            assert!(app.clipping.curve_capture);
+            let pdf = |pos| app.pdf_point(0, pos).unwrap();
+            let expected = clip_samples(&[pdf(a), pdf(b)], &[Some(pdf(b_control))], Some((pdf(a), Some(pdf(a_control)))), true);
+            let shown = app.clip_preview(0).unwrap();
+            assert_eq!(shown, expected);
+            preview = shown.into_iter().map(|(x, y)| [x, y]).collect();
+            assert!(preview.len() > 3 && preview.last() != preview.first());
+            assert!(app.doc.as_ref().unwrap().session.erasures().is_empty());
+        });
+        frame(vec![button(a_drag, false), Event::PointerMoved(c)], &mut |app| {
+            let release_preview: Vec<_> = app.clip_preview(0).unwrap().into_iter().map(|(x, y)| [x, y]).collect();
+            assert_eq!(release_preview, preview, "motion after release doesn't move the closing control");
+            app.update_clip_curve_press(false);
+            assert!(!app.clipping.curve_capture && app.clip_preview(0).is_none());
+            assert_eq!(app.doc.as_ref().unwrap().session.erasures()[0].region, preview);
+            app.clip_click(0, a);
+        });
+        frame(vec![button(b, true), button(b, false)], &mut |app| {
+            assert!(app.start_clip_curve_press(0));
+            app.update_clip_curve_press(true);
+            assert_eq!(app.clipping.controls, [None], "a Ctrl-click still places a straight edge");
+        });
+        frame(vec![button(c, true), Event::PointerMoved(a_drag)], &mut |app| {
+            assert!(app.start_clip_curve_press(0));
+            app.update_clip_curve_press(true);
+            assert!(app.take_back_clip_corner(), "undo cancels the pending edge first");
+            assert!(app.clipping.curve_capture);
+        });
+        frame(vec![button(a_drag, false)], &mut |app| {
+            app.update_clip_curve_press(false);
+            assert!(!app.clipping.curve_capture);
+            assert_eq!(app.clipping.placing.as_ref().unwrap().1.len(), 2);
+            assert_eq!(app.doc.as_ref().unwrap().session.erasures().len(), 1);
+        });
+    }
 
     #[test]
     fn an_affine_map_is_found_from_three_points() {

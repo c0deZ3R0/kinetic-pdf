@@ -115,9 +115,9 @@ fn replacement_total<'a>(session: &crate::session::Session, shapes: impl Iterato
         let scale = session.scales().resolve(shape.page, shape.geometry.first_point(), shape.scale_ref);
         let quantity = markup_model::quantities(shape, scale.map(|(s, _)| s));
         if quantity.is_ok() && shape.kind == markup_model::MarkupKind::Area {
-            if let markup_model::Geometry::Polygon { pts, holes } = &shape.geometry {
+            if let Some((outer, holes)) = shape.geometry.flattened_polygon() {
                 let area = markup_model::geom::signed_area;
-                plan_area_pt2 += area(pts).abs() - holes.iter().map(|h| area(h).abs()).sum::<f64>();
+                plan_area_pt2 += area(&outer).abs() - holes.iter().map(|h| area(h).abs()).sum::<f64>();
             }
         }
         total.add(&quantity);

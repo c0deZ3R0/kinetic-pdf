@@ -7,7 +7,11 @@
 //! as the map turns its bottom edge, and stretched along each side as much as
 //! the map stretches that side (a clip the same both ways, keeping its
 //! proportions). An ellipse is kept square to the page, which is all its
-//! geometry can say: its middle is moved and its axes stretched.
+//! geometry can say: its middle is moved and its axes stretched. A text
+//! leader's tip and any curve control follow the affine map.
+//!
+//! PATH: crates/markup-model/src/affine.rs
+//! CONSUMED BY: the app's selection and markup transforms.
 
 use crate::geom::{Pt, Rect};
 use crate::markup::{Geometry, Markup, MarkupKind};
@@ -102,9 +106,7 @@ impl Markup {
             }
             (_, geometry) => geometry.for_each_point_mut(|p| *p = m.apply(*p)),
         }
-        if let Some(tip) = out.extras.text.as_mut().and_then(|t| t.callout.as_mut()) {
-            *tip = m.apply(*tip);
-        }
+        out.for_each_callout_point_mut(|p| *p = m.apply(*p));
         out
     }
 }
@@ -144,13 +146,16 @@ mod tests {
         let mut text = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts: square.clone(), holes: vec![] });
         let mut words = TextBox::plain("Kerb", &RunFormat::default(), HAlign::Left);
         words.callout = Some(Pt::new(-40.0, 25.0));
+        words.callout_control = Some(Pt::new(-20.0, 45.0));
         text.extras.text = Some(words);
         let turned = text.transformed(&turn);
         let Geometry::Polygon { pts, .. } = &turned.geometry else { panic!() };
         let frame = Frame::of(pts).unwrap();
         assert!((frame.width - 100.0).abs() < 1e-9 && (frame.height - 50.0).abs() < 1e-9);
         assert!((frame.across.y.atan2(frame.across.x) - 0.5).abs() < 1e-9, "turned as far as the map turns");
-        assert!(close(turned.extras.text.as_ref().unwrap().callout.unwrap(), turn.apply(Pt::new(-40.0, 25.0))));
+        let turned_callout = turned.extras.text.as_ref().unwrap();
+        assert!(close(turned_callout.callout.unwrap(), turn.apply(Pt::new(-40.0, 25.0))));
+        assert!(close(turned_callout.callout_control.unwrap(), turn.apply(Pt::new(-20.0, 45.0))));
 
         // Stretched one way only across a turned box, it's still a box -- not
         // skewed -- and a clip keeps its proportions.

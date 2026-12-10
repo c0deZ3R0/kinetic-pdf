@@ -313,7 +313,7 @@ impl ToolSettings {
         markup.style = self.style.clone();
         // A fill only makes sense on a shape with an inside; the stroke
         // colour leads, so a fill follows it unless one was chosen.
-        if !matches!(markup.geometry, markup_model::Geometry::Polygon { .. }) {
+        if !matches!(markup.geometry, markup_model::Geometry::Polygon { .. } | markup_model::Geometry::CurvedPolygon { .. }) {
             markup.style.fill = None;
         }
         let d = &self.defaults;

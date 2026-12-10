@@ -1,5 +1,9 @@
 //! Geometry in page space: transformation matrices, and outlines turned into
-//! pieces of line and fill triangles.
+//! pieces of line and fill triangles. Only convex, hole-free clips can
+//! use the renderer's half-plane fast path.
+//!
+//! PATH: crates/gpu-lines/src/geometry.rs
+//! CONSUMED BY: the GPU content interpreter, shape preparation and renderer
 
 use lyon_tessellation::math::point;
 use lyon_tessellation::path::Path;
@@ -62,13 +66,15 @@ pub(crate) fn convex_planes(triangles: &[[[f32; 2]; 3]]) -> Option<Vec<Plane>> {
     points.sort_by(|p, q| p[0].total_cmp(&q[0]).then(p[1].total_cmp(&q[1])));
     points.dedup();
     let hull = convex_hull(&points);
-    let hull_area = polygon_area(&hull);
-    if hull.len() < 3 || hull_area <= f32::EPSILON {
+    let hull_area = twice_polygon_area(&hull);
+    if hull.len() < 3 || hull_area <= f64::from(f32::EPSILON) * 2.0 {
         return Some(vec![NOTHING]);
     }
-    // Convex exactly when the triangles cover the whole of their hull.
-    let area: f32 = triangles.iter().map(|[a, b, c]| polygon_area(&[*a, *b, *c])).sum();
-    if (hull_area - area).abs() > hull_area * 1e-3 {
+    // Convex only when the triangles cover their hull to arithmetic precision.
+    // A geometric tolerance relative to hull size can swallow a visible hole:
+    // saved erasures subtract from a rectangle much larger than the page.
+    let area: f64 = triangles.iter().map(|&[a, b, c]| twice_triangle_area(a, b, c).abs()).sum();
+    if !area.is_finite() || !hull_area.is_finite() || (hull_area - area).abs() > hull_area * (32.0 * f64::EPSILON) {
         return None;
     }
     Some(
@@ -88,12 +94,11 @@ pub(crate) fn convex_planes(triangles: &[[[f32; 2]; 3]]) -> Option<Vec<Plane>> {
 /// The convex hull of `points`, sorted by x then y, anticlockwise (Andrew's
 /// monotone chain).
 fn convex_hull(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
-    let turn = |o: [f32; 2], a: [f32; 2], b: [f32; 2]| (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0]);
     let mut hull: Vec<[f32; 2]> = Vec::with_capacity(points.len() + 1);
     for pass in [points.to_vec(), points.iter().rev().copied().collect()] {
         let floor = hull.len();
         for p in pass {
-            while hull.len() >= floor + 2 && turn(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
+            while hull.len() >= floor + 2 && twice_triangle_area(hull[hull.len() - 2], hull[hull.len() - 1], p) <= 0.0 {
                 hull.pop();
             }
             hull.push(p);
@@ -103,9 +108,17 @@ fn convex_hull(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     hull
 }
 
-/// The area inside a polygon, whichever way round it runs.
-fn polygon_area(corners: &[[f32; 2]]) -> f32 {
-    corners.iter().zip(corners.iter().cycle().skip(1)).map(|(p, q)| p[0] * q[1] - q[0] * p[1]).sum::<f32>().abs() / 2.0
+/// Twice the signed area, using differences in `f64` to avoid cancellation
+/// from an offset in page coordinates.
+fn twice_triangle_area([ox, oy]: [f32; 2], [ax, ay]: [f32; 2], [bx, by]: [f32; 2]) -> f64 {
+    let (ox, oy) = (f64::from(ox), f64::from(oy));
+    (f64::from(ax) - ox) * (f64::from(by) - oy) - (f64::from(ay) - oy) * (f64::from(bx) - ox)
+}
+
+/// Twice the area inside a polygon, whichever way round it runs.
+fn twice_polygon_area(corners: &[[f32; 2]]) -> f64 {
+    let Some((&first, rest)) = corners.split_first() else { return 0.0 };
+    rest.windows(2).map(|pair| twice_triangle_area(first, pair[0], pair[1])).sum::<f64>().abs()
 }
 
 /// One step along an outline, in page space.

@@ -4,6 +4,9 @@
 //! are only ever a cache of these. A shape that can't give a trustworthy
 //! number -- an area whose outline crosses itself, a cutout outside its area --
 //! gives an error for the UI to show, never a wrong number.
+//!
+//! PATH: crates/markup-model/src/quantity.rs
+//! CONSUMED BY: the app's measurement tools, summaries, and PDF labels.
 
 use std::fmt;
 
@@ -159,6 +162,22 @@ struct Linear;
 
 impl Measure for Linear {
     fn quantities(&self, m: &Markup, scale: Option<&Scale>) -> Result<Quantities, QuantityError> {
+        if let Geometry::CurvedPath { anchors, controls } = &m.geometry {
+            need(anchors, 2)?;
+            if controls.len() != anchors.len() - 1 || controls.iter().all(Option::is_none) {
+                return Err(QuantityError::WrongGeometry);
+            }
+            let slope = slope_factor(m)?;
+            let Some((sx, sy)) = per_point(scale) else { return Ok(uncalibrated()) };
+            let length = anchors.windows(2).zip(controls).map(|(pair, control)| match control {
+                Some(c) => geom::quadratic_length(pair[0], *c, pair[1], sx, sy),
+                None => (pair[1] - pair[0]).scaled(sx, sy).len(),
+            }).sum::<f64>() * slope;
+            if !length.is_finite() {
+                return Err(QuantityError::NotFinite);
+            }
+            return Ok(Quantities { length_m: Some(length), ..Quantities::default() });
+        }
         let line;
         let points: &[Pt] = match &m.geometry {
             Geometry::Line { a, b } => {
@@ -200,8 +219,14 @@ fn valid_rings(pts: &[Pt], holes: &[Vec<Pt>]) -> Result<(Vec<Pt>, Vec<Vec<Pt>>),
 
 impl Measure for Areal {
     fn quantities(&self, m: &Markup, scale: Option<&Scale>) -> Result<Quantities, QuantityError> {
-        let Geometry::Polygon { pts, holes } = &m.geometry else { return Err(QuantityError::WrongGeometry) };
-        let (outline, holes) = valid_rings(pts, holes)?;
+        let (outline, holes) = match &m.geometry {
+            Geometry::Polygon { pts, holes } => valid_rings(pts, holes)?,
+            Geometry::CurvedPolygon { .. } if m.geometry.has_valid_polygon_controls() => {
+                let (pts, holes) = m.geometry.flattened_polygon().ok_or(QuantityError::WrongGeometry)?;
+                valid_rings(&pts, &holes)?
+            }
+            _ => return Err(QuantityError::WrongGeometry),
+        };
         let slope = slope_factor(m)?;
         let depth = m.extras.depth_m;
         if depth.is_some_and(|d| !d.is_finite()) {

@@ -14,6 +14,9 @@
 //! out only what lies wholly inside, dragged leftwards everything it touches,
 //! and with Ctrl held it adds to what was picked out before. Whatever is
 //! picked out is deleted and moved together, as one step to undo.
+//!
+//! PATH: src/app/picked.rs
+//! CONSUMED BY: the page viewer, Select tool and Quantities panel.
 
 use markup_model::markup::Geometry;
 use markup_model::Hit;
@@ -273,10 +276,10 @@ fn pt(p: markup_model::Pt) -> [f32; 2] {
 pub(super) fn measurement_outlines(geometry: &Geometry) -> Vec<Outline> {
     match geometry {
         Geometry::Points { pts } => pts.iter().map(|&p| Outline::open(vec![pt(p)])).collect(),
-        Geometry::Polygon { pts, .. } => vec![Outline::closed(pts.iter().map(|&p| pt(p)).collect())],
+        Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. } => vec![Outline::closed(measure::outline_of(geometry).into_iter().map(pt).collect())],
         Geometry::Ellipse { .. } => vec![Outline::closed(measure::outline_of(geometry).into_iter().map(pt).collect())],
         Geometry::Ink { strokes } => strokes.iter().map(|s| Outline::open(s.iter().map(|&p| pt(p)).collect())).collect(),
-        Geometry::Line { .. } | Geometry::Polyline { .. } => vec![Outline::open(measure::outline_of(geometry).into_iter().map(pt).collect())],
+        Geometry::Line { .. } | Geometry::Polyline { .. } | Geometry::CurvedPath { .. } => vec![Outline::open(measure::outline_of(geometry).into_iter().map(pt).collect())],
     }
 }
 

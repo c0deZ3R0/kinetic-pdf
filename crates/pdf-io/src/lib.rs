@@ -1,11 +1,10 @@
-//! Measurement markups and scales to and from PDF.
+//! Markups and measurement scales to and from PDF.
 //!
-//! Each markup is written as a standard ISO 32000 measurement annotation --
-//! /Line, /PolyLine or /Polygon with a dimension /IT, /Vertices or /L, and a
-//! /Measure -- so other viewers show and measure it, plus one versioned /KPDF
-//! dictionary for what the standard has no place for. A page's scales are a
-//! /VP array. Each scale's /Measure is written once, as an indirect object
-//! every viewport and markup using it refers to.
+//! Markups use standard ISO 32000 annotations and appearances so other
+//! viewers can show them. Where applicable, they carry a dimension /IT and
+//! /Measure. A /KPDF dictionary preserves details the standard cannot express.
+//! Page scales live in /VP; each scale's /Measure is an indirect object shared
+//! by its viewports and measurements.
 //!
 //! Written with lopdf as incremental updates, never touching the original
 //! bytes. lopdf holds real numbers as 32 bits; see `docs/design-log.md`.
@@ -15,7 +14,11 @@
 //! - `layers`: layers as optional content groups
 //! - `measure`: a scale as a /Measure dictionary and back
 //! - `appearance`: the /AP stream other viewers draw
+//! - `curve`: exact private curves and their sampled polygon, polyline, or ink fallback
 //! - `values`: numbers, text, dates and kept values
+//!
+//! PATH: crates/pdf-io/src/lib.rs
+//! CONSUMED BY: Kinetic PDF's engine and PDF persistence tests
 
 pub mod appearance;
 pub mod layers;
@@ -23,6 +26,7 @@ pub mod measure;
 pub mod read;
 pub mod values;
 pub mod write;
+mod curve;
 mod text;
 
 use std::fmt;

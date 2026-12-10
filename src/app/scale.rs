@@ -11,6 +11,9 @@
 //! an undoable change and counts as unsaved work. They are read from the file
 //! only when this panel first opens (`Request::ReadMeasurements`), since that
 //! needs a pass over the whole file.
+//!
+//! PATH: src/app/scale.rs
+//! CONSUMED BY: the scale panel, measurement placement and the page viewer.
 
 use markup_model::scale::{self, CalibrationWarning, Sheet};
 use markup_model::units::{LengthUnit, Precision};
@@ -770,8 +773,8 @@ fn from_page_space(g: &PageGeometry, size: Vec2, p: Pt) -> (f32, f32) {
 
 impl App {
     /// Where a point on `page` should really go: snapped to the drawing's own
-    /// lines and to markup corners, unless Alt is held. `straight`, from
-    /// Shift, holds it to a line from `from` instead.
+    /// lines and to markup corners, unless Ctrl or Alt is held. Shift
+    /// holds it to a line from `from` instead.
     pub(super) fn snapped(&self, sheet: usize, point: (f32, f32), from: Option<(f32, f32)>) -> (Option<Snap>, (f32, f32)) {
         // Ctrl places a point exactly where the pointer is, for when the
         // drawing's own lines are in the way of what's being measured.
@@ -811,7 +814,7 @@ impl App {
     /// click will catch.
     pub(super) fn paint_snap(&mut self, ui: &Ui) {
         self.snap = None;
-        if self.measure_tool.is_none() {
+        if self.measure_tool.is_none() || self.curve_capture {
             return;
         }
         // While dragging, the far end is what snaps; otherwise the pointer.
