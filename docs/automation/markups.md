@@ -8,7 +8,7 @@ highlights, and drawings held the older way. Both take
 - **`kinetic_markups`**: `place`, `replace`, `edit`, `copy_properties`, `reshape`, `delete`,
   `select`, `copy`, `export_csv`, `preview`, `commit`, `discard`.
 
-The same requests run through `kinetic_control` as `{"command": "markups", "request": …}`.
+Discovery advertises the area tools for direct calls. Nested commands and legacy clients can still send the same requests through `kinetic_control` as `{"command": "markups", "request": …}`.
 
 ## Conventions
 
@@ -16,9 +16,11 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
   included. `page` is the one-based displayed sheet.
 - **Ids:** measurement, shape and text-box ids look like `KPDF-…`; highlights and older
   drawings have numeric ids (see [Highlights and older drawings](#highlights-and-older-drawings)).
-  Every operation takes any id `list` gives.
+  For `properties`, `replace`, `copy_properties`, `delete`, `select` and `copy`, pass an array of row ids or `"ids":"current_selection"`. Selection is resolved at execution, not when a client builds the request. This does not select vector paths or pins. Use explicit ids when the exact set must stay fixed between calls.
 - **Target:** writes need the latest document target and return the new one. A
   `validate_only` batch, `list`, `quantities`, `select`, `copy` and `discard` do not.
+- **Placement overrides:** `place` items accept a partial `settings` patch and a separate `name`. The patch applies to the preset or built-in defaults first; explicit `colour` and `name` win. `label` still sets the description or text body. These overrides do not change the saved tool.
+- **Capabilities:** `properties` includes `geometry_changes` (for example `move`, `replace`, `set_rotation`). Hidden or locked native items report no geometry changes. Shape validity and document-wide guards are still checked on writes. For read-back use `compact: true` and `fields` on `properties`: `property_values` returns each id, the requested values and mixed/absent paths, without repeating capability lists.
 - **One undo step per batch.** Every item is checked first; if any item fails, nothing
   changes and the error names each failing item (`Item 3: …`). Use `validate_only: true`
   to get a per-item report without editing.

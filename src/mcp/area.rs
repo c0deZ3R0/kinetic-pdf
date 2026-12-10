@@ -56,7 +56,34 @@ fn schema<R: JsonSchema>(keep: impl Fn(&str) -> bool) -> Arc<Map<String, Value>>
     let mut value = schemars::schema_for!(Call<R>).to_value();
     let variants = value.pointer_mut("/$defs/Request/oneOf").and_then(Value::as_array_mut).expect("tagged request schema");
     variants.retain(|variant| tag(variant).is_some_and(&keep));
+    prune_definitions(&mut value);
     Arc::new(serde_json::from_value(value).expect("object schema"))
+}
+
+/// Split schemas share a generated definition table. Retain only the transitive
+/// closure from this tool's root, including recursive definitions exactly once.
+pub(super) fn prune_definitions(root: &mut Value) {
+    fn refs(node: &Value, work: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                if let Some(key) = map.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
+                    let token = key.split('/').next().unwrap_or(key);
+                    work.push(token.replace("~1", "/").replace("~0", "~"));
+                }
+                for value in map.values() { refs(value, work); }
+            }
+            Value::Array(values) => for value in values { refs(value, work); },
+            _ => {}
+        }
+    }
+    let Some(Value::Object(mut defs)) = root.as_object_mut().and_then(|o| o.remove("$defs")) else { return; };
+    let mut work = Vec::new();
+    refs(root, &mut work);
+    let mut kept = Map::new();
+    while let Some(name) = work.pop() {
+        if let Some(def) = defs.remove(&name) { refs(&def, &mut work); kept.insert(name, def); }
+    }
+    if !kept.is_empty() { root["$defs"] = Value::Object(kept); }
 }
 
 impl Split {
@@ -161,6 +188,19 @@ pub(super) mod tests {
         let call = handler.area_tool(split, split.read.0, args, &cancel, |_: R| control::Command::Inspect);
         assert!(runtime.block_on(call).is_err(), "the read tool must refuse a write");
         assert!(inbox.next().is_none(), "a refused call never reaches the app");
+    }
+
+    #[test]
+    fn split_schema_keeps_only_reachable_definitions() {
+        let mut value = serde_json::json!({"$ref":"#/$defs/A","$defs":{
+            "A":{"anyOf":[{"$ref":"#/$defs/B"}]},"B":{"$ref":"#/$defs/A"},"C":{"$ref":"#/$defs/C"}}});
+        prune_definitions(&mut value);
+        assert_eq!(value["$defs"].as_object().unwrap().len(),2);
+        assert!(value["$defs"].get("A").is_some() && value["$defs"].get("B").is_some());
+        let schema = schema::<control::markups::Request>(|name| matches!(name,"list"|"properties"|"quantities"));
+        assert!(schema["$defs"].get("Placement").is_none());
+        assert!(schema["$defs"].get("Anchor").is_none());
+        assert!(schema["$defs"].get("DocumentTarget").is_some());
     }
 
     #[test]

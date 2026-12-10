@@ -95,7 +95,7 @@ impl App {
     /// what they measure. Nothing is edited.
     pub(super) fn plan_traced(&self, index: usize, item: &Placement, outlines: &Outlines) -> Result<(Vec<Planned>, Traced), Error> {
         check_label(&item.label)?;
-        let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        let (key, kind, settings) = self.configured_placement(item)?;
         let settings = with_colour(settings, item.colour)?;
         let ToolKey::Measure(tool) = key else {
             return Err(not_an_area());
@@ -253,7 +253,7 @@ mod tests {
     fn area(ids: &[String], kind: &str, subtract_above: bool) -> Placement {
         let options = OutlineOptions { subtract_above, ..OutlineOptions::default() };
         let anchor = Anchor::VectorShapes { ids: ids.to_vec(), options, numbered: false };
-        Placement { kind: Some(kind.into()), preset: None, page: 1, anchor, label: "Paving".into(), colour: None }
+        Placement { settings: None, name: None, kind: Some(kind.into()), preset: None, page: 1, anchor, label: "Paving".into(), colour: None }
     }
 
     fn checked(reply: Reply) -> Vec<crate::control::markups::Check> {

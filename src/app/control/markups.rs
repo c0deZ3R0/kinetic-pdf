@@ -102,7 +102,10 @@ pub(super) fn batch_failure(verb: &str, count: usize, failures: Vec<Failure>) ->
         message.push_str(" Run with validate_only for the rest.");
     }
     let code = if shared { code } else { ErrorCode::InvalidParameters };
-    Error::new(code, message)
+    let mut error = Error::new(code, message);
+    error.details = Some(Box::new(serde_json::json!({"failed": failures.len(), "items": failures.iter().take(LISTED)
+        .map(|(index, err)| serde_json::json!({"index": index, "error": err})).collect::<Vec<_>>() })));
+    error
 }
 
 fn replacement_total<'a>(session: &crate::session::Session, shapes: impl Iterator<Item = &'a markup_model::Markup>) -> contract::ReplacementTotal {
@@ -123,6 +126,13 @@ fn replacement_total<'a>(session: &crate::session::Session, shapes: impl Iterato
 }
 
 impl App {
+    fn resolve_markup_ids(&self, ids: contract::Ids) -> Vec<String> {
+        match ids {
+            contract::Ids::Explicit(ids) => ids,
+            contract::Ids::Selected(_) => self.picked_rows().into_iter().map(row_name).collect(),
+        }
+    }
+
     pub(super) fn control_markups(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
         use contract::Request as R;
         let reply = match request {
@@ -130,15 +140,15 @@ impl App {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
-            R::Properties { ids, fields } => self.markup_properties(ids, &fields)?,
-            R::CopyProperties { source, ids, fields, validate_only } => self.copy_properties(&source, ids, &fields, validate_only)?,
+            R::Properties { ids, fields, compact } => self.markup_properties(ids.map(|i| self.resolve_markup_ids(i)), &fields, compact)?,
+            R::CopyProperties { source, ids, fields, validate_only } => self.copy_properties(&source, self.resolve_markup_ids(ids), &fields, validate_only)?,
             R::Place { items, validate_only } => self.place_markups(items, validate_only)?,
-            R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(ids), validate_only)?,
+            R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(self.resolve_markup_ids(ids)), validate_only)?,
             R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
             R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
-            R::Delete { ids } => self.delete_markups(ids)?,
-            R::Select { ids, reveal } => self.select_markups(ids, reveal)?,
-            R::Copy { ids } => self.copy_markups(ids)?,
+            R::Delete { ids } => self.delete_markups(self.resolve_markup_ids(ids))?,
+            R::Select { ids, reveal } => self.select_markups(self.resolve_markup_ids(ids), reveal)?,
+            R::Copy { ids } => self.copy_markups(self.resolve_markup_ids(ids))?,
             R::Quantities { offset, limit } => self.quantity_table(offset, limit)?,
             R::ExportCsv { path, overwrite } => self.export_quantity_csv(&path, overwrite)?,
             R::Preview { item } => self.preview_markup(item)?,

@@ -25,7 +25,9 @@ pub(in crate::mcp) fn add_window_tools(tools: &mut Vec<Tool>) {
 }
 impl ServerHandler for RouterHandler {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(instructions())
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("Kinetic PDF", env!("CARGO_PKG_VERSION")))
+            .with_instructions(instructions())
     }
     async fn list_tools(
         &self,

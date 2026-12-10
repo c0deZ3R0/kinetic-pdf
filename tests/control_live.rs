@@ -199,7 +199,7 @@ impl Live {
 
 /// A highlight placement over `quads` with a note, in a light blue.
 fn highlight_at(page: u32, quads: Vec<PdfRect>, note: &str) -> Placement {
-    Placement { kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: note.into(), colour: Some([0.2, 0.8, 1.0]) }
+    Placement { name: None, settings: None, kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: note.into(), colour: Some([0.2, 0.8, 1.0]) }
 }
 
 fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
@@ -264,7 +264,7 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
 
     // A single visual read must return the same evidence as separate calls, not
     // just an image. Inspect the known cropped/rotated text highlight.
-    let inspect = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad}}}));
+    let inspect = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad,"displayed_bounds":true}}}));
     let combined = &inspect["result"];
     assert_ne!(combined["isError"],true,"{}",combined["structuredContent"]);
     let context = &combined["structuredContent"];
@@ -272,6 +272,12 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     assert!(context["text"]["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
     assert!(context["markups"]["value"]["items"].as_array().unwrap().iter().any(|a| a["label"] == "clipped roundtrip"));
     assert_eq!(combined["content"][1]["mimeType"],"image/png");
+    let bounds = context["text"]["lines"][0]["bounds_px"].as_array().unwrap();
+    assert!(bounds[0].as_f64() < bounds[2].as_f64() && bounds[1].as_f64() < bounds[3].as_f64());
+    let image = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad,"include":[]}}}));
+    let body = &image["result"]["structuredContent"];
+    assert!(body.get("text").is_none() && body.get("markups").is_none());
+    assert_eq!(image["result"]["content"][1]["mimeType"], "image/png");
 
     let items = live.markups(2, None);
     let comments: Vec<_> = items.iter().map(|a| (a.label.as_str(), a.page)).collect();
@@ -403,7 +409,7 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
-    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into(), colour: None } } }, true);
+    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { name: None, settings: None, kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into(), colour: None } } }, true);
     let Some(Data::Markups(MarkupsReply::Previewed { preview })) = preview.data else { panic!("missing pixel preview") };
     assert_eq!(preview.quads, [PdfRect { left: 360., bottom: 470., right: 390., top: 500. }]);
     live.call(Command::Markups { request: Markups::Commit { preview: preview.id } }, true);
@@ -631,6 +637,8 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     };
     let initialized = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"roundtrip-test","version":"1"}}}));
     assert!(initialized["result"]["protocolVersion"].is_string());
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "Kinetic PDF");
+    assert_eq!(initialized["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
     clips::roundtrip(&mut live, directory.path());
     let windows = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_list_windows","arguments":{}}}));
     assert_eq!(windows["result"]["structuredContent"]["windows"][0]["window_id"], live.app.control_state().instance);

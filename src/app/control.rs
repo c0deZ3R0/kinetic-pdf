@@ -278,11 +278,11 @@ impl App {
             return Ok(response);
         }
         if let Some(target) = &request.target {
-            if self.control_state().document.as_ref() != Some(target) {
-                return Err(Error::new(
-                    ErrorCode::StaleDocument,
-                    "The document or its contents changed; inspect it again",
-                ));
+            let current = self.control_state().document;
+            if current.as_ref() != Some(target) {
+                let mut error = Error::new(ErrorCode::StaleDocument, "The document or its contents changed; check the affected items before retrying");
+                error.current_target = current.map(Box::new);
+                return Err(error);
             }
         }
         if let api::Command::Sequence { steps } = request.command {

@@ -34,7 +34,10 @@ pub(super) fn owns(name: &str) -> bool {
 
 impl Handler {
     pub(super) async fn markups_tool(&self, name: &str, args: Map<String, Value>, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
-        let waits = control::markups::Request::reads_vectors;
+        // A busy explicit-id request has not edited anything. Never re-resolve
+        // a user's live selection during the vector-read retry loop, though.
+        use control::markups::{Ids, Request};
+        let waits = |r: &Request| r.reads_vectors() && !matches!(r, Request::Replace { ids: Ids::Selected(_), .. });
         self.area_tool_waiting(&SPLIT, name, args, cancel, waits, |request| control::Command::Markups { request }).await
     }
 }

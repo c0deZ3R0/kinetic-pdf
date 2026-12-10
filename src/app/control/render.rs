@@ -335,7 +335,7 @@ mod tests {
         assert!(doc.arrange.duplicate());
         let (id, render) = finish(&mut app, &rx, g);
         let preview = |page, x| api::Command::Markups { request: Markups::Preview { item: Placement {
-            kind: Some("highlight".into()), preset: None, page, label: "image".into(), colour: None,
+            settings: None, name: None, kind: Some("highlight".into()), preset: None, page, label: "image".into(), colour: None,
             anchor: PlacementAnchor::RenderPixels { render_id: render.render_id.clone(), points: vec![[x, 20.], [x + 20., 40.]] },
         } } };
         assert_eq!(call(&mut app, preview(2, 0.)).unwrap_err().code, ErrorCode::InvalidParameters);

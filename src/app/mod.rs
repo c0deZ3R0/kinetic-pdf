@@ -81,6 +81,12 @@ mod whats_new;
 mod tool_panel;
 mod text;
 mod tools;
+
+/// Source for partial settings discovery; shared with the Tools panel's export schema.
+#[cfg(feature = "mcp")]
+pub(crate) fn tool_file_schema() -> serde_json::Value {
+    serde_json::from_str(&tools::Tools::schema_json()).expect("built-in tool schema")
+}
 mod widgets;
 mod pacing;
 mod page_bench;

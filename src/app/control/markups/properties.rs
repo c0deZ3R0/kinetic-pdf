@@ -53,6 +53,7 @@ struct Properties {
     id: String,
     read_only: Option<String>,
     entries: Vec<Property>,
+    geometry_changes: Vec<String>,
 }
 
 impl Properties {
@@ -83,7 +84,7 @@ impl Properties {
         let absent_fields = fields.iter().filter(|&&f| self.get(f).is_none()).map(|f| f.path().to_owned()).collect();
         let writable = self.read_only.is_none();
         let mut reply = LiveProperties { id: self.id, values: json!({}), supported_fields: vec![], writable,
-            writable_fields: vec![], mixed_fields: vec![], absent_fields };
+            geometry_changes: self.geometry_changes, writable_fields: vec![], mixed_fields: vec![], absent_fields };
         for Property { field, value, editable } in self.entries {
             reply.supported_fields.push(field.path().into());
             if writable && editable { reply.writable_fields.push(field.path().into()); }
@@ -152,7 +153,7 @@ impl App {
     fn live_properties(&self, row: RowId) -> Result<Properties, Error> {
         use Field::*;
         let session = &self.control_document()?.session;
-        let mut props = Properties { id: row_name(row), read_only: None, entries: vec![] };
+        let mut props = Properties { id: row_name(row), read_only: None, entries: vec![], geometry_changes: vec![] };
         let file_appearance = || Some("the file draws the appearance".into());
         match row {
             RowId::Note(uid) => {
@@ -168,6 +169,7 @@ impl App {
                     props.add(Stroke, json!(m.color));
                     props.read_only = file_appearance();
                 } else {
+                    props.geometry_changes = vec!["move".into(), "replace".into()];
                     props.add_style(&crate::app::tools::ToolSettings::of_drawing(m).style, m.kind.fills(), false);
                 }
             }
@@ -175,6 +177,8 @@ impl App {
                 let m = session.measures().get(id).unwrap();
                 if !session.layers().is_editable(m) {
                     props.read_only = Some(format!("layer {} is hidden or locked", session.layers().path(m.layer)));
+                } else {
+                    props.geometry_changes = super::edit::geometry_changes(m);
                 }
                 if super::edit::takes_depth(m.kind) { props.add(Depth, json!(m.extras.depth_m.unwrap_or(0.))); }
                 if super::edit::takes_slope(m.kind) { props.add(Slope, json!(m.extras.slope.map_or(0., |s| s.degrees()))); }
@@ -196,7 +200,7 @@ impl App {
         Ok(props)
     }
 
-    pub(super) fn markup_properties(&mut self, ids: Option<Vec<String>>, fields: &[String]) -> Result<Reply, Error> {
+    pub(super) fn markup_properties(&mut self, ids: Option<Vec<String>>, fields: &[String], compact: bool) -> Result<Reply, Error> {
         self.control_measurements_ready()?;
         let fields = parse_fields(fields)?;
         let rows = match ids {
@@ -205,8 +209,13 @@ impl App {
         };
         if rows.len() > 16 { return Err(invalid("Read at most 16 selected items; pass explicit ids in groups")); }
         let items = rows.into_iter().map(|r| self.live_properties(r).map(|p| p.read(&fields))).collect::<Result<Vec<_>, _>>()?;
-        if serde_json::to_vec(&items).map_err(|e| invalid(e.to_string()))?.len() > 60 * 1024 { return Err(invalid("Property result too large; request fewer ids or fields")); }
-        Ok(Reply::Properties { items })
+        let reply = if compact {
+            Reply::PropertyValues { items: items.into_iter().map(|v| contract::PropertyValues {
+                id: v.id, values: v.values, mixed_fields: v.mixed_fields, absent_fields: v.absent_fields,
+            }).collect() }
+        } else { Reply::Properties { items } };
+        if serde_json::to_vec(&reply).map_err(|e| invalid(e.to_string()))?.len() > 60 * 1024 { return Err(invalid("Property result too large; request fewer ids or fields")); }
+        Ok(reply)
     }
 
     pub(super) fn copy_properties(&mut self, source: &str, ids: Vec<String>, fields: &[String], validate_only: bool) -> Result<Reply, Error> {

@@ -704,6 +704,8 @@ const SCHEMA: &str = r##"{
           "measure.angle",
           "measure.radius",
           "measure.diameter",
+          "text.box",
+          "text.callout",
           "draw.pen",
           "draw.rectangle",
           "draw.ellipse",
@@ -785,6 +787,20 @@ const SCHEMA: &str = r##"{
             "type": ["number", "null"],
             "default": null,
             "description": "Areas only: how deep, in metres. An area with a depth is measured as a volume."
+          },
+          "text": {
+            "type": "object", "additionalProperties": false,
+            "properties": {
+              "align": {"enum": ["Left", "Centre", "Right", "Justify"]},
+              "valign": {"enum": ["Top", "Middle", "Bottom"]},
+              "padding": {"type":"number", "minimum":0, "maximum":1000},
+              "fit": {"type":"boolean"},
+              "format": {"type":"object", "additionalProperties":false, "properties": {
+                "font":{"type":"string"}, "size":{"type":"number", "minimum":0.1, "maximum":1000},
+                "bold":{"type":"boolean"}, "italic":{"type":"boolean"}, "underline":{"type":"boolean"},
+                "colour":{"$ref":"#/$defs/colour"}
+              }}
+            }
           },
           "slope": {
             "oneOf": [

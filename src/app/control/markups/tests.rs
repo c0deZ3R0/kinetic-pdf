@@ -37,7 +37,7 @@ fn points(points: &[[f32; 2]]) -> Anchor {
 }
 
 fn item(kind: &str, page: u32, anchor: Anchor) -> Placement {
-    Placement { kind: Some(kind.into()), preset: None, page, anchor, label: String::new(), colour: None }
+    Placement { settings: None, name: None, kind: Some(kind.into()), preset: None, page, anchor, label: String::new(), colour: None }
 }
 
 fn square(left: f32, bottom: f32, side: f32) -> Anchor {
@@ -135,18 +135,53 @@ fn builtins_never_inherit_the_last_identity_in_preview_commit_or_place() {
 }
 
 #[test]
+fn current_selection_deletes_only_the_selected_row_and_undo_restores_it() {
+    let mut app = setup();
+    let ids = place(&mut app, vec![item("measure.area",1,square(60.,70.,20.)), item("measure.area",1,square(160.,170.,20.))]);
+    run(&mut app, Request::Select { ids: vec![ids[1].clone()].into(), reveal: false }).unwrap();
+    let delete = serde_json::from_value(serde_json::json!({"operation":"delete","ids":"current_selection"})).unwrap();
+    let Reply::Deleted { ids: removed } = run(&mut app, delete).unwrap() else { panic!() };
+    assert_eq!(removed, ids[1..]);
+    assert_eq!(measure(&app, &ids[0]).id.to_nm(), ids[0]);
+    undo(&mut app);
+    assert_eq!(measures(&app), 2);
+}
+
+#[test]
+fn inline_settings_and_name_are_one_guarded_placement() {
+    let mut app = setup();
+    let p = Placement { name: Some("Sample".into()), settings: Some(serde_json::json!({"style":{"width":7}})),
+        ..item("measure.area", 1, square(60.,70.,20.)) };
+    let bad = Placement { settings: Some(serde_json::json!({"unknown":true})), ..p.clone() };
+    assert!(run(&mut app, Request::Place { items: vec![p.clone(), bad], validate_only: false }).is_err());
+    assert_eq!(measures(&app), 0);
+    let ids = place(&mut app, vec![p]);
+    let shape = measure(&app, &ids[0]);
+    assert_eq!((shape.meta.name.as_str(), shape.style.width), ("Sample", 7.));
+    let projected = app.markup_properties(Some(ids.clone()), &["settings.style.width".into()], true).unwrap();
+    let projected = serde_json::to_value(projected).unwrap();
+    assert_eq!(projected["items"][0]["values"]["settings"]["style"]["width"], 7.0);
+    assert!(projected["items"][0].get("supported_fields").is_none());
+    let Reply::Properties { items } = app.markup_properties(Some(ids), &[], false).unwrap() else { panic!() };
+    assert!(items[0].geometry_changes.iter().any(|c| c == "add_cutout"));
+    assert!(!items[0].geometry_changes.iter().any(|c| c == "set_rotation"));
+    undo(&mut app);
+    assert_eq!(measures(&app), 0);
+}
+
+#[test]
 fn replacement_validates_totals_and_restores_the_original_ids_in_one_undo() {
     let mut app = setup();
     let ids = place(&mut app,vec![item("measure.area",1,square(60.0,70.0,20.0))]);
     let split = |x| item("measure.area",1,points(&[[x,70.0],[x+10.0,70.0],[x+10.0,90.0],[x,90.0]]));
-    let replace = |ids: Vec<String>, validate_only| Request::Replace { ids, items:vec![split(60.0),split(70.0)], validate_only };
+    let replace = |ids: Vec<String>, validate_only| Request::Replace { ids: ids.into(), items:vec![split(60.0),split(70.0)], validate_only };
     let before = app.control_state().document;
     let Reply::Replaced { ids: trial, old, new, .. } = run(&mut app,replace(ids.clone(),true)).unwrap() else { panic!() };
     assert!(trial.is_empty());
     assert_eq!((old.plan_area_pt2,new.plan_area_pt2),(400.0,400.0));
     assert_eq!(app.control_state().document,before);
     assert!(run(&mut app,replace(vec![ids[0].clone();2],false)).is_err());
-    assert!(run(&mut app,Request::Replace { ids: ids.clone(), items:vec![item("measure.area",1,points(&[]))],validate_only:false }).is_err());
+    assert!(run(&mut app,Request::Replace { ids: ids.clone().into(), items:vec![item("measure.area",1,points(&[]))],validate_only:false }).is_err());
     assert_eq!(app.control_state().document,before);
     let Reply::Replaced { removed, ids: made, .. } = run(&mut app,replace(ids.clone(),false)).unwrap() else { panic!() };
     assert_eq!(removed,ids);
@@ -162,7 +197,7 @@ fn replacement_validates_totals_and_restores_the_original_ids_in_one_undo() {
 fn a_mixed_batch_is_placed_as_one_undo_step_with_ids_in_order() {
     let mut app = setup();
     let slab = save_preset(&mut app, "Slab", "measure.area", serde_json::json!({"defaults": {"layer": "Pavement"}}));
-    let area = Placement { kind: None, preset: Some(slab), page: 1, anchor: square(100.0, 100.0, 50.0), label: "North".into(), colour: None };
+    let area = Placement { settings: None, name: None, kind: None, preset: Some(slab), page: 1, anchor: square(100.0, 100.0, 50.0), label: "North".into(), colour: None };
     let items = vec![
         area,
         item("measure.count", 1, points(&[[60.0, 60.0], [70.0, 70.0]])),
@@ -222,7 +257,7 @@ fn placement_limits_layers_and_protection_are_enforced() {
     app.doc.as_mut().unwrap().session.set_signature_discovery(crate::domain::SignatureDiscovery::Present { count: 1 });
     let error = run(&mut app, Request::Place { items: vec![item("measure.count", 1, points(&[[60.0, 60.0]]))], validate_only: true }).unwrap_err();
     assert_eq!(error.code, ErrorCode::Busy);
-    let no_target = app.execute_control(api::Request { command: api::Command::Markups { request: Request::Delete { ids: vec!["1".into()] } }, target: None });
+    let no_target = app.execute_control(api::Request { command: api::Command::Markups { request: Request::Delete { ids: vec!["1".into()].into() } }, target: None });
     assert_eq!(no_target.unwrap_err().code, ErrorCode::InvalidParameters);
 }
 
@@ -336,7 +371,7 @@ fn a_commit_restores_preset_layers_and_colours_together_on_undo_and_redo() {
         }
         let before = app.doc.as_ref().unwrap().session.layers().clone();
         let wall = save_preset(&mut app, "Wall", "draw.line", serde_json::json!({"defaults": {"layer": "Structure/Walls", "layer_colour": [0.2, 0.4, 0.6]}}));
-        let item = Placement { kind: Some("draw.line".into()), preset: Some(wall), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
+        let item = Placement { settings: None, name: None, kind: Some("draw.line".into()), preset: Some(wall), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
         let Reply::Previewed { preview } = run(&mut app, Request::Preview { item }).unwrap() else { panic!() };
         commit(&mut app, &preview.id).unwrap();
         let session = &mut app.doc.as_mut().unwrap().session;
@@ -362,7 +397,7 @@ fn a_preview_freezes_preset_settings_and_a_locked_layer_refuses_commit() {
     };
     app.execute_control(api::Request { command: configure(9.0, false), target: None }).unwrap();
     let preset = PresetRef { name: "Demo line".into(), group: "Tests".into() };
-    let line = Placement { kind: None, preset: Some(preset), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
+    let line = Placement { settings: None, name: None, kind: None, preset: Some(preset), page: 1, anchor: points(&[[60.0, 100.0], [200.0, 300.0]]), label: String::new(), colour: None };
     let Reply::Previewed { preview: proposal } = run(&mut app, Request::Preview { item: line }).unwrap() else { panic!() };
     app.execute_control(api::Request { command: configure(3.0, true), target: None }).unwrap();
     commit(&mut app, &proposal.id).unwrap();
@@ -431,8 +466,8 @@ fn listing_filters_measures_reports_problems_and_totals_by_preset() {
     run_ok(&mut app, api::Command::SetUnverifiedPageScale { page: 1, horizontal: 100.0, vertical: None });
     let slab = save_preset(&mut app, "Slab", "measure.area", serde_json::json!({}));
     let ids = place(&mut app, vec![
-        Placement { kind: None, preset: Some(slab.clone()), page: 1, anchor: square(100.0, 100.0, 72.0), label: "North bay".into(), colour: None },
-        Placement { kind: None, preset: Some(slab), page: 1, anchor: square(250.0, 100.0, 72.0), label: "South bay".into(), colour: None },
+        Placement { settings: None, name: None, kind: None, preset: Some(slab.clone()), page: 1, anchor: square(100.0, 100.0, 72.0), label: "North bay".into(), colour: None },
+        Placement { settings: None, name: None, kind: None, preset: Some(slab), page: 1, anchor: square(250.0, 100.0, 72.0), label: "South bay".into(), colour: None },
         item("measure.count", 1, points(&[[60.0, 60.0], [70.0, 70.0], [80.0, 80.0]])),
         item("measure.length", 2, points(&[[60.0, 60.0], [132.0, 60.0]])),
     ]);
@@ -528,7 +563,7 @@ fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_pag
         item("highlight", 1, points(&[[100.0, 400.0], [200.0, 420.0]])),
         item("measure.count", 2, points(&[[200.0, 200.0]])),
     ]);
-    let Reply::Copied { ids: copied } = run(&mut app, Request::Copy { ids: ids[..2].to_vec() }).unwrap() else { panic!() };
+    let Reply::Copied { ids: copied } = run(&mut app, Request::Copy { ids: ids[..2].to_vec().into() }).unwrap() else { panic!() };
     assert_eq!(copied, ids[..2]);
     assert_eq!(measures(&app), 3, "copying is not an edit");
     let paste = Content::Paste { place_at: PlaceAt { page: 2, at: Some([300.0, 300.0]), ..Default::default() } };
@@ -536,7 +571,7 @@ fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_pag
     let on_page_two = app.doc.as_ref().unwrap().session.measures().iter().filter(|(m, _)| m.page == 1).count();
     assert_eq!(on_page_two, 3, "both copies land on the second page");
 
-    let refused = |app: &mut App, ids: Vec<String>| run(app, Request::Copy { ids }).unwrap_err().code;
+    let refused = |app: &mut App, ids: Vec<String>| run(app, Request::Copy { ids: ids.into() }).unwrap_err().code;
     assert_eq!(refused(&mut app, vec![ids[2].clone()]), ErrorCode::Unsupported, "highlights follow their text");
     assert_eq!(refused(&mut app, vec![ids[0].clone(), ids[3].clone()]), ErrorCode::InvalidParameters, "one page at a time");
 }
@@ -548,9 +583,9 @@ fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
         item("measure.count", 1, points(&[[60.0, 60.0]])),
         item("highlight", 1, points(&[[60.0, 60.0], [90.0, 80.0]])),
     ]);
-    assert_eq!(run(&mut app, Request::Delete { ids: vec!["KPDF-missing".into()] }).unwrap_err().code, ErrorCode::NotFound);
-    assert!(run(&mut app, Request::Delete { ids: vec![ids[0].clone(), ids[0].clone()] }).is_err());
-    let Reply::Deleted { ids: deleted } = run(&mut app, Request::Delete { ids: ids.clone() }).unwrap() else { panic!() };
+    assert_eq!(run(&mut app, Request::Delete { ids: vec!["KPDF-missing".into()].into() }).unwrap_err().code, ErrorCode::NotFound);
+    assert!(run(&mut app, Request::Delete { ids: vec![ids[0].clone(), ids[0].clone()].into() }).is_err());
+    let Reply::Deleted { ids: deleted } = run(&mut app, Request::Delete { ids: ids.clone().into() }).unwrap() else { panic!() };
     assert_eq!(deleted, ids);
     let session = &app.doc.as_ref().unwrap().session;
     assert!(session.measures().is_empty() && session.highlights().is_empty());
@@ -558,7 +593,7 @@ fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
     assert_eq!(measures(&app), 1);
     assert_eq!(app.doc.as_ref().unwrap().session.highlights().len(), 1, "one step restores both");
     lock_active_layer(&mut app);
-    assert_eq!(run(&mut app, Request::Delete { ids: vec![ids[0].clone()] }).unwrap_err().code, ErrorCode::Unavailable);
+    assert_eq!(run(&mut app, Request::Delete { ids: vec![ids[0].clone()].into() }).unwrap_err().code, ErrorCode::Unavailable);
     assert_eq!(measures(&app), 1);
 }
 
@@ -577,15 +612,15 @@ fn selective_copy_checks_every_destination_and_preserves_unrelated_markup_fields
     run(&mut app,Request::Edit{items:vec![Edit{settings:Some(settings),..edit(&ids[0])}],validate_only:false}).unwrap();
     let clone_rows=|app:&App| ids.iter().map(|id| measure(app,id).clone()).collect::<Vec<_>>();
     let before=clone_rows(&app);
-    let copy=|dest:&[String],dry| Request::CopyProperties{source:ids[0].clone(),ids:dest.to_vec(),fields:vec!["settings.style.fill".into(),"settings.style.fill_opacity".into()],validate_only:dry};
+    let copy=|dest:&[String],dry| Request::CopyProperties{source:ids[0].clone(),ids:dest.to_vec().into(),fields:vec!["settings.style.fill".into(),"settings.style.fill_opacity".into()],validate_only:dry};
     assert!(run(&mut app,copy(&ids[1..],false)).is_err()); // last destination is a line
     run(&mut app,copy(&ids[1..3],true)).unwrap(); assert_eq!(before,clone_rows(&app));
     run(&mut app,copy(&ids[1..3],false)).unwrap();
     let mut expected=before.clone();
     for m in &mut expected[1..3] {m.style.fill=None; m.style.fill_opacity=0.625;}
     assert_eq!(expected,clone_rows(&app)); undo(&mut app); assert_eq!(before,clone_rows(&app));
-    run(&mut app,Request::Select{ids:vec![ids[0].clone()],reveal:false}).unwrap();
-    let Reply::Properties{items}=run(&mut app,Request::Properties{ids:None,fields:vec!["settings.style.fill".into()]}).unwrap() else {panic!()};
+    run(&mut app,Request::Select{ids:vec![ids[0].clone()].into(),reveal:false}).unwrap();
+    let Reply::Properties{items}=run(&mut app,Request::Properties{ids:None,compact:false,fields:vec!["settings.style.fill".into()]}).unwrap() else {panic!()};
     assert_eq!(items.len(),1); assert_eq!(items[0].id,ids[0]); assert_eq!(items[0].values,serde_json::json!({"settings":{"style":{"fill":null}}}));
 }
 
@@ -707,11 +742,11 @@ fn selecting_picks_items_for_the_user_and_skips_locked_layers() {
     let mut app = setup();
     let ids = place(&mut app, vec![item("measure.count", 1, points(&[[60.0, 60.0]])), item("measure.count", 1, points(&[[90.0, 90.0]]))]);
     let before = app.control_state().document;
-    let Reply::Selected { ids: picked } = run(&mut app, Request::Select { ids: ids.clone(), reveal: true }).unwrap() else { panic!() };
+    let Reply::Selected { ids: picked } = run(&mut app, Request::Select { ids: ids.clone().into(), reveal: true }).unwrap() else { panic!() };
     assert_eq!(picked, ids);
     assert_eq!(app.control_state().document, before, "selection is not an edit");
     lock_active_layer(&mut app);
-    let Reply::Selected { ids: picked } = run(&mut app, Request::Select { ids, reveal: false }).unwrap() else { panic!() };
+    let Reply::Selected { ids: picked } = run(&mut app, Request::Select { ids: ids.into(), reveal: false }).unwrap() else { panic!() };
     assert!(picked.is_empty());
 }
 

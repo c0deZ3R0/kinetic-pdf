@@ -16,6 +16,25 @@ use crate::app::tools::{ToolKey, ToolSettings};
 use crate::control::markups::{Edit, GeometryChange, Reshape, MAX_BATCH, MAX_VERTICES};
 use markup_model::{Geometry, LayerId, Markup, MarkupKind as Kind, Pt, Slope};
 
+/// Shape-specific operations before document and layer guards. Used by discovery
+/// and refusal messages; point validity is still checked by the requested edit.
+pub(super) fn geometry_changes(m: &Markup) -> Vec<String> {
+    let mut changes = vec!["move"];
+    if matches!(ToolKey::of_markup(m), Some(ToolKey::Measure(_) | ToolKey::Draw(_))) { changes.push("replace"); }
+    if let Geometry::Polygon { pts, holes } = &m.geometry {
+        if m.kind == Kind::Clip && m.extras.clip.as_ref().is_some_and(|art| art.placement(pts).is_some()) {
+            changes.push("set_scale");
+            if holes.is_empty() { changes.push("set_rotation"); }
+        }
+        if matches!(m.kind, Kind::Area | Kind::Volume) {
+            changes.push("add_cutout");
+            if !holes.is_empty() { changes.push("remove_cutout"); }
+        }
+    }
+    if matches!(m.geometry, Geometry::Points { .. }) { changes.push("add_marks"); }
+    changes.into_iter().map(str::to_owned).collect()
+}
+
 /// Steepest slope accepted, in degrees.
 const STEEPEST: f64 = 89.0;
 
@@ -276,7 +295,10 @@ impl App {
             }
             GeometryChange::SetRotation { degrees, about } => {
                 let (Kind::Clip, Some(art), Geometry::Polygon { pts, holes }) = (m.kind, &m.extras.clip, &mut m.geometry) else {
-                    return Err(invalid("set_rotation requires an editable clip"));
+                    let allowed = geometry_changes(&m);
+                    let mut error = invalid(format!("set_rotation requires an editable clip; supported changes: {}", allowed.join(", ")));
+                    error.details = Some(Box::new(serde_json::json!({"path":"change.type", "value":"set_rotation", "allowed":allowed})));
+                    return Err(error);
                 };
                 if !holes.is_empty() { return Err(invalid("Cannot rotate a clip with cutouts")); }
                 let matrix = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;

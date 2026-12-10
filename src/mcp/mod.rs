@@ -28,6 +28,7 @@ mod region;
 #[cfg(windows)]
 mod server;
 mod sheets;
+mod settings_schema;
 mod vectors;
 mod workspace;
 use base64::{prelude::BASE64_STANDARD, Engine};
@@ -84,12 +85,36 @@ fn inspect_tool() -> Tool {
 }
 
 fn control_tool() -> Tool {
-    let schema = rmcp::schemars::schema_for!(control::Request).to_value();
-    let description = "Every command the window accepts: open and save, read text and search results, render a page or crop, \
-        the areas (markups, vectors, layers, sheets, pins, content, workspace), page scales, navigation and the command palette, \
-        and sequences, replay-safe writes and demos. Pages are one-based; coordinates are unrotated PDF points (bottom-left). \
+    let mut schema = rmcp::schemars::schema_for!(control::Request).to_value();
+    schema["properties"]["include_state"] = serde_json::json!({"type":"boolean", "default":true,
+        "description":"False returns only document and dirty in state; operation, data and image are unchanged."});
+    narrow_control_discovery(&mut schema);
+    let description = "File operations, image rendering and polling, page scales, navigation, command palette, sequences, replay-safe writes and demos. Use dedicated tools for named areas, inspection, text and search. Pages are one-based; coordinates are unrotated PDF points (bottom-left). \
         Writes require the latest document target.";
     Tool::new(CONTROL, description, object_schema(schema))
+}
+
+/// Discover a single direct route for each area. Legacy control calls remain
+/// decodable. Nested commands reuse the request syntax of their dedicated tool
+/// rather than embedding every area union a second time in discovery.
+fn narrow_control_discovery(schema: &mut serde_json::Value) {
+    use serde_json::{json, Value};
+    let defs = schema["$defs"].as_object_mut().expect("command definitions");
+    fn nested(v: &mut Value) {
+        if v.get("$ref").and_then(Value::as_str) == Some("#/$defs/Command") {
+            *v = json!({"type":"object","required":["command"],"properties":{"command":{"type":"string"}},
+                "description":"Native command. For area operations use {command: 'markups' (or another area name), request: the dedicated tool's request}. The enclosing command sets nesting restrictions."});
+        } else if let Some(o) = v.as_object_mut() { for child in o.values_mut() { nested(child); } }
+        else if let Some(a) = v.as_array_mut() { for child in a { nested(child); } }
+    }
+    for def in defs.values_mut() { nested(def); }
+    let variants = defs["Command"]["oneOf"].as_array().expect("command union").iter().filter(|v| {
+        let tag = &v["properties"]["command"];
+        let name = tag["const"].as_str().or_else(|| tag["enum"][0].as_str());
+        !matches!(name, Some("inspect" | "read_text" | "find" | "markups" | "vectors" | "layers" | "sheets" | "pins" | "content" | "workspace"))
+    }).cloned().collect();
+    defs.get_mut("Command").unwrap()["oneOf"] = Value::Array(variants);
+    area::prune_definitions(schema);
 }
 
 fn all_tools() -> &'static [Tool] {
@@ -107,6 +132,7 @@ fn build_tools() -> Vec<Tool> {
     tools.extend(pins::tools());
     tools.extend(content::tools());
     tools.extend(workspace::tools());
+    settings_schema::apply(&mut tools);
     #[cfg(windows)]
     broker::routing::add_window_tools(&mut tools);
     tools
@@ -130,13 +156,16 @@ fn area_reply(result: control::Result) -> CallToolResponse {
 
 /// A `kinetic_control` reply: the response as metadata, and its PNG, if any, as an
 /// image block.
-fn control_reply(result: control::Result) -> Result<CallToolResponse, ErrorData> {
+fn control_reply(result: control::Result, include_state: bool) -> Result<CallToolResponse, ErrorData> {
     let mut response = match result {
         Ok(response) => response,
         Err(error) => return Ok(CallToolResult::structured_error(serde_json::json!({"error": error})).into()),
     };
     let png = response.image_png.take();
-    let metadata = serde_json::to_value(response).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    let mut metadata = serde_json::to_value(response).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    if !include_state {
+        if let Some(state) = metadata["state"].as_object_mut() { state.retain(|key, _| matches!(key.as_str(), "document" | "dirty")); }
+    }
     let mut result = CallToolResult::structured(metadata);
     if let Some(png) = png {
         result.content.push(ContentBlock::image(BASE64_STANDARD.encode(&png), "image/png"));
@@ -241,11 +270,12 @@ impl Handler {
             return Err(ErrorData::invalid_params("Inspect takes no arguments", None));
         }
         let request = control::Request { command: control::Command::Inspect, target: None };
-        control_reply(self.submit(request, Instant::now() + WAIT, cancel).await)
+        control_reply(self.submit(request, Instant::now() + WAIT, cancel).await, true)
     }
 
     /// `kinetic_control`: one request, waiting for a render's image.
-    async fn control(&self, arguments: JsonObject, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
+    async fn control(&self, mut arguments: JsonObject, cancel: &CancellationToken) -> Result<CallToolResponse, ErrorData> {
+        let include_state = arguments.remove("include_state").map(|v| v.as_bool().ok_or_else(|| ErrorData::invalid_params("include_state must be a boolean", None))).transpose()?.unwrap_or(true);
         let request: control::Request = serde_json::from_value(serde_json::Value::Object(arguments)).map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
         let render = matches!(request.command, control::Command::RenderPage { .. });
         let deadline = Instant::now() + if render { RENDER_WAIT } else { WAIT };
@@ -253,7 +283,7 @@ impl Handler {
             Ok(response) if render => self.wait_operation(response, deadline, cancel).await,
             other => other,
         };
-        control_reply(result)
+        control_reply(result, include_state)
     }
 }
 
@@ -297,6 +327,16 @@ mod tests {
             else { assert_eq!(id.and_then(|v| v.get("minLength")).and_then(|v| v.as_u64()),Some(1),"{}",tool.name); }
             sizes.push((serde_json::to_vec(tool).unwrap().len(),tool.name.as_ref()));
         }
+        let control = tools.iter().find(|t| t.name == CONTROL).unwrap();
+        let variants = control.input_schema["$defs"]["Command"]["oneOf"].as_array().unwrap();
+        let tags: Vec<_> = variants.iter().map(|v| { let t = &v["properties"]["command"]; t["const"].as_str().or_else(|| t["enum"][0].as_str()).unwrap() }).collect();
+        assert!(tags.contains(&"sequence") && !tags.contains(&"markups"));
+        assert!(control.input_schema["$defs"].get("Placement").is_none());
+        let markups = tools.iter().find(|t| t.name == "kinetic_markups").unwrap();
+        let patch = &markups.input_schema["$defs"]["SettingsPatch"]["properties"];
+        assert!(patch["style"]["properties"]["width_unit"]["enum"].as_array().unwrap().contains(&serde_json::json!("ScreenPixels")));
+        assert!(patch["text"]["properties"]["align"]["enum"].as_array().unwrap().contains(&serde_json::json!("Centre")));
+        assert!(patch["style"].get("required").is_none());
         sizes.sort_unstable_by(|a,b| b.cmp(a));
         println!("Discovery: {} tools, {bytes} JSON bytes; largest: {:?}",tools.len(),&sizes[..3]);
     }

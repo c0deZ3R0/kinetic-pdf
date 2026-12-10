@@ -17,14 +17,14 @@ const ALIGN: &str = "settings.text.align";
 fn fields(paths: &[&str]) -> Vec<String> { paths.iter().map(|p| (*p).to_owned()).collect() }
 
 fn read(app: &mut App, ids: &[String], paths: &[&str]) -> Vec<LiveProperties> {
-    let Reply::Properties { items } = run(app, Request::Properties { ids: Some(ids.to_vec()), fields: fields(paths) }).unwrap() else { panic!() };
+    let Reply::Properties { items } = run(app, Request::Properties { compact: false, ids: Some(ids.to_vec().into()), fields: fields(paths) }).unwrap() else { panic!() };
     items
 }
 
 fn one(app: &mut App, id: &str) -> LiveProperties { read(app, &[id.to_owned()], &[]).remove(0) }
 
 fn copy(app: &mut App, source: &str, ids: &[String], paths: &[&str], validate_only: bool) -> Result<Reply, Error> {
-    run(app, Request::CopyProperties { source: source.into(), ids: ids.to_vec(), fields: fields(paths), validate_only })
+    run(app, Request::CopyProperties { source: source.into(), ids: ids.to_vec().into(), fields: fields(paths), validate_only })
 }
 
 fn edit_path(app: &mut App, id: &str, path: &str, value: Value) -> Result<Reply, Error> {
@@ -156,7 +156,7 @@ fn mixed_null_and_absent_are_distinct_and_mixed_destinations_accept_uniform_alig
     assert_eq!(readback[2].values, json!({}));
     assert!(copy(&mut app, dest, std::slice::from_ref(source), &[ALIGN], false).unwrap_err().message.contains("mixed"));
     assert!(copy(&mut app, line, std::slice::from_ref(source), &[FILL], false).unwrap_err().message.contains("no live property"));
-    assert!(run(&mut app, Request::Properties { ids: Some(ids.clone()), fields: fields(&["settings.style"]) }).unwrap_err().message.contains("Unknown"));
+    assert!(run(&mut app, Request::Properties { compact: false, ids: Some(ids.clone().into()), fields: fields(&["settings.style"]) }).unwrap_err().message.contains("Unknown"));
 
     edit_path(&mut app, source, "settings.text.padding", json!(8.25)).unwrap();
     copy(&mut app, source, std::slice::from_ref(dest), &["settings.text.padding"], false).unwrap();
