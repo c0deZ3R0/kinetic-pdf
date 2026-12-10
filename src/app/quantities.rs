@@ -1,11 +1,9 @@
-//! The quantities table across the bottom of the window: every measurement
-//! in the document, a row each, with the numbers in columns and each group
-//! headed by what it comes to.
+//! The Quantities dock: cached measurements, structural markup groups, and
+//! logical headings derived from the sort column.
 //!
-//! Nothing is measured here. Each row reads what the session worked out when
-//! the measurement last changed, so the table costs a walk over the
-//! measurements and nothing more, and a recalibration shows through it at
-//! once.
+//! Structural parents select and rename the group; their member breakdown
+//! is read-only until ungrouped. Headings and parents summarize stored results,
+//! never counting a parent's displayed totals a second time.
 //!
 //! PATH: src/app/quantities.rs
 //! CONSUMED BY: app quantities dock, selection tools and headless table tests.
@@ -18,6 +16,9 @@ use markup_model::{MarkupId, Quantities};
 use egui_extras::{Column, TableBuilder};
 
 use super::*;
+
+mod structural;
+use structural::{Entry, GroupKey, Parent, Summary};
 
 /// How the rows are gathered together. Not chosen: it follows the column the
 /// table is sorted by, since sorting by a column is already saying that is
@@ -137,7 +138,7 @@ impl RowKind {
 
     /// Whether it has quantities to add up.
     fn is_measured(self) -> bool {
-        matches!(self, RowKind::Measure(_))
+        matches!(self, RowKind::Measure(kind) if kind.is_measurement())
     }
 }
 
@@ -145,7 +146,7 @@ impl RowKind {
 /// while it's being typed: a depth would otherwise be written back out at
 /// every keystroke and rewrite itself under the caret.
 pub(super) struct Edit {
-    id: RowId,
+    target: CellTarget,
     field: Field,
     text: String,
     /// Whether it has been given the keyboard yet.
@@ -163,17 +164,28 @@ pub(super) struct Edit {
 /// cell within the system's double-click time open it, whatever came before.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub(super) struct CellClick {
-    id: RowId,
+    target: CellTarget,
     field: Field,
     at: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CellTarget {
+    Leaf(RowId),
+    Group(GroupKey),
+}
+
+impl From<RowId> for CellTarget {
+    fn from(id: RowId) -> Self { Self::Leaf(id) }
 }
 
 /// Whether a click on a cell at `now` is the second of a double-click, going
 /// by the last click kept in `last`. A second click is used up in opening the
 /// cell, so a third starts a new pair rather than opening it again.
-fn second_click(last: &mut Option<CellClick>, id: RowId, field: Field, now: f64, within: f64) -> bool {
-    let paired = last.is_some_and(|c| c.id == id && c.field == field && now - c.at <= within);
-    *last = (!paired).then_some(CellClick { id, field, at: now });
+fn second_click(last: &mut Option<CellClick>, target: impl Into<CellTarget>, field: Field, now: f64, within: f64) -> bool {
+    let target = target.into();
+    let paired = last.is_some_and(|c| c.target == target && c.field == field && now - c.at <= within);
+    *last = (!paired).then_some(CellClick { target, field, at: now });
     paired
 }
 
@@ -197,8 +209,42 @@ enum Line<'a> {
     /// A heading over the measurements it gathers, carrying their totals:
     /// what is in the group and what it comes to, on the one line. Rolled up,
     /// it stands for them, so the table reads as a summary.
-    Group { name: &'a str, heading: String, totals: Totals, rolled: bool },
-    Measurement(&'a Row),
+    Heading { name: &'a str, heading: String, summary: Summary, rolled: bool },
+    Parent { group: &'a Parent, expanded: bool },
+    Measurement { row: &'a Row, parent: Option<&'a Parent> },
+}
+
+impl Line<'_> {
+    fn editable_target(&self) -> Option<CellTarget> {
+        match self {
+            Self::Parent { group, .. } if group.editable => Some(CellTarget::Group(group.key)),
+            Self::Measurement { row, parent: None } => Some(CellTarget::Leaf(row.id)),
+            _ => None,
+        }
+    }
+
+    fn selected(&self, picked: &[RowId]) -> bool {
+        match self {
+            Self::Heading { .. } => false,
+            Self::Parent { group, .. } => group.members.iter().any(|m| picked.contains(&m.id)),
+            Self::Measurement { row, .. } => picked.contains(&row.id),
+        }
+    }
+
+    /// Shift ranges see each group just once, even with its breakdown open.
+    fn range_id(&self) -> Option<RowId> {
+        match self {
+            Self::Parent { group, .. } => Some(group.row_id()),
+            Self::Measurement { row, parent: None } => Some(row.id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct Expansion {
+    document: Option<u64>,
+    groups: HashSet<GroupKey>,
 }
 
 /// A line of the table, taken from the session as it draws.
@@ -225,10 +271,14 @@ pub(super) struct Row {
 }
 
 impl Row {
+    fn taken(&self) -> (usize, i64, (u8, u128)) {
+        (self.page, self.created_ms, self.id.order())
+    }
+
     /// The quantities for the number columns: none for a measurement with no
     /// scale or a shape that can't be measured.
     fn numbers(&self) -> Option<Quantities> {
-        self.result.ok().filter(|q| !q.uncalibrated)
+        self.result.ok().filter(|q| self.is_measured() && !q.uncalibrated)
     }
 
     /// The number under column `c`, for sorting by it: the columns after the
@@ -238,7 +288,11 @@ impl Row {
         match c {
             // What its own kind measures, so a column of mixed kinds still
             // sorts by size.
-            5 => q.and_then(|q| q.length_m.or(q.area_m2).or(q.angle_deg).or(q.radius_m).or(q.diameter_m).or(q.count.map(|c| c as f64))),
+            5 => q.and_then(|q| match self.kind {
+                RowKind::Measure(MarkupKind::Perimeter) => q.perimeter_m,
+                RowKind::Measure(MarkupKind::Volume) => q.volume_m3,
+                _ => q.length_m.or(q.area_m2).or(q.angle_deg).or(q.radius_m).or(q.diameter_m).or(q.count.map(|c| c as f64)),
+            }),
             6 => q.and_then(|q| q.length_m),
             7 => q.and_then(|q| q.area_m2),
             8 => q.and_then(|q| q.perimeter_m),
@@ -392,6 +446,7 @@ impl App {
                 let units = scale.map_or(Default::default(), |s| s.display);
                 let precision = scale.map_or(Default::default(), |s| s.precision);
                 let text = match &measured.result {
+                    _ if !m.kind.is_measurement() => String::new(),
                     Ok(q) if q.uncalibrated => "no scale".to_owned(),
                     Ok(q) => q.text(m.kind, &units, precision).unwrap_or_default(),
                     Err(e) => e.to_string(),
@@ -449,9 +504,8 @@ impl App {
         // measurements are, so rows keep a settled order.
         // Measurements first within a page, then its notes, each in its own
         // settled order, so rows never swap places between frames.
-        let taken = |r: &Row| (r.page, r.created_ms, r.id.order());
         rows.sort_by(|a, b| match self.quantity_sort {
-            None => taken(a).cmp(&taken(b)),
+            None => a.taken().cmp(&b.taken()),
             Some(Sort { column, descending }) => {
                 let text = match column {
                     0 => Some(a.name.to_lowercase().cmp(&b.name.to_lowercase())),
@@ -466,7 +520,7 @@ impl App {
                     Some(order) => order,
                     None => compare(a.number(column), b.number(column), descending),
                 };
-                ordered.then_with(|| taken(a).cmp(&taken(b)))
+                ordered.then_with(|| a.taken().cmp(&b.taken()))
             }
         });
         rows
@@ -494,17 +548,49 @@ impl App {
         (scale.map_or(self.units.display(), |s| s.display), scale.map_or(self.units.precision(), |s| s.precision))
     }
 
-    /// Scrolls a measurement into view and picks it out, and it alone.
+    /// Scrolls a measurement into view and selects it (or its structural group).
     fn reveal_measurement(&mut self, id: MarkupId) {
         let Some(doc) = self.doc.as_ref() else { return };
         let Some(markup) = doc.session.measures().get(id) else { return };
         let Some(bounds) = markup.geometry.bounds() else { return };
         let page = markup.page as usize;
         let box_ = crate::domain::PdfBox::spanning([bounds.min.x as f32, bounds.min.y as f32], [bounds.max.x as f32, bounds.max.y as f32]);
-        self.scroll_to_box(page, &box_);
-        self.active_measure = Some(id);
-        self.active = None;
-        self.active_vertex = None;
+        self.pick(&[RowId::Measure(id)]);
+        if self.active_measure == Some(id) {
+            self.scroll_to_box(page, &box_);
+        }
+    }
+
+    fn reveal_group(&mut self, group: &Parent) {
+        self.pick(&[group.row_id()]);
+        if self.active_measure != Some(group.representative) { return; }
+        let Some(doc) = self.doc.as_ref() else { return };
+        let bounds = group.members.iter().filter_map(|row| {
+            let RowId::Measure(id) = row.id else { return None };
+            doc.session.measures().get(id)?.geometry.bounds()
+        }).reduce(|a, b| a.union(b));
+        if let Some(bounds) = bounds {
+            let box_ = PdfBox::spanning([bounds.min.x as f32, bounds.min.y as f32], [bounds.max.x as f32, bounds.max.y as f32]);
+            self.scroll_to_box(group.key.page, &box_);
+        }
+    }
+
+    fn rename_group(&mut self, group: &Parent, text: &str) {
+        if self.lifecycle.is_structural_save() { return; }
+        let Some(doc) = self.doc.as_mut() else { return };
+        let current = doc.session.measures().get(group.representative);
+        if !current.is_some_and(|m| m.page as usize == group.key.page && m.group_id == Some(group.key.id)) { return; }
+        if let Some(command) = doc.session.rename_group_command(group.representative, text) {
+            doc.session.apply(command);
+        }
+    }
+
+    /// A member may have joined a group while its leaf edit was open.
+    fn quantity_leaf_editable(&self, id: RowId) -> bool {
+        match id {
+            RowId::Measure(id) => self.doc.as_ref().and_then(|doc| doc.session.measures().get(id)).is_some_and(|m| m.group_id.is_none()),
+            _ => true,
+        }
     }
 
     /// Scrolls a drawn markup into view and picks it out, so the details
@@ -683,25 +769,42 @@ impl App {
         if let Some(error) = failed {
             ui.label(RichText::new(format!("The measurements couldn't be read: {error}")).size(11.5).color(DANGER));
         }
-        let rows = if self.doc.is_some() { self.quantity_rows() } else { Vec::new() };
-        let groups = self.quantity_groups(rows);
+        let groups = structural::sections(self.quantity_rows(), self.quantity_sort, self.doc.as_ref().map(|doc| &doc.session));
         let (units, precision) = self.quantity_units();
         let grouped = GroupBy::of_column(self.quantity_sort) != GroupBy::None;
+        let expansion_id = Id::unique("quantities-structural-expansion");
+        let document = self.doc.as_ref().map(|doc| doc.generation);
+        let previous = ui.ctx().data(|data| data.get_temp::<Expansion>(expansion_id));
+        if previous.as_ref().is_some_and(|state| state.document != document) {
+            self.quantity_edit = None;
+            self.quantity_click = None;
+        }
+        let mut expansion = previous.filter(|state| state.document == document)
+            .unwrap_or_else(|| Expansion { document, groups: HashSet::new() });
+        let structural_keys: HashSet<_> = groups.iter().flat_map(|(_, entries)| entries).filter_map(|entry| {
+            match entry { Entry::Group(group) => Some(group.key), _ => None }
+        }).collect();
+        expansion.groups.retain(|key| structural_keys.contains(key));
 
-        // Whichever rows the page has picked out, measured or written.
+        // A page pick reopens any logical heading hiding a selected row. A
+        // structural parent already represents its members, so keep its
+        // breakdown in the state the user chose.
         let picked = self.picked_rows();
         let fresh = picked != self.quantity_seen;
-        // Something newly picked out on the page is shown even in a group
-        // rolled up to its heading: the group is opened to show it.
-        let opened = match fresh {
-            true => groups.iter().find(|(_, rows)| rows.iter().any(|r| picked.contains(&r.id))).is_some_and(|(name, _)| self.quantity_collapsed.remove(name)),
-            false => false,
-        };
+        let mut opened = false;
+        if fresh && !self.quantity_collapsed.is_empty() {
+            for (name, entries) in &groups {
+                if entries.iter().flat_map(Entry::leaves).any(|r| picked.contains(&r.id)) {
+                    opened |= self.quantity_collapsed.remove(name);
+                }
+            }
+        }
 
-        // Above the headings, the one thing done to the table as a whole.
-        // Rolling up is only for groups, so without them it stands disabled
-        // rather than coming and going as the table is sorted.
-        let rolled_all = grouped && groups.iter().all(|(name, _)| self.quantity_collapsed.contains(name));
+        // The toolbar acts on both kinds of groups without conflating their
+        // independent expansion state.
+        let can_roll = grouped || !structural_keys.is_empty();
+        let rolled_all = can_roll && expansion.groups.is_empty()
+            && (!grouped || groups.iter().all(|(name, _)| self.quantity_collapsed.contains(name)));
         let mut roll_all = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
@@ -709,7 +812,7 @@ impl App {
                 true => ("Expand all", "Open every group"),
                 false => ("Collapse all", "Roll every group up to its heading and what it comes to"),
             };
-            let button = ui.add_enabled_ui(grouped, |ui| slim_button(ui, label, Tone::Ghost, false)).inner;
+            let button = ui.add_enabled_ui(can_roll, |ui| slim_button(ui, label, Tone::Ghost, false)).inner;
             let button = button.on_hover_text(hover).on_disabled_hover_text("Sort by Name, Description, Author, Kind or Page to group the rows");
             roll_all = button.clicked();
         });
@@ -718,15 +821,29 @@ impl App {
         // so the table can leave the lines out of view undrawn however many
         // there are. A group rolled up is its heading alone.
         let mut lines: Vec<Line> = Vec::new();
-        for (name, rows) in &groups {
+        for (name, entries) in &groups {
             let rolled = grouped && self.quantity_collapsed.contains(name);
             if grouped {
-                // How many are gathered under it, beside the name.
-                let totals: Totals = rows.iter().filter(|r| r.is_measured()).map(|r| &r.result).collect();
-                lines.push(Line::Group { name, heading: format!("{name}  ({})", rows.len()), totals, rolled });
+                let mut summary = Summary::default();
+                let mut count = 0;
+                for leaf in entries.iter().flat_map(Entry::leaves) {
+                    summary.add(leaf);
+                    count += 1;
+                }
+                lines.push(Line::Heading { name, heading: format!("{name}  ({count})"), summary, rolled });
             }
-            if !rolled {
-                lines.extend(rows.iter().map(Line::Measurement));
+            if rolled { continue; }
+            for entry in entries {
+                match entry {
+                    Entry::Leaf(row) => lines.push(Line::Measurement { row, parent: None }),
+                    Entry::Group(group) => {
+                        let expanded = expansion.groups.contains(&group.key);
+                        lines.push(Line::Parent { group, expanded });
+                        if expanded {
+                            lines.extend(group.members.iter().map(|row| Line::Measurement { row, parent: Some(group) }));
+                        }
+                    }
+                }
             }
         }
 
@@ -737,23 +854,27 @@ impl App {
         // view, which the table would only move away from -- unless a group
         // was just opened above it, and what was in view has moved.
         let wanted = match fresh {
-            true => lines.iter().position(|line| matches!(line, Line::Measurement(r) if picked.contains(&r.id))),
+            true => lines.iter().position(|line| line.selected(&picked)),
             false => None,
         };
         let wanted = wanted.filter(|at| opened || !self.quantity_in_view.contains(at));
         let mut roll = None;
+        let mut toggle_group = None;
         // The lines wholly in view as the table draws, for the next time.
         let mut in_view: Option<std::ops::Range<usize>> = None;
         // The cell being typed in, held out of the app while the table draws
         // so each cell can reach it.
-        let mut edit = self.quantity_edit.take();
+        let mut edit = self.quantity_edit.take().filter(|edit| lines.iter().any(|line| line.editable_target() == Some(edit.target)));
         // A cell opens on the second of two clicks on it: see `CellClick`.
         let (now, within) = (ui.input(|i| i.time), double_click_time());
-        let mut last_click = self.quantity_click.take();
+        let mut last_click = self.quantity_click.take()
+            .filter(|click| lines.iter().any(|line| line.editable_target() == Some(click.target)));
         // A click with Ctrl or Shift picks rows out and opens nothing.
         let modifiers = ui.input(|i| i.modifiers);
         let plain = !modifiers.command && !modifiers.shift;
-        let mut pair = |cell: &egui::Response, id: RowId, field: Field| cell.clicked() && plain && second_click(&mut last_click, id, field, now, within);
+        let mut pair = |cell: &egui::Response, target: CellTarget, field: Field| {
+            cell.clicked() && plain && second_click(&mut last_click, target, field, now, within)
+        };
 
         let mut reveal = None;
         let mut delete = None;
@@ -815,12 +936,8 @@ impl App {
                     let at = row.index();
                     match &lines[at] {
                         // The heading and what the group comes to, on one line.
-                        Line::Group { name, heading, totals, rolled } => {
+                        Line::Heading { name, heading, summary, rolled } => {
                             row.set_overline(true);
-                            let shown = total_columns(totals, &units, precision);
-                            let sum = |ui: &mut Ui, text: &str, column: usize| {
-                                read_cell(ui, RichText::new(text).size(12.0).strong().color(TEXT), column_align(column));
-                            };
                             row.col(|ui| {
                                 let (rect, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
                                 tool_panel::caret(ui.painter(), rect, *rolled);
@@ -831,15 +948,10 @@ impl App {
                             for _ in 0..5 {
                                 row.col(|_| {});
                             }
-                            for (at, value) in shown[..3].iter().enumerate() {
-                                row.col(|ui| sum(ui, value, 6 + at));
+                            for column in 6..12 {
+                                let (_, cell) = row.col(|ui| summary_cell(ui, summary, column, &units, precision));
+                                if let Some(why) = summary.notice(column) { cell.on_hover_text(why); }
                             }
-                            // Depths don't add up: two areas a foot deep
-                            // aren't two feet deep.
-                            row.col(|_| {});
-                            let volume = volume_cell(Some(totals.volume_m3).filter(|v| *v > 0.0), &units, precision);
-                            row.col(|ui| sum(ui, &volume, 10));
-                            row.col(|ui| sum(ui, &shown[3], 11));
                             row.col(|_| {});
                             // Anywhere on the heading rolls the group up, or
                             // opens it again.
@@ -847,7 +959,58 @@ impl App {
                                 roll = Some(*name);
                             }
                         }
-                        Line::Measurement(m) => {
+                        Line::Parent { group, expanded } => {
+                            let target = CellTarget::Group(group.key);
+                            row.set_selected(lines[at].selected(&picked));
+                            let naming = typing(&edit, target, Field::Name);
+                            let mut caret = Rect::NOTHING;
+                            let (_, cell) = row.col(|ui| {
+                                // The whole cell owns clicks. Route clicks in
+                                // the leading slot to the caret, not the name.
+                                let (slot, _) = ui.allocate_exact_size(vec2(14.0, 16.0), Sense::hover());
+                                caret = Rect::from_min_max(pos2(slot.left(), ui.max_rect().top()), pos2(slot.right(), ui.max_rect().bottom()));
+                                tool_panel::caret(ui.painter(), Rect::from_center_size(slot.center(), vec2(10.0, 10.0)), !*expanded);
+                                if naming {
+                                    if let Some(text) = write_cell(ui, edit.as_mut(), false) {
+                                        done = Some((target, Field::Name, text));
+                                    }
+                                } else {
+                                    read_cell(ui, RichText::new(group.name()).size(12.5).strong().color(TEXT), Align::Min);
+                                }
+                            });
+                            let toggled = cell.clicked() && cell.interact_pointer_pos().is_some_and(|pos| caret.contains(pos));
+                            if toggled { toggle_group = Some(group.key); }
+                            if cell.hover_pos().is_some_and(|pos| caret.contains(pos)) {
+                                let action = if *expanded { "Collapse" } else { "Expand" };
+                                cell.on_hover_text(format!("{action} {} group members", group.members.len()));
+                            } else if !naming && !toggled {
+                                if group.editable {
+                                    let cell = cell.on_hover_text("Double-click to name the markup group");
+                                    if pair(&cell, target, Field::Name) {
+                                        open = Some((target, Field::Name, group.name.clone()));
+                                    }
+                                } else {
+                                    cell.on_hover_text("A group with a hidden or locked member cannot be renamed");
+                                }
+                            }
+                            for (column, text) in [(1, group.description()), (2, group.author()), (3, group.kind())] {
+                                row.col(|ui| { read_cell(ui, RichText::new(text).size(12.0).color(TEXT), column_align(column)); });
+                            }
+                            row.col(|ui| {
+                                read_cell(ui, RichText::new((group.key.page + 1).to_string()).size(12.0).color(TEXT), column_align(4));
+                            });
+                            for column in 5..12 {
+                                let (_, cell) = row.col(|ui| summary_cell(ui, &group.summary, column, &units, precision));
+                                if let Some(why) = group.summary.notice(column) { cell.on_hover_text(why); }
+                            }
+                            row.col(|_| {});
+                            if !toggled && row.response().clicked() {
+                                reveal = Some(&lines[at]);
+                            }
+                        }
+                        Line::Measurement { row: m, parent } => {
+                            let target = CellTarget::Leaf(m.id);
+                            let editable = parent.is_none();
                             row.set_selected(picked.contains(&m.id));
                             let shown = columns(m.numbers(), &units, precision);
                             // Cells are text. Double-clicking one anywhere in
@@ -868,71 +1031,65 @@ impl App {
                                 if !nameable {
                                     return;
                                 }
+                                if parent.is_some() { ui.add_space(14.0); }
                                 if naming {
                                     if let Some(text) = write_cell(ui, edit.as_mut(), false) {
-                                        done = Some((m.id, Field::Name, text));
+                                        done = Some((target, Field::Name, text));
                                     }
                                     return;
                                 }
-                                let (text, colour) = match m.name.is_empty() {
-                                    true => ("Name it", SUBTLE),
-                                    false => (m.name.as_str(), TEXT),
-                                };
+                                let (text, colour) = if m.name.is_empty() && editable { ("Name it", SUBTLE) } else { (m.name.as_str(), TEXT) };
                                 read_cell(ui, RichText::new(text).size(12.0).color(colour), column_align(0));
                             });
                             // Not while it is being typed in: there a
                             // double-click picks a word out of what was
                             // typed, and opening the cell again would throw
                             // it away.
-                            if nameable && !naming {
+                            if !editable {
+                                cell.on_hover_text("Group member: ungroup to edit or delete it");
+                            } else if nameable && !naming {
                                 let names = if m.is_measured() { "Double-click to name this measurement" } else { "Double-click to name this markup" };
                                 let cell = cell.on_hover_text(names);
-                                if pair(&cell, m.id, Field::Name) {
-                                    open = Some((m.id, Field::Name, m.name.clone()));
+                                if pair(&cell, target, Field::Name) {
+                                    open = Some((target, Field::Name, m.name.clone()));
                                 }
                             }
                             let (_, cell) = row.col(|ui| {
                                 if describing {
                                     if let Some(text) = write_cell(ui, edit.as_mut(), false) {
-                                        done = Some((m.id, Field::Description, text));
+                                        done = Some((target, Field::Description, text));
                                     }
                                     return;
                                 }
                                 let empty = if m.is_note() { "Write the note" } else { "Describe it" };
-                                let (text, colour) = match m.label.is_empty() {
-                                    true => (empty, SUBTLE),
-                                    false => (m.label.as_str(), TEXT),
-                                };
+                                let (text, colour) = if m.label.is_empty() && editable { (empty, SUBTLE) } else { (m.label.as_str(), TEXT) };
                                 read_cell(ui, RichText::new(text).size(12.0).color(colour), Align::Min);
                             });
-                            if !describing {
+                            if editable && !describing {
                                 let hover = match m.kind {
                                     RowKind::Note => "Double-click to write this note",
                                     RowKind::Drawing(_) => "Double-click to say what this markup is",
                                     RowKind::Measure(_) => "Double-click to name this quantity",
                                 };
                                 let cell = cell.on_hover_text(hover);
-                                if pair(&cell, m.id, Field::Description) {
-                                    open = Some((m.id, Field::Description, m.label.clone()));
+                                if pair(&cell, target, Field::Description) {
+                                    open = Some((target, Field::Description, m.label.clone()));
                                 }
                             }
                             let (_, cell) = row.col(|ui| {
                                 if authoring {
                                     if let Some(text) = write_cell(ui, edit.as_mut(), false) {
-                                        done = Some((m.id, Field::Author, text));
+                                        done = Some((target, Field::Author, text));
                                     }
                                     return;
                                 }
-                                let (text, colour) = match m.author.is_empty() {
-                                    true => ("Nobody", SUBTLE),
-                                    false => (m.author.as_str(), TEXT),
-                                };
+                                let (text, colour) = if m.author.is_empty() && editable { ("Nobody", SUBTLE) } else { (m.author.as_str(), TEXT) };
                                 read_cell(ui, RichText::new(text).size(12.0).color(colour), column_align(2));
                             });
-                            if !authoring {
+                            if editable && !authoring {
                                 let cell = cell.on_hover_text("Double-click to say whose this is");
-                                if pair(&cell, m.id, Field::Author) {
-                                    open = Some((m.id, Field::Author, m.author.clone()));
+                                if pair(&cell, target, Field::Author) {
+                                    open = Some((target, Field::Author, m.author.clone()));
                                 }
                             }
                             row.col(|ui| {
@@ -960,18 +1117,19 @@ impl App {
                                 }
                                 if deepening {
                                     if let Some(text) = write_cell(ui, edit.as_mut(), true) {
-                                        done = Some((m.id, Field::Depth, text));
+                                        done = Some((target, Field::Depth, text));
                                     }
                                     return;
                                 }
                                 let colour = if written.is_some() { TEXT } else { SUBTLE };
-                                let text = RichText::new(written.clone().unwrap_or_else(|| "Depth".to_owned())).size(12.0).color(colour);
+                                let placeholder = if editable { "Depth" } else { "" };
+                                let text = RichText::new(written.clone().unwrap_or_else(|| placeholder.to_owned())).size(12.0).color(colour);
                                 read_cell(ui, text, column_align(9));
                             });
-                            if m.takes_depth() && !deepening {
+                            if editable && m.takes_depth() && !deepening {
                                 let cell = cell.on_hover_text("Double-click to say how deep it goes, and it's priced by volume");
-                                if pair(&cell, m.id, Field::Depth) {
-                                    open = Some((m.id, Field::Depth, written.unwrap_or_default()));
+                                if pair(&cell, target, Field::Depth) {
+                                    open = Some((target, Field::Depth, written.unwrap_or_default()));
                                 }
                             }
                             let volume = volume_cell(m.numbers().and_then(|q| q.volume_m3), &units, precision);
@@ -987,7 +1145,7 @@ impl App {
                                 RowKind::Measure(_) => "Delete this measurement",
                             };
                             row.col(|ui| {
-                                if cross_cell(ui).on_hover_text(removes).clicked() {
+                                if editable && cross_cell(ui).on_hover_text(removes).clicked() {
                                     delete = Some(m.id);
                                 }
                             });
@@ -996,7 +1154,7 @@ impl App {
                             // and now they take the clicks rather than the
                             // words in them, it catches the gaps as well.
                             if row.response().clicked() {
-                                reveal = Some(m.id);
+                                reveal = Some(&lines[at]);
                             }
                         }
                     }
@@ -1007,19 +1165,27 @@ impl App {
             });
 
         self.quantity_in_view = in_view.unwrap_or_default();
-        self.quantity_edit = edit;
+        self.quantity_edit = edit.filter(|_| !ui.input(|i| i.key_pressed(Key::Escape)));
         self.quantity_click = last_click;
+        if let Some(key) = toggle_group {
+            if !expansion.groups.remove(&key) { expansion.groups.insert(key); }
+            self.quantity_click = None;
+        }
         if let Some(name) = roll {
             if !self.quantity_collapsed.remove(name) {
                 self.quantity_collapsed.insert(name.to_owned());
             }
         }
         if roll_all {
-            match rolled_all {
-                true => self.quantity_collapsed.clear(),
-                false => self.quantity_collapsed = groups.iter().map(|(name, _)| name.clone()).collect(),
+            if rolled_all {
+                self.quantity_collapsed.clear();
+                expansion.groups = structural_keys;
+            } else {
+                if grouped { self.quantity_collapsed = groups.iter().map(|(name, _)| name.clone()).collect(); }
+                expansion.groups.clear();
             }
         }
+        ui.ctx().data_mut(|data| data.insert_temp(expansion_id, expansion));
         if let Some(sort) = sort_by {
             // Gathered another way, the groups are new ones, and start open.
             // Turning the same column round keeps what was rolled up.
@@ -1032,24 +1198,33 @@ impl App {
         // double-click straight from one cell to another leaves the first one
         // and opens the second, rather than the first's leaving cancelling the
         // second on the way out.
-        if let Some((id, field, text)) = done {
+        if let Some((target, field, text)) = done {
             self.quantity_edit = None;
-            match (id, field) {
-                (RowId::Measure(id), Field::Name) => self.name_measurement(id, text),
-                (RowId::Measure(id), Field::Description) => self.describe_measurement(id, text),
-                (RowId::Measure(id), Field::Depth) => self.deepen_measurement(id, &text),
-                (RowId::Note(uid), Field::Description) => self.write_note(uid, text),
-                (RowId::Drawing(uid), Field::Name | Field::Description) => self.rename_drawing(uid, field, text),
-                (id, Field::Author) => self.attribute_row(id, text),
-                // A note has no name of its own, and nothing but an area has
-                // a depth.
-                (RowId::Note(_), Field::Name | Field::Depth) | (RowId::Drawing(_), Field::Depth) => {}
+            match target {
+                CellTarget::Group(key) => {
+                    if let Some(group) = lines.iter().find_map(|line| match line {
+                        Line::Parent { group, .. } if group.key == key => Some(*group),
+                        _ => None,
+                    }) {
+                        self.rename_group(group, &text);
+                    }
+                }
+                CellTarget::Leaf(id) if self.quantity_leaf_editable(id) => match (id, field) {
+                    (RowId::Measure(id), Field::Name) => self.name_measurement(id, text),
+                    (RowId::Measure(id), Field::Description) => self.describe_measurement(id, text),
+                    (RowId::Measure(id), Field::Depth) => self.deepen_measurement(id, &text),
+                    (RowId::Note(uid), Field::Description) => self.write_note(uid, text),
+                    (RowId::Drawing(uid), Field::Name | Field::Description) => self.rename_drawing(uid, field, text),
+                    (id, Field::Author) => self.attribute_row(id, text),
+                    (RowId::Note(_), Field::Name | Field::Depth) | (RowId::Drawing(_), Field::Depth) => {}
+                },
+                CellTarget::Leaf(_) => {}
             }
         }
-        if let Some((id, field, text)) = open {
-            self.quantity_edit = Some(Edit { id, field, text, focused: false });
+        if let Some((target, field, text)) = open {
+            self.quantity_edit = Some(Edit { target, field, text, focused: false });
         }
-        if let Some(id) = delete {
+        if let Some(id) = delete.filter(|&id| self.quantity_leaf_editable(id)) {
             match id {
                 RowId::Measure(id) => {
                     if let Some(doc) = self.doc.as_mut() {
@@ -1061,27 +1236,34 @@ impl App {
                 }
                 RowId::Note(uid) | RowId::Drawing(uid) => self.remove(uid),
             }
-        } else if let Some(id) = reveal {
-            // Ctrl adds a row to what is picked out or takes it out again,
-            // Shift picks out the run of rows from the last one clicked; the
-            // page stays where it is for both, since there is more than one
-            // thing to go to. A plain click picks the row alone and goes to it.
+        } else if let Some(line) = reveal {
+            let (id, parent) = match line {
+                Line::Parent { group, .. } => (group.row_id(), Some(*group)),
+                Line::Measurement { row, parent } => (row.id, *parent),
+                Line::Heading { .. } => unreachable!("a heading only toggles expansion"),
+            };
+            // Shift/Ctrl treat an expanded parent's members as the same unit
+            // as the parent. Plain clicks still navigate to the exact row.
+            let anchor = parent.map_or(id, Parent::row_id);
             if modifiers.shift {
-                let rows: Vec<RowId> = lines.iter().filter_map(|line| if let Line::Measurement(r) = line { Some(r.id) } else { None }).collect();
-                self.pick_range(&rows, id, modifiers.command);
+                let rows: Vec<RowId> = lines.iter().filter_map(Line::range_id).collect();
+                self.pick_range(&rows, anchor, modifiers.command);
             } else if modifiers.command {
-                self.pick_toggle(id);
+                self.pick_toggle(anchor);
             } else {
-                self.pick_only(id);
-                match id {
-                    RowId::Measure(id) => self.reveal_measurement(id),
-                    // The same as clicking it in the old notes panel: the page
-                    // scrolls to it and its note opens.
-                    RowId::Note(uid) => {
-                        self.active_measure = None;
-                        self.reveal(uid);
+                self.pick_only(anchor);
+                if let Line::Parent { group, .. } = line {
+                    self.reveal_group(group);
+                } else {
+                    match id {
+                        RowId::Measure(id) => self.reveal_measurement(id),
+                        // A note scrolls into view and opens its popup.
+                        RowId::Note(uid) => {
+                            self.active_measure = None;
+                            self.reveal(uid);
+                        }
+                        RowId::Drawing(uid) => self.reveal_drawing(uid),
                     }
-                    RowId::Drawing(uid) => self.reveal_drawing(uid),
                 }
             }
         }
@@ -1129,6 +1311,12 @@ fn read_cell(ui: &mut Ui, text: RichText, align: Align) -> egui::Response {
     }
 }
 
+fn summary_cell(ui: &mut Ui, summary: &Summary, column: usize, units: &DisplayUnits, precision: Precision) {
+    let text = RichText::new(summary.cell(column, units, precision)).size(12.0).strong()
+        .color(if summary.notice(column).is_some() { SUBTLE } else { TEXT });
+    read_cell(ui, text, column_align(column));
+}
+
 /// Which way the column a heading names is sorted, beside the heading: a
 /// triangle pointing up for smallest first, down for largest. Painted rather
 /// than written, since the interface font has no arrows and showed a box.
@@ -1167,8 +1355,9 @@ fn column_align(column: usize) -> Align {
 }
 
 /// Whether this cell is the one being typed in.
-fn typing(edit: &Option<Edit>, id: RowId, field: Field) -> bool {
-    edit.as_ref().is_some_and(|e| e.id == id && e.field == field)
+fn typing(edit: &Option<Edit>, target: impl Into<CellTarget>, field: Field) -> bool {
+    let target = target.into();
+    edit.as_ref().is_some_and(|e| e.target == target && e.field == field)
 }
 
 /// A cell open for typing: the same text with a caret in it, no box drawn
@@ -1177,13 +1366,15 @@ fn typing(edit: &Option<Edit>, id: RowId, field: Field) -> bool {
 fn write_cell(ui: &mut Ui, edit: Option<&mut Edit>, number: bool) -> Option<String> {
     let edit = edit?;
     let align = if number { Align::Max } else { Align::Min };
-    let box_ = ui.add(
-        TextEdit::singleline(&mut edit.text)
-            .frame(Frame::NONE)
-            .desired_width(f32::INFINITY)
-            .horizontal_align(align)
-            .margin(Margin::symmetric(0, 1)),
-    );
+    let mut widget = TextEdit::singleline(&mut edit.text)
+        .frame(Frame::NONE)
+        .desired_width(f32::INFINITY)
+        .horizontal_align(align)
+        .margin(Margin::symmetric(0, 1));
+    if let CellTarget::Group(key) = edit.target {
+        widget = widget.id(Id::unique(("quantities-group-name", key)));
+    }
+    let box_ = ui.add(widget);
     // The keyboard goes to it as it opens, and only then, so clicking away
     // can take it back.
     if !edit.focused {
@@ -1261,6 +1452,44 @@ pub(super) mod tests {
 
     fn area(m2: f64) -> Result<Quantities, QuantityError> {
         Ok(Quantities { area_m2: Some(m2), perimeter_m: Some(56.5), ..Quantities::default() })
+    }
+
+    #[test]
+    fn structural_sums_keep_dimensions_separate_and_hide_unreliable_partial_sums() {
+        let build = |kind, q: Quantities| row("", 0, kind, Ok(q));
+        let mut summary = Summary::default();
+        let shown = |summary: &Summary, c| summary.cell(c, &DisplayUnits::METRIC, Precision::Decimals(2));
+        let length = build(MarkupKind::Length, Quantities { length_m: Some(3.0), ..Default::default() });
+        let path = build(MarkupKind::Polylength, Quantities { length_m: Some(2.0), ..Default::default() });
+        let drawing = build(MarkupKind::Line, Quantities::default());
+        let legacy = drawn("Outline", crate::domain::MarkupKind::Rectangle);
+        for leaf in [&length, &path, &drawing, &legacy] { summary.add(leaf); }
+        assert!(!drawing.is_measured());
+        assert_eq!(shown(&summary, 5), "5.00 m", "same measured dimension; drawings don't affect it");
+        assert_eq!(shown(&summary, 6), "5.00 m");
+
+        let angle = build(MarkupKind::Angle, Quantities { angle_deg: Some(90.0), ..Default::default() });
+        let mut angle_group = Summary::default();
+        angle_group.add(&angle);
+        angle_group.add(&angle);
+        assert!((5..12).all(|column| shown(&angle_group, column).is_empty()), "angles never sum");
+
+        let area = build(MarkupKind::Area, Quantities { area_m2: Some(25.0), perimeter_m: Some(20.0), ..Default::default() });
+        let count = build(MarkupKind::Count, Quantities { count: Some(0), ..Default::default() });
+        for leaf in [&area, &angle, &count] { summary.add(leaf); }
+        assert_eq!(shown(&summary, 5), "Mixed");
+        assert_eq!(shown(&summary, 6), "5.00 m");
+        assert_eq!(shown(&summary, 7), "25.00 m²");
+        assert_eq!(shown(&summary, 8), "20.00 m");
+        assert_eq!(shown(&summary, 11), "0", "zero counts are real values");
+        let missing = build(MarkupKind::Length, Quantities { uncalibrated: true, ..Default::default() });
+        summary.add(&missing);
+        assert_eq!(shown(&summary, 6), "No scale");
+        assert_eq!(shown(&summary, 7), "25.00 m²", "missing lengths don't invalidate area");
+        let no_depth = build(MarkupKind::Volume, Quantities { area_m2: Some(4.0), perimeter_m: Some(8.0), ..Default::default() });
+        summary.add(&no_depth);
+        assert_eq!(shown(&summary, 10), "Incomplete", "missing depth does not look like a zero volume");
+        assert_eq!(shown(&summary, 7), "29.00 m²");
     }
 
     #[test]
@@ -1479,13 +1708,167 @@ pub(super) mod tests {
         }
 
         pub fn editing(&self) -> Option<(RowId, Field)> {
-            self.app.quantity_edit.as_ref().map(|e| (e.id, e.field))
+            let edit = self.app.quantity_edit.as_ref()?;
+            match edit.target { CellTarget::Leaf(id) => Some((id, edit.field)), CellTarget::Group(_) => None }
         }
 
         /// The row of the `i`th measurement, in the order the table has them.
         pub fn measure(&self, i: usize) -> RowId {
             self.app.quantity_rows()[i].id
         }
+    }
+
+    fn group_rows(table: &mut Table, indices: &[usize]) -> Vec<MarkupId> {
+        let ids: Vec<_> = indices.iter().map(|&i| match table.measure(i) {
+            RowId::Measure(id) => id,
+            _ => unreachable!("fixture contains only measurements"),
+        }).collect();
+        let session = &mut table.app.doc.as_mut().unwrap().session;
+        session.apply(session.group_command(&ids).unwrap());
+        table.frame(0.016, Vec::new());
+        ids
+    }
+
+    fn first_parent_caret(table: &mut Table) -> Pos2 {
+        // Aim at the painted caret, not a guessed coordinate inside the
+        // table's padding or the name cell's much larger click target.
+        table.frame(0.016, Vec::new()).iter().find_map(|clipped| match &clipped.shape {
+            Shape::Path(path) if path.fill == MUTED && path.points.len() == 3 => {
+                let middle = path.points.iter().fold(Vec2::ZERO, |sum, point| sum + point.to_vec2()) / 3.0;
+                Some(middle.to_pos2())
+            }
+            _ => None,
+        }).expect("structural parent caret is visible")
+    }
+
+    #[test]
+    fn structural_parent_starts_collapsed_and_caret_only_toggles_breakdown() {
+        let mut table = Table::named(&["Run A", "Run B", "Unrelated"]);
+        let members = group_rows(&mut table, &[0, 1]);
+        assert_eq!(table.app.quantity_in_view, 0..2);
+        let caret = first_parent_caret(&mut table);
+        table.click(caret, 0.5, Default::default());
+        // Newly laid out rows need another frame before egui reports their
+        // response rects as wholly in view.
+        table.settle();
+        assert_eq!(table.app.quantity_in_view, 0..4);
+        assert!(table.app.picked_rows().is_empty(), "the caret doesn't pick the parent");
+        let shapes = table.frame(0.016, Vec::new());
+        let crosses = shapes.iter().filter(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == "×")).count();
+        assert_eq!(crosses, 1, "only the unrelated leaf offers deletion");
+        table.double_click(table.at(1, 85.0), 0.1);
+        assert!(table.app.quantity_edit.is_none(), "a grouped member's name is read-only");
+
+        table.click(table.at(2, 200.0), 0.5, Default::default());
+        assert_eq!(table.app.active_measure, Some(members[1]), "a member row reveals that member");
+        assert_eq!(table.app.picked_rows().len(), 2);
+        let caret = first_parent_caret(&mut table);
+        table.click(caret, 0.5, Default::default());
+        table.settle();
+        assert_eq!(table.app.quantity_in_view, 0..2);
+        table.app.pick(&[]);
+        table.frame(0.016, Vec::new());
+        table.click(table.at(0, 80.0), 0.5, Default::default());
+        let picked = table.app.picked_rows();
+        assert_eq!(picked.len(), 2);
+        assert!(members.into_iter().all(|id| picked.contains(&RowId::Measure(id))));
+        assert_eq!(table.app.quantity_in_view, 0..2, "selecting a parent doesn't expand it");
+    }
+
+    #[test]
+    fn grouping_discards_a_pending_leaf_edit_until_the_leaf_is_ungrouped() {
+        let mut table = Table::named(&["Run A", "Run B"]);
+        let at = table.at(0, 85.0);
+        table.double_click(at, 0.1);
+        assert_eq!(table.editing(), Some((table.measure(0), Field::Name)));
+        table.frame(0.05, vec![egui::Event::Text("pending".to_owned())]);
+        let members = group_rows(&mut table, &[0, 1]);
+        assert!(table.app.quantity_edit.is_none(), "grouping invalidates the pending edit");
+        let session = &mut table.app.doc.as_mut().unwrap().session;
+        assert_eq!(session.measures().get(members[0]).unwrap().meta.name, "Run A");
+        session.apply(session.ungroup_command(&members).unwrap());
+        table.settle();
+        table.double_click(at, 0.1);
+        assert_eq!(table.editing(), Some((table.measure(0), Field::Name)), "ungroup restores leaf editing");
+    }
+
+    #[test]
+    fn page_pick_scrolls_to_the_collapsed_structural_parent() {
+        let mut table = Table::new(60);
+        let members = group_rows(&mut table, &[45, 46]);
+        assert!(!table.app.quantity_in_view.contains(&45));
+        table.pick_on_page(46);
+        assert!(table.app.quantity_in_view.contains(&45));
+        assert_eq!(table.app.picked_rows().len(), 2);
+        assert_eq!(table.app.active_measure, Some(members[1]));
+        assert!(table.ctx.data(|d| d.get_temp::<Expansion>(Id::unique("quantities-structural-expansion"))).unwrap().groups.is_empty());
+    }
+
+    #[test]
+    fn double_click_renames_the_structural_parent_as_one_undo_step() {
+        let mut table = Table::named(&["Run A", "Run B"]);
+        let members = group_rows(&mut table, &[0, 1]);
+        table.double_click(table.at(0, 85.0), 0.1);
+        assert!(matches!(table.app.quantity_edit.as_ref().map(|e| e.target), Some(CellTarget::Group(_))));
+        table.frame(0.05, vec![egui::Event::Text("South rails".to_owned())]);
+        let enter = |pressed| egui::Event::Key { key: Key::Enter, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+        table.frame(0.05, vec![enter(true)]);
+        table.frame(0.05, vec![enter(false)]);
+        assert!(table.app.quantity_edit.is_none());
+        let check = |app: &App, name: &str| {
+            let session = &app.doc.as_ref().unwrap().session;
+            for (id, leaf_name) in members.iter().zip(["Run A", "Run B"]) {
+                let markup = session.measures().get(*id).unwrap();
+                assert_eq!(markup.group_name, name);
+                assert_eq!(markup.meta.name, leaf_name, "group rename never edits a leaf name");
+                assert_eq!(session.group_members(*id).len(), 2);
+            }
+        };
+        check(&table.app, "South rails");
+        table.app.undo_step(false);
+        check(&table.app, "");
+        table.app.undo_step(true);
+        check(&table.app, "South rails");
+    }
+
+    #[test]
+    fn sort_and_logical_grouping_keep_structural_members_together_and_total_leaves_once() {
+        let mut table = Table::named(&["A member", "Z member", "Rails", "Other"]);
+        let members = group_rows(&mut table, &[0, 1]);
+        let rail_leaf = table.measure(2);
+        let session = &mut table.app.doc.as_mut().unwrap().session;
+        session.apply(session.rename_group_command(members[0], "Rails").unwrap());
+
+        let sections = |app: &App, sort: Sort| {
+            // Use distinctive cached quantities without involving calibration/UI.
+            let mut rows = app.quantity_rows();
+            for row in &mut rows {
+                row.result = Ok(Quantities { length_m: Some((row.created_ms + 1) as f64), ..Default::default() });
+            }
+            if sort.column == 6 {
+                rows.sort_by(|a, b| compare(a.number(6), b.number(6), sort.descending));
+            }
+            structural::sections(rows, Some(sort), app.doc.as_ref().map(|doc| &doc.session))
+        };
+        let named = sections(&table.app, Sort { column: 0, descending: false });
+        assert_eq!(named.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Other", "Rails"]);
+        let entries = &named[1].1;
+        assert_eq!(entries.len(), 2);
+        let Entry::Group(parent) = &entries[0] else { panic!("the parent sorts by its own name and original position") };
+        assert_eq!(parent.members.len(), 2);
+        assert!(matches!(&entries[1], Entry::Leaf(leaf) if leaf.id == rail_leaf));
+        let show = |summary: &Summary| summary.cell(6, &DisplayUnits::METRIC, Precision::Decimals(2));
+        assert_eq!(show(&parent.summary), "3.00 m");
+        let mut heading = Summary::default();
+        for leaf in entries.iter().flat_map(Entry::leaves) { heading.add(leaf); }
+        assert_eq!(show(&heading), "6.00 m", "the heading adds two members and one ungrouped leaf");
+
+        let numeric = sections(&table.app, Sort { column: 6, descending: true });
+        assert_eq!(numeric.len(), 1);
+        let [Entry::Leaf(_), Entry::Group(parent), Entry::Leaf(_)] = &numeric[0].1[..] else {
+            panic!("the parent sorts with its total, above the tied ungrouped row and below the 4 m one");
+        };
+        assert_eq!(parent.members.iter().map(|r| r.id).collect::<Vec<_>>(), [RowId::Measure(members[1]), RowId::Measure(members[0])]);
     }
 
     /// Double-clicking a cell opens it wherever in the cell the pointer is:
