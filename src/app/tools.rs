@@ -25,20 +25,20 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
-/// Measurement actions in the tool row. Cutout changes an area already drawn;
-/// calibrating and checking set the page's scale instead.
-pub(super) const MEASURE_TOOLS: [MeasureTool; 8] = [
+/// Measurement and markup-editing actions in the tool row and command palette.
+pub(super) const MEASURE_TOOLS: [MeasureTool; 9] = [
     MeasureTool::Length,
     MeasureTool::Polylength,
     MeasureTool::Area,
     MeasureTool::Cutout,
+    MeasureTool::Split,
     MeasureTool::Count,
     MeasureTool::Angle,
     MeasureTool::Radius,
     MeasureTool::Diameter,
 ];
 
-/// Cutout edits an existing area; it is not a standalone tool to keep.
+/// Cutout and Split edit existing markups; neither is a tool to keep.
 pub(super) const SAVABLE_MEASURE_TOOLS: [MeasureTool; 7] = [
     MeasureTool::Length, MeasureTool::Polylength, MeasureTool::Area,
     MeasureTool::Count, MeasureTool::Angle, MeasureTool::Radius, MeasureTool::Diameter,

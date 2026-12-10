@@ -88,6 +88,7 @@ const ACTIONS: &[(&str, Exposure)] = &[
     ("Measure(Polylength)", Mapped("markups place with kind measure.polylength")),
     ("Measure(Area)", Mapped("markups place with kind measure.area, from points or vector_shapes")),
     ("Measure(Cutout)", Mapped("markups reshape add_cutout")),
+    ("Measure(Split)", NotExposed("Viewer-only open path; no split operation in the control API")),
     ("Measure(Count)", Mapped("markups place with kind measure.count; reshape add_marks")),
     ("Measure(Angle)", Mapped("markups place with kind measure.angle")),
     ("Measure(Radius)", Mapped("markups place with kind measure.radius")),

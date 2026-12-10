@@ -23,6 +23,7 @@
 //! - `affine`: turning and stretching markups
 //! - `hash`: the /KPDF /GeomHash
 //! - `outline`: a drawing's filled subpaths cleaned into simple polygons
+//! - `split`: partition markups with a finite open cutter
 //!
 //! PATH: crates/markup-model/src/lib.rs
 //! CONSUMED BY: the app (session, tools, measuring, saving), pdf-io, and
@@ -40,6 +41,7 @@ pub mod quantity;
 pub mod scale;
 pub mod snap;
 pub mod spatial;
+pub mod split;
 pub mod store;
 pub mod text;
 pub mod transform;

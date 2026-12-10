@@ -17,6 +17,7 @@ pub(super) enum Icon {
     Polylength,
     Area,
     Cutout,
+    Split,
     Count,
     Angle,
     Radius,
@@ -118,7 +119,7 @@ pub(super) fn paint(painter: &egui::Painter, box_: Rect, icon: Icon, ink: Color3
         Icon::Down => material!("expand_more"),
         Icon::Right => material!("chevron_right"),
         Icon::Palette => material!("palette"),
-        Icon::Signature | Icon::Radius | Icon::Diameter | Icon::Width(_) => None,
+        Icon::Signature | Icon::Radius | Icon::Diameter | Icon::Split | Icon::Width(_) => None,
     };
     if let Some((name, bytes)) = asset {
         let (destination, pixels) = raster_icon_rect(square, painter.ctx().pixels_per_point());
@@ -156,6 +157,12 @@ pub(super) fn paint(painter: &egui::Painter, box_: Rect, icon: Icon, ink: Color3
                 ((0.78, 0.97), (0.65, 0.91)),
             ] { line(a, b); }
             painter.circle_stroke(at(0.65, 0.70), side * 0.15, stroke);
+        }
+        Icon::Split => {
+            // A broken stroke crossed by the open cutting path.
+            line((0.12, 0.55), (0.34, 0.55));
+            line((0.66, 0.55), (0.88, 0.55));
+            line((0.27, 0.88), (0.73, 0.12));
         }
         Icon::Radius => {
             painter.circle_stroke(at(0.5, 0.5), side * 0.33, stroke);

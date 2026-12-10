@@ -13,7 +13,7 @@
 //! needs a pass over the whole file.
 //!
 //! PATH: src/app/scale.rs
-//! CONSUMED BY: the scale panel, measurement placement and the page viewer.
+//! CONSUMED BY: the scale panel, measurement and split tools, and the page viewer.
 
 use markup_model::scale::{self, CalibrationWarning, Sheet};
 use markup_model::units::{LengthUnit, Precision};
@@ -37,7 +37,7 @@ pub(super) enum MeasureRead {
     Failed(String),
 }
 
-/// What a calibration line is being drawn for.
+/// The measurement or markup-editing action in hand.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum MeasureTool {
     /// Set the page's scale from a known dimension.
@@ -56,6 +56,8 @@ pub(super) enum MeasureTool {
     Area,
     /// Cut a hole out of an area already measured.
     Cutout,
+    /// Divide markups crossed by an open path.
+    Split,
     /// Count things, a mark at a time.
     Count,
     /// Measure the angle between two arms.
@@ -814,7 +816,8 @@ impl App {
     /// click will catch.
     pub(super) fn paint_snap(&mut self, ui: &Ui) {
         self.snap = None;
-        if self.measure_tool.is_none() || self.curve_capture {
+        // A split should cross edges, not catch on a nearby vertex.
+        if matches!(self.measure_tool, None | Some(MeasureTool::Split)) || self.curve_capture {
             return;
         }
         // While dragging, the far end is what snaps; otherwise the pointer.

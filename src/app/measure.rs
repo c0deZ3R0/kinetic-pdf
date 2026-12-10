@@ -1,10 +1,11 @@
-//! Measurement and curve placement and rendering, shared with assistant markup proposals.
+//! Measurement, curve and split-path placement and rendering in the viewer.
 //! PATH: src/app/measure.rs
 //! CONSUMED BY: the viewer and app/control/markups.
 //!
 //! Clicks place anchors; Ctrl-drag bends incoming or closing edges opposite
 //! the drag. This also creates curved Line, Arrow and Pen strokes. Measurements
-//! show their value before the shape is finished. A
+//! show their value before the shape is finished. Split draws an open path
+//! without snapping or a quantity, then edits crossed markups together. A
 //! measurement is a markup in the session like any other change: it undoes,
 //! counts as unsaved work, and is written as a standard measurement
 //! annotation.
@@ -24,6 +25,7 @@ type Point = (f32, f32);
 pub(super) struct Preview {
     page: usize,
     kind: MarkupKind,
+    split: bool,
     points: Vec<Point>,
     geometry: Geometry,
 }
@@ -128,7 +130,7 @@ impl Placing {
             points.push(point);
         }
         let geometry = path_geometry(self.kind, &points, &controls, closing);
-        Preview { page: self.page, kind: self.kind, points, geometry }
+        Preview { page: self.page, kind: self.kind, split: false, points, geometry }
     }
 }
 
@@ -143,7 +145,7 @@ impl MeasureTool {
             MeasureTool::Angle => Some(MarkupKind::Angle),
             MeasureTool::Radius => Some(MarkupKind::Radius),
             MeasureTool::Diameter => Some(MarkupKind::Diameter),
-            MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify => None,
+            MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify | MeasureTool::Split => None,
         }
     }
 
@@ -153,6 +155,7 @@ impl MeasureTool {
             MeasureTool::Polylength => "Polylength",
             MeasureTool::Area => "Area",
             MeasureTool::Cutout => "Cutout",
+            MeasureTool::Split => "Split",
             MeasureTool::Count => "Count",
             MeasureTool::Angle => "Angle",
             MeasureTool::Radius => "Radius",
@@ -170,6 +173,7 @@ impl MeasureTool {
             MeasureTool::Polylength => icons::Icon::Polylength,
             MeasureTool::Area => icons::Icon::Area,
             MeasureTool::Cutout => icons::Icon::Cutout,
+            MeasureTool::Split => icons::Icon::Split,
             MeasureTool::Count => icons::Icon::Count,
             MeasureTool::Angle => icons::Icon::Angle,
             MeasureTool::Radius => icons::Icon::Radius,
@@ -185,6 +189,7 @@ impl MeasureTool {
             MeasureTool::Polylength => "Click along the run. Ctrl-drag from a new point to bend the incoming segment opposite the drag. Double-click or press Enter to finish; Ctrl+Z or Backspace takes back a point.",
             MeasureTool::Area => "Click around the area; Ctrl-drag a new point (or the first point to close) to bend the edge opposite the drag. Double-click or press Enter to finish.",
             MeasureTool::Cutout => "Click around a hole in a measured area. Ctrl-drag a new point or the first point to bend the edge opposite the drag.",
+            MeasureTool::Split => "Click a path across markups, without selecting them. Double-click or press Enter to split; Esc cancels, Backspace takes back a point.",
             MeasureTool::Count => "Click each thing you're counting. They go together as one count; Esc starts a new one.",
             MeasureTool::Angle => "Click along one arm, then the corner, then along the other.",
             MeasureTool::Radius => "Click the middle, then the edge.",
@@ -304,17 +309,7 @@ fn points_near(a: Point, b: Point, slack: f32) -> bool {
 impl App {
     /// The measurement tools in the tool row.
     pub(super) fn measure_buttons(&mut self, ui: &mut Ui) {
-        let tools = [
-            MeasureTool::Length,
-            MeasureTool::Polylength,
-            MeasureTool::Area,
-            MeasureTool::Cutout,
-            MeasureTool::Count,
-            MeasureTool::Angle,
-            MeasureTool::Radius,
-            MeasureTool::Diameter,
-        ];
-        for tool in tools {
+        for tool in super::tools::MEASURE_TOOLS {
             let on = self.measure_tool == Some(tool);
             // The name leads the hover text: a drawn measurement is not always
             // obvious from its picture alone.
@@ -338,6 +333,10 @@ impl App {
         self.text_tool = None;
         self.callout_placing = None;
         self.finish_text_edit();
+        if tool == Some(MeasureTool::Split) {
+            self.pick(&[]);
+            self.picked = Default::default();
+        }
         if tool.is_some() {
             self.tool = None;
             self.highlighter = false;
@@ -470,6 +469,58 @@ impl App {
         self.placing = Some(Placing::new(kind, page, point));
     }
 
+    /// Add an unsnapped anchor to an open split path. Starting on a different
+    /// page replaces the draft; a second click at the endpoint just finishes.
+    pub(super) fn split_click(&mut self, sheet: usize, pos: Pos2, double: bool) {
+        let Some(page) = self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet)) else { return };
+        let Some(at) = self.pdf_point(sheet, pos).filter(|&p| pdf_pt(p).is_finite()) else { return };
+        let slack = PICK_SLACK * self.points_per_screen(sheet);
+        match self.placing.as_mut() {
+            Some(placing) if placing.page == page => {
+                // Rapid clicks at different anchors still build the path.
+                if double && placing.repeats_at(at, slack) {
+                    self.finish_split();
+                } else if placing.points.last() != Some(&at) {
+                    placing.place(at, None);
+                }
+            }
+            _ => self.placing = Some(Placing::new(MarkupKind::Polylength, page, at)),
+        }
+        self.ctx.request_repaint();
+    }
+
+    fn finish_split(&mut self) {
+        if !self.placing.as_ref().is_some_and(|p| p.points.len() >= 2) { return; }
+        let Some(doc) = self.doc.as_mut() else { return };
+        if !doc.session.can_edit() { return; }
+        // Don't split just the newly placed markups while saved ones are
+        // still being read, or if reading them failed.
+        match &doc.measurements {
+            MeasureRead::Ready => {}
+            MeasureRead::Failed(_) => {
+                self.toast("Couldn't read this document's markups; Split was not applied.".to_owned());
+                return;
+            }
+            _ => {
+                self.toast("Wait for the document's markups to load, then finish the split.".to_owned());
+                return;
+            }
+        }
+        let placing = self.placing.take().unwrap();
+        let path: Vec<_> = placing.points.into_iter().map(pdf_pt).collect();
+        let summary = doc.session.split_page(placing.page as u32, &path);
+        let mut message = match summary.split {
+            0 => "No markups split.".to_owned(),
+            1 => "Split 1 markup.".to_owned(),
+            n => format!("Split {n} markups."),
+        };
+        if !summary.unsupported.is_empty() {
+            let kinds = summary.unsupported.into_iter().collect::<Vec<_>>().join(", ");
+            message.push_str(&format!(" Crossed but not supported: {kinds}."));
+        }
+        self.toast(message);
+    }
+
     /// A click on `page` while a measurement tool is in use.
     pub(super) fn measure_click(&mut self, sheet: usize, pos: Pos2, double: bool) {
         let Some(tool) = self.measure_tool else { return };
@@ -548,7 +599,11 @@ impl App {
     /// Keeps what's been placed, if it's enough to measure. A cutout goes
     /// into the area it was drawn in rather than becoming one of its own.
     pub(super) fn finish_measurement(&mut self) {
-        self.finish_measurement_with_closing(None);
+        if self.measure_tool == Some(MeasureTool::Split) {
+            self.finish_split();
+        } else {
+            self.finish_measurement_with_closing(None);
+        }
     }
 
     fn finish_measurement_with_closing(&mut self, closing: Option<Point>) {
@@ -822,9 +877,20 @@ impl App {
             let page = self.doc.as_ref()?.sheet_page(sheet)?;
             let points = rectangle_points(start, end)?;
             let geometry = geometry_of(MarkupKind::Area, &points);
-            return Some(Preview { page, kind: MarkupKind::Area, points, geometry });
+            return Some(Preview { page, kind: MarkupKind::Area, split: false, points, geometry });
         }
         let placing = self.placing.as_ref()?;
+        if self.measure_tool == Some(MeasureTool::Split) {
+            let next = self.doc.as_ref().and_then(|doc| doc.first_sheet_showing(placing.page)).and_then(|sheet| {
+                let pos = self.ctx.pointer_latest_pos()?;
+                self.page_rects.get(&sheet)?.contains(pos).then_some(())?;
+                let point = self.pdf_point(sheet, pos)?;
+                (pdf_pt(point).is_finite() && placing.points.last() != Some(&point)).then_some((point, None))
+            });
+            let mut preview = placing.preview(next);
+            preview.split = true;
+            return Some(preview);
+        }
         let drawing = curved_draw_kind(self.tool) == Some(placing.kind);
         let next = if let Some(press) = &placing.press {
             match press.control {
@@ -1044,7 +1110,17 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     let scale = crate::app::scale::page_scale(doc, page);
     let units = scale.map_or(Default::default(), |s| s.display);
     let precision = scale.map_or(Default::default(), |s| s.precision);
-    let Some(Preview { kind, points, geometry, .. }) = how.placing.filter(|preview| preview.page == page) else { return };
+    let Some(Preview { kind, points, geometry, split, .. }) = how.placing.filter(|preview| preview.page == page) else { return };
+    if *split {
+        let screen: Vec<_> = points.iter().map(|&point| at(pdf_pt(point))).collect();
+        if screen.len() >= 2 {
+            painter.extend(Shape::dashed_line(&screen, Stroke::new(2.0, ACCENT), 6.0, 4.0));
+        }
+        for point in screen {
+            painter.circle_filled(point, 3.0, ACCENT);
+        }
+        return;
+    }
     let outline = outline_of(geometry);
     let screen: Vec<Pos2> = outline.iter().copied().map(at).collect();
     let placed: Vec<Pos2> = points.iter().map(|&point| at(pdf_pt(point))).collect();
@@ -1683,6 +1759,8 @@ mod tests {
             self.app.doc.as_ref().unwrap().session.measures().iter().map(|(m, _)| (m.kind, m.geometry.clone())).collect()
         }
     }
+
+    mod split_gesture;
 
     #[test]
     fn ctrl_drag_length_down_and_right_bends_up_and_left_from_the_fixed_endpoint() {

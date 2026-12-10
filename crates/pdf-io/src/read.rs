@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use markup_model::hash::geom_hash_hex;
-use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, Style, WidthUnit};
+use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, RawValue, Style, WidthUnit};
 use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupGroupId, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
@@ -150,7 +150,15 @@ pub fn read(doc: &Document) -> Read {
     read.layers = layers;
     // Now every viewport is known, a markup whose /Measure is the one its page
     // would give it follows the page; hashes are checked against that scale.
+    let catalog = crate::layers::Catalog::of(doc);
     for m in &mut read.markups {
+        // Our own /OC is fully represented by `layer` and regenerated on write.
+        // Keep foreign optional-content relationships opaque instead.
+        if let Some(RawValue::Reference(n, g)) = m.extras.raw.get(b"OC".as_slice()) {
+            if catalog.as_ref().and_then(|c| c.groups().get(&m.layer)) == Some(&(*n, *g)) {
+                m.extras.raw.remove(b"OC".as_slice());
+            }
+        }
         settle(&read.scales, m);
     }
     read

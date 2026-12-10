@@ -6,7 +6,8 @@
 //! in the modern markup store without rewriting member geometry.
 //! Save plans are diffed against the saved state, including scale changes
 //! that affect measurement appearances, so undoing back to the saved state
-//! leaves nothing to save.
+//! leaves nothing to save. An open split path plans replacements on one page
+//! and applies them together as a batch.
 //!
 //! Each highlight and markup has a `uid` for as long as the document is open.
 //! A save moves annotations within the file, so their keys change; the session
@@ -23,9 +24,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use markup_model::{LayerId, LayerStack, MarkupGroupId, MarkupId, MarkupStore};
+use markup_model::split::{split_markup, SplitResult};
+use markup_model::{geom, LayerId, LayerStack, MarkupGroupId, MarkupId, MarkupStore, Pt};
 
-use crate::domain::{AnnotEdit, AnnotKey, Changes, DrawStyle, Erasure, Highlight, Markup, MeasureChanges, MeasureMarkup, NewHighlight, Rgb, ScaleChanges, ScaleStore};
+use crate::domain::{AnnotEdit, AnnotKey, Changes, DrawStyle, Erasure, Highlight, Markup, MeasureChanges, MeasureMarkup, NewHighlight, PdfBox, Rgb, ScaleChanges, ScaleStore};
 
 /// Undo steps kept. Older ones are forgotten.
 pub const HISTORY: usize = 1000;
@@ -49,6 +51,13 @@ impl HighlightEntry {
 pub struct MarkupEntry {
     pub uid: u64,
     pub markup: Markup,
+}
+
+/// The outcome of applying a split path to the editable markups on a page.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct SplitSummary {
+    pub(crate) split: usize,
+    pub(crate) unsupported: BTreeSet<&'static str>,
 }
 
 /// A change the user makes.
@@ -305,6 +314,43 @@ pub struct Session {
     /// Per-page invalidation of captured pixels, even if an erasure is undone
     /// before the next control request. Geometry anchors do not use this.
     erasure_versions: HashMap<usize, u64>,
+}
+
+/// The legacy stores aren't split, but can report crossed geometry. Treat a
+/// highlight band as filled, and use the actual outlines of editable drawings.
+fn path_hits(path: &[Pt], outline: &[Pt], closed: bool, filled: bool) -> bool {
+    path.windows(2).filter(|pair| pair[0] != pair[1]).any(|pair| {
+        let (a, b) = (pair[0], pair[1]);
+        let hits = |c, d| geom::segments_intersect(a, b, c, d);
+        outline.windows(2).any(|edge| hits(edge[0], edge[1]))
+            || (closed && outline.first().zip(outline.last()).is_some_and(|(&first, &last)| hits(first, last)))
+            || (filled && (geom::point_in_ring(a, outline) || geom::point_in_ring(b, outline)))
+    })
+}
+
+fn hits_highlight(path: &[Pt], q: &PdfBox) -> bool {
+    let outline = [Pt::new(q.left.into(), q.bottom.into()), Pt::new(q.right.into(), q.bottom.into()),
+        Pt::new(q.right.into(), q.top.into()), Pt::new(q.left.into(), q.top.into())];
+    !q.is_empty() && outline.iter().all(|p| p.is_finite()) && path_hits(path, &outline, true, true)
+}
+
+fn hits_legacy_drawing(path: &[Pt], markup: &Markup) -> bool {
+    use crate::domain::MarkupKind;
+    use crate::markup::{arrow_head, box_corners, oval_points};
+    let pt = |[x, y]: [f32; 2]| Pt::new(x.into(), y.into());
+    let (closed, outline): (_, Vec<_>) = match markup.kind {
+        MarkupKind::Rectangle => (true, box_corners(markup.kind, &markup.points).into_iter().flatten().map(pt).collect()),
+        MarkupKind::Ellipse => (true, box_corners(markup.kind, &markup.points).into_iter().flat_map(|c| oval_points(c, 64)).map(pt).collect()),
+        _ => (false, markup.points.iter().copied().map(pt).collect()),
+    };
+    if outline.len() < 2 || !outline.iter().all(|p| p.is_finite()) { return false; }
+    if path_hits(path, &outline, closed, closed && markup.style.fill.is_some()) { return true; }
+    if let (MarkupKind::Arrow, [from, to, ..]) = (markup.kind, markup.points.as_slice()) {
+        let [left, right] = arrow_head(*from, *to, markup.width);
+        let head = [pt(left), pt(*to), pt(right)];
+        return head.iter().all(|p| p.is_finite()) && path_hits(path, &head, false, false);
+    }
+    false
 }
 
 /// Where an annotation sorts: by page, then file position, new ones last.
@@ -750,6 +796,54 @@ impl Session {
     /// Ends a run of merged changes: the next one starts a step of its own.
     pub fn end_merge(&mut self) {
         self.merging = false;
+    }
+
+    /// Splits the visible, unlocked markups crossed by an open path in PDF
+    /// coordinates. Plan against the original store, then apply once so pieces
+    /// aren't split again and all replacements undo together.
+    pub(crate) fn split_page(&mut self, page: u32, path: &[Pt]) -> SplitSummary {
+        let mut summary = SplitSummary::default();
+        if !self.can_edit() || !path.iter().all(|p| p.is_finite()) || !path.windows(2).any(|pair| pair[0] != pair[1]) {
+            return summary;
+        }
+        let mut commands = Vec::new();
+        for (markup, _) in self.measures.iter().filter(|(m, _)| m.page == page && self.layers.is_editable(m)) {
+            match split_markup(markup, path) {
+                SplitResult::Miss => {}
+                // Keeping membership would make the pieces move together;
+                // dropping it would silently change the group. Let the user ungroup first.
+                SplitResult::Pieces(_) if markup.group_id.is_some() => {
+                    summary.unsupported.insert("Grouped markup (ungroup first)");
+                }
+                // Without a saved annotation name the writer cannot remove
+                // the source. Treat a would-be split as unsupported instead.
+                SplitResult::Pieces(_) if self.file_measures.get(&markup.id).is_some_and(|m| m.extras.missing_pdf_name) => {
+                    summary.unsupported.insert(markup.kind.label());
+                }
+                SplitResult::Unsupported => { summary.unsupported.insert(markup.kind.label()); }
+                SplitResult::Pieces(pieces) => {
+                    summary.split += 1;
+                    commands.push(Command::RemoveMeasure(markup.id));
+                    // AddMeasure would move each piece to the front. Keep the
+                    // source's stacking depth and the IDs assigned by split_markup.
+                    commands.extend(pieces.into_iter().map(|piece| Command::ChangeMeasure(Box::new(piece))));
+                }
+            }
+        }
+        if self.highlights.iter().any(|e| e.hl.page == page as usize && e.hl.quads.iter().any(|q| hits_highlight(path, q))) {
+            summary.unsupported.insert("Highlight");
+        }
+        // Saved legacy drawings have only appearance bounds, and the editor
+        // cannot change their shape. Only report editable ones with geometry.
+        for entry in self.markups.iter().filter(|e| e.markup.page == page as usize && !self.file.contains_key(&e.uid)) {
+            if hits_legacy_drawing(path, &entry.markup) {
+                summary.unsupported.insert(entry.markup.kind.label());
+            }
+        }
+        if !commands.is_empty() {
+            self.apply(Command::Batch(commands));
+        }
+        summary
     }
 
     /// Applies a command, and gives the uids of anything it added.
@@ -2098,6 +2192,117 @@ mod tests {
         assert!(s.group_command(&[a, c]).is_none());
         assert!(s.rename_group_command(a, "Read-only").is_none());
         assert_eq!(s.group_members(a), expected);
+    }
+
+    #[test]
+    fn split_replaces_all_crossed_sources_in_one_step_at_their_stacking_depth() {
+        let mut s = Session::default();
+        let mut back = measure(5.0);
+        back.extras.z = 0.0;
+        let mut first = measure(30.0);
+        first.extras.z = 1.0;
+        first.extras.foreign_nm = Some("saved-line".into());
+        first.meta.label = "First run".into();
+        let mut second = measure(40.0);
+        second.extras.z = 2.0;
+        second.meta.label = "Second run".into();
+        let mut front = measure(6.0);
+        front.extras.z = 3.0;
+        let originals = vec![back.clone(), first.clone(), second.clone(), front.clone()];
+        s.load_measures(originals.clone());
+        let stack = |s: &Session| s.measures().stacked(0, s.layers()).into_iter().cloned().collect::<Vec<_>>();
+        assert_eq!(stack(&s), originals);
+
+        let cut = [Pt::new(10.0, -10.0), Pt::new(10.0, 10.0)];
+        assert_eq!(s.split_page(0, &cut), SplitSummary { split: 2, unsupported: BTreeSet::new() });
+        assert!(s.is_dirty());
+        let pieces = stack(&s);
+        assert_eq!(pieces.len(), 6);
+        assert_eq!((&pieces[0], &pieces[5]), (&back, &front));
+        for (parts, original) in [(&pieces[1..3], &first), (&pieces[3..5], &second)] {
+            for piece in parts {
+                assert!(originals.iter().all(|old| old.id != piece.id));
+                assert_eq!((&piece.meta, piece.extras.z), (&original.meta, original.extras.z));
+                assert!(piece.extras.foreign_nm.is_none());
+            }
+            assert_ne!(parts[0].id, parts[1].id);
+        }
+        let changes = s.begin_save("me".into()).unwrap();
+        assert_eq!(changes.measures.written.len(), 4);
+        assert_eq!(changes.measures.removed.len(), 2);
+        assert!(changes.measures.removed.contains(&(0, "saved-line".into())));
+        s.save_failed();
+        assert!(s.undo());
+        assert!(!s.is_dirty() && !s.can_undo());
+        assert_eq!(stack(&s), originals);
+        assert!(s.redo());
+        assert_eq!(stack(&s), pieces, "redo reuses the same piece IDs");
+    }
+
+    #[test]
+    fn split_no_op_keeps_redo_and_reports_only_crossed_eligible_markups() {
+        let mut s = Session::default();
+        let mut layers = LayerStack::default();
+        let hidden = layers.add("Hidden");
+        layers.set_visible(hidden, false);
+        let locked_folder = layers.add("Locked folder");
+        let locked = layers.add_in(Some(locked_folder), "Visible child");
+        layers.set_locked(locked_folder, true);
+        s.load_layers(layers);
+        let mut other_page = measure(20.0);
+        other_page.page = 1;
+        let mut hidden_arrow = measure(20.0);
+        hidden_arrow.kind = markup_model::MarkupKind::Arrow;
+        hidden_arrow.layer = hidden;
+        let mut locked_line = measure(20.0);
+        locked_line.layer = locked;
+        let mut unnamed = measure(20.0);
+        unnamed.extras.missing_pdf_name = true;
+        let mut angle = measure(20.0);
+        angle.kind = markup_model::MarkupKind::Angle;
+        angle.geometry = markup_model::Geometry::Polyline { pts: vec![Pt::new(0.0, 0.0), Pt::new(20.0, 0.0), Pt::new(20.0, 5.0)] };
+        let mut grouped = measure(20.0);
+        grouped.group_id = Some(MarkupGroupId::new());
+        let originals = vec![other_page, hidden_arrow, locked_line, unnamed, angle, grouped];
+        s.load_measures(originals.clone());
+        s.apply(Command::AddMeasure(Box::new(measure(20.0))));
+        assert!(s.undo());
+        assert!(!s.is_dirty() && !s.can_undo() && s.can_redo());
+        let revision = s.revision;
+
+        let cut = [Pt::new(10.0, -10.0), Pt::new(10.0, 10.0)];
+        s.block_editing(true);
+        assert_eq!(s.split_page(0, &cut), SplitSummary::default());
+        s.block_editing(false);
+        assert_eq!(s.split_page(0, &cut[..1]), SplitSummary::default());
+        assert_eq!(s.split_page(0, &[Pt::new(-10.0, -10.0), Pt::new(-10.0, 10.0)]), SplitSummary::default());
+        assert_eq!(s.split_page(0, &cut), SplitSummary { split: 0, unsupported: BTreeSet::from(["Angle", "Grouped markup (ungroup first)", "Length"]) });
+        assert_eq!(s.revision, revision);
+        assert!(!s.is_dirty() && !s.can_undo() && s.can_redo());
+        for original in &originals {
+            assert_eq!(s.measures().get(original.id), Some(original));
+        }
+        assert!(s.redo());
+    }
+
+    #[test]
+    fn split_reports_highlight_bands_and_editable_legacy_drawings_without_changing_them() {
+        let mut s = Session::default();
+        let mut band = highlight(0, Some(0), "text");
+        band.quads = vec![PdfBox { left: 1.0, bottom: 3.0, right: 5.0, top: 5.0 }];
+        let stored = markup(0, Some(1), false);
+        s.load(vec![band], vec![stored.clone()]);
+        let drawing = markup(0, None, true);
+        let uid = s.apply(Command::AddMarkup(drawing.clone()))[0];
+        let revision = s.revision;
+        let cut = [Pt::new(3.0, 0.0), Pt::new(3.0, 7.0)];
+        assert_eq!(s.split_page(0, &cut), SplitSummary { split: 0, unsupported: BTreeSet::from(["Highlight", "Rectangle"]) });
+        assert_eq!(s.highlights().len(), 1);
+        assert_eq!(s.markup(uid).unwrap().markup, drawing);
+        assert_eq!(s.revision, revision);
+        assert!(s.undo(), "the last step is still adding the legacy drawing");
+        assert!(!s.is_dirty() && !s.can_undo() && s.can_redo());
+        assert_eq!(s.split_page(0, &cut).unsupported, BTreeSet::from(["Highlight"]), "a saved legacy drawing cannot be reshaped");
     }
 
     #[test]
