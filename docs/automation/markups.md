@@ -5,6 +5,8 @@ highlights, and drawings held the older way. Both take
 `{"target": …, "request": {"operation": …}}`.
 
 - **`kinetic_read_markups`** (read-only): `list` and `quantities`.
+- **Live appearance:** `kinetic_read_markups` → `properties` reads the open session, including unsaved edits. Pass `ids` (1–16) or omit it to inspect the current selection. Ordinary `list` stays compact. Each reply item has an edit-shaped `values` object, `supported_fields` for that item, and `writable` for those properties (document-wide edit guards still apply). Mixed paragraph alignment is listed under `mixed_fields`, never guessed. Optional `fields` projects just the requested paths. Empty fill is `null`; stroke and fill colours are RGB fractions, and their independent opacities are 0–1. Area depth uses metres and slope uses degrees; 0 clears either. Clip artwork has no restylable stroke/fill. Imported file-held drawings can be inspected even where restyling is unavailable.
+- **Match a swatch:** pass `{"operation":"copy_properties","source":"<area id>","ids":["<rectangle id>"],"fields":["settings.style.stroke","settings.style.opacity","settings.style.fill","settings.style.fill_opacity"]}` to `kinetic_markups` with the current target. All destinations are checked before one undoable edit. No clipboard, preset, geometry replacement or save. This is a one-time copy, not a live link.
 - **`kinetic_markups`** (writes): `place`, `replace`, `edit`, `reshape`, `delete`, `select`, `copy`,
   `export_csv`, `preview`, `commit`, `discard`.
 

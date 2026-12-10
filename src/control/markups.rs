@@ -71,6 +71,12 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// Read live edit-shaped properties for 1–16 ids, or the current selection if ids is omitted.
+    /// Optional fields are edit paths, e.g. settings.style.fill, settings.style.fill_opacity,
+    /// settings.text.align, depth_m, slope_degrees. Unsupported explicit fields are rejected.
+    Properties { ids: Option<Vec<String>>, #[serde(default)] fields: Vec<String> },
+    /// Apply only the named live properties from one source to 1–200 other ids as one undo step.
+    CopyProperties { source: String, ids: Vec<String>, fields: Vec<String>, #[serde(default)] validate_only: bool },
     /// Place up to 200 items (20,000 vertices in all) as one undoable edit. Every
     /// item is checked first; if any fails, nothing is placed and the error lists
     /// each failure. With `validate_only`, report per-item results and change nothing.
@@ -138,9 +144,9 @@ impl Request {
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
+            Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
-            Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
+            Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
 
@@ -162,6 +168,17 @@ impl Request {
             _ => self.mutates(),
         }
     }
+}
+
+/// Live item values use the edit payload's field names, nesting and units.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LiveProperties {
+    pub id: String,
+    pub values: serde_json::Value,
+    pub supported_fields: Vec<String>,
+    pub writable: bool,
+    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    pub mixed_fields: Vec<String>,
 }
 
 /// A saved preset, by the group and name `list_tools` or `save_preset` gives.
@@ -534,6 +551,7 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    Properties { items: Vec<LiveProperties> },
     Listed {
         items: Vec<Item>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

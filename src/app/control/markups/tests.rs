@@ -564,6 +564,29 @@ fn edit(id: &str) -> Edit {
 }
 
 #[test]
+fn selective_copy_checks_every_destination_and_preserves_unrelated_markup_fields() {
+    let mut app = setup();
+    let ids = place(&mut app, vec![item("measure.area",1,square(70.,70.,30.)),
+        item("draw.rectangle",1,points(&[[160.,100.],[210.,150.]])),
+        item("draw.rectangle",1,points(&[[220.,100.],[270.,150.]])),
+        item("measure.length",1,points(&[[300.,100.],[360.,100.]]))]);
+    let settings=serde_json::json!({"style":{"fill":null,"fill_opacity":0.625}});
+    run(&mut app,Request::Edit{items:vec![Edit{settings:Some(settings),..edit(&ids[0])}],validate_only:false}).unwrap();
+    let clone_rows=|app:&App| ids.iter().map(|id| measure(app,id).clone()).collect::<Vec<_>>();
+    let before=clone_rows(&app);
+    let copy=|dest:&[String],dry| Request::CopyProperties{source:ids[0].clone(),ids:dest.to_vec(),fields:vec!["settings.style.fill".into(),"settings.style.fill_opacity".into()],validate_only:dry};
+    assert!(run(&mut app,copy(&ids[1..],false)).is_err()); // last destination is a line
+    run(&mut app,copy(&ids[1..3],true)).unwrap(); assert_eq!(before,clone_rows(&app));
+    run(&mut app,copy(&ids[1..3],false)).unwrap();
+    let mut expected=before.clone();
+    for m in &mut expected[1..3] {m.style.fill=None; m.style.fill_opacity=0.625;}
+    assert_eq!(expected,clone_rows(&app)); undo(&mut app); assert_eq!(before,clone_rows(&app));
+    run(&mut app,Request::Select{ids:vec![ids[0].clone()],reveal:false}).unwrap();
+    let Reply::Properties{items}=run(&mut app,Request::Properties{ids:None,fields:vec!["settings.style.fill".into()]}).unwrap() else {panic!()};
+    assert_eq!(items.len(),1); assert_eq!(items[0].id,ids[0]); assert_eq!(items[0].values,serde_json::json!({"settings":{"style":{"fill":null}}}));
+}
+
+#[test]
 fn edits_change_columns_depth_slope_layer_and_preset_as_one_step() {
     let mut app = setup();
     let ids = place(&mut app, vec![item("measure.area", 1, square(100.0, 100.0, 50.0)), item("measure.length", 1, points(&[[60.0, 60.0], [160.0, 60.0]]))]);

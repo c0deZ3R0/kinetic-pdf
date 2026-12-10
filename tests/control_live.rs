@@ -351,6 +351,34 @@ fn image_result(value: &serde_json::Value) -> (u64, RenderRead, Vec<u8>) {
     (op.id, render, pixels)
 }
 
+/// An unsaved area is the swatch source, never a preset. Exercise the host-facing contract.
+fn verify_legend_properties(live: &mut Live) {
+    use serde_json::json;
+    let placement = |kind, label, points: Vec<[i32;2]>| json!({"kind":kind,"page":1,"label":label,"anchor":{"space":"pdf_points","points":points}});
+    let placed = tool(live,"kinetic_markups",json!({"operation":"place","items":[
+        placement("measure.area","Source",vec![[100,100],[200,100],[200,200]]),
+        placement("draw.rectangle","Swatch",vec![[300,300],[350,340]])]}));
+    let ids = placed["data"]["value"]["ids"].as_array().unwrap();
+    let read = |l:&mut Live| tool(l,"kinetic_read_markups",json!({"operation":"properties","ids":ids}))["data"]["value"]["items"].clone();
+    let before=read(live);
+    let style=json!({"stroke":[0.25,0.5,0.75],"opacity":0.5,"fill":[0.125,0.25,1.0],"fill_opacity":0.375});
+    tool(live,"kinetic_markups",json!({"operation":"edit","items":[{"id":ids[0],"settings":{"style":style}}]}));
+    let edited=read(live);
+    let fields=["settings.style.stroke","settings.style.opacity","settings.style.fill","settings.style.fill_opacity"];
+    tool(live,"kinetic_markups",json!({"operation":"copy_properties","source":ids[0],"ids":[ids[1]],"fields":fields}));
+    let after=read(live);
+    assert_eq!(after[0],edited[0]);
+    let mut expected=before[1].clone();
+    for (key,value) in style.as_object().unwrap() {
+        assert_eq!(&edited[0]["values"]["settings"]["style"][key],value);
+        expected["values"]["settings"]["style"][key]=value.clone();
+    }
+    assert_eq!(after[1],expected);
+    live.call(Command::Invoke{action:Action::Undo},true); assert_eq!(read(live),edited);
+    live.call(Command::Invoke{action:Action::Undo},true);
+    live.call(Command::Invoke{action:Action::Undo},true);
+}
+
 fn render_and_preview_over_http(live: &mut Live) {
     let page = 1;
     let region = PdfRect { left: 330., bottom: 450., right: 450., top: 540. };
@@ -647,6 +675,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert_eq!(live.app.control_state().current_page, 2);
     live.call(Command::GoToPage { page: 1 }, true);
     positions_round_trip_into_highlights(&mut live);
+    verify_legend_properties(&mut live);
     render_and_preview_over_http(&mut live);
     preset_workflow(&mut live);
     // An invalid second item leaves the first unapplied. A valid two-sheet edit

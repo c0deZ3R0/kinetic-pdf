@@ -57,7 +57,20 @@ fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
     }
     let settings = super::super::tools::patched_settings(ToolSettings::of_markup(m), patch.clone())?;
     let mut restyled = m.clone();
-    settings.apply(&mut restyled);
+    if patch.get("defaults").is_some() {
+        settings.apply(&mut restyled);
+    } else {
+        // An appearance-only edit must not normalize unrelated metadata, clear an
+        // ellipse fill, or restyle rich text just because a border was copied.
+        if patch.get("style").is_some() { restyled.style = settings.style.clone(); }
+        if patch.get("text").is_some() {
+            if let Some(text) = &m.extras.text {
+                let mut updated = settings.text.apply(text);
+                if patch.pointer("/text/align").is_some() { updated = updated.aligned(settings.text.align); }
+                restyled.extras.text = Some(updated);
+            }
+        }
+    }
     Ok(restyled)
 }
 

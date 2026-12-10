@@ -16,6 +16,7 @@ mod manage;
 mod older;
 mod place;
 mod preview;
+mod properties;
 mod table;
 mod trace;
 #[cfg(test)]
@@ -129,6 +130,8 @@ impl App {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
+            R::Properties { ids, fields } => self.markup_properties(ids, &fields)?,
+            R::CopyProperties { source, ids, fields, validate_only } => self.copy_properties(&source, ids, &fields, validate_only)?,
             R::Place { items, validate_only } => self.place_markups(items, validate_only)?,
             R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(ids), validate_only)?,
             R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
