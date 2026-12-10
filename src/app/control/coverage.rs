@@ -19,9 +19,7 @@ enum Exposure {
     Mapped(&'static str),
     /// Deliberately not offered to assistants, and why.
     NotExposed(&'static str),
-    /// Not offered yet: the plan section that will cover it. No row is planned
-    /// today; the variant stays for the next feature that cannot be exposed at once.
-    #[allow(dead_code)]
+    /// Not offered yet: the plan section for its control surface.
     Planned(&'static str),
 }
 
@@ -112,6 +110,9 @@ const SESSION_COMMANDS: &[(&str, Exposure)] = &[
     ("AddMeasure", Mapped("markups place, commit; pins place")),
     ("ChangeMeasure", Mapped("markups edit, reshape; layers delete refiles")),
     ("RemoveMeasure", Mapped("markups delete")),
+    ("GroupMarkups", Planned("§3.1 Markups: group editable same-page IDs")),
+    ("UngroupMarkups", Planned("§3.1 Markups: dissolve groups by member ID")),
+    ("RenameGroup", Planned("§3.1 Markups: rename a group by member ID")),
     ("Batch", Mapped("every bulk write, as one undo step")),
     ("MoveMarkup", Mapped("markups reshape move on a drawing this session made")),
     ("Reshape", Mapped("markups reshape replace on a drawing this session made")),

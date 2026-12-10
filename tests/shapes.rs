@@ -1,6 +1,9 @@
 //! Shapes from the drawing tools through the worker: saved as the annotations
 //! other programs write for them, read back as the same shapes on their
-//! layers, and not listed a second time as markups drawn the older way.
+//! layers and in their named groups, and not listed a second time as legacy drawings.
+//!
+//! PATH: tests/shapes.rs
+//! CONSUMED BY: Cargo integration tests for the PDF worker.
 //!
 //! One test to a file: the worker is the only thing in a test process that
 //! may load pdfium, and it loads it once. See tests/common/mod.rs.
@@ -84,13 +87,16 @@ fn shapes_are_saved_read_back_on_their_layers_and_not_listed_twice() {
         shape.layer = marks;
         session.apply(Command::AddMeasure(Box::new(shape)));
     }
+    session.apply(session.group_command(&ids[..2]).expect("box and ellipse can form a group"));
+    session.apply(session.rename_group_command(ids[1], "Plant room").unwrap());
     let older = save(&tx, &rx, 1, &mut session);
     assert_eq!(older, 0, "none of ours read back as a shape of the older kind");
     assert!(!session.is_dirty());
 
-    let back = read(&tx, &rx, 1);
+    open(&tx, &rx, 2, &path);
+    let back = read(&tx, &rx, 2);
     assert_eq!(back.markups.len(), 5);
-    for id in ids {
+    for &id in &ids {
         let shape = back.markups.iter().find(|m| m.id == id).expect("saved");
         assert_eq!(shape.layer, marks);
         assert!(!shape.extras.changed_externally);
@@ -98,7 +104,22 @@ fn shapes_are_saved_read_back_on_their_layers_and_not_listed_twice() {
     assert!(back.layers.get(marks).is_some_and(|l| l.name == "Markup"));
     assert_ne!(marks, LayerId::DEFAULT);
 
-    open(&tx, &rx, 2, &path);
+    let mut reopened = Session::default();
+    reopened.load_layers(back.layers);
+    reopened.load_measures(back.markups);
+    let mut expected = ids[..2].to_vec();
+    expected.sort_unstable();
+    for &id in &ids[..2] {
+        assert_eq!(reopened.group_members(id), expected);
+        assert_eq!(reopened.measures().get(id).unwrap().group_name, "Plant room");
+    }
+    assert!(reopened.group_members(ids[2]).is_empty());
+    reopened.apply(reopened.ungroup_command(&ids[..2]).expect("saved group is editable"));
+    assert_eq!(save(&tx, &rx, 2, &mut reopened), 0);
+    open(&tx, &rx, 3, &path);
+    let back = read(&tx, &rx, 3);
+    assert_eq!(back.markups.len(), ids.len());
+    assert!(back.markups.iter().all(|m| m.group_id.is_none() && m.group_name.is_empty()));
     drop(tx);
     let _ = std::fs::remove_dir_all(dir);
 }

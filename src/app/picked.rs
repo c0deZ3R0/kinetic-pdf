@@ -1,22 +1,13 @@
-//! What is picked out: the one thing `active` or `active_measure` holds, as
-//! the page has always had it, and any others picked out with it in the
-//! quantities table.
+//! Picked - Selection and Select-tool gestures.
 //!
-//! The page picks out one thing at a time and knows nothing of the rest. They
-//! are kept beside the one they were picked out with, and only for as long as
-//! that is still the one picked out: when the page picks something else, or
-//! nothing, they go with it, so nothing that sets `active` has to know about
-//! them.
-//!
-//! The Select tool picks several out on the page itself, through the same
-//! `pick`. A click picks out what is under it; Ctrl-click adds it, or takes it
-//! back out. A drag across bare page draws a box: dragged rightwards it picks
-//! out only what lies wholly inside, dragged leftwards everything it touches,
-//! and with Ctrl held it adds to what was picked out before. Whatever is
-//! picked out is deleted and moved together, as one step to undo.
+//! Expands modern markup groups at selection boundaries and rejects protected
+//! groups as a unit. The shared Select hit test gives real markups priority
+//! over the outer frame's empty interior.
 //!
 //! PATH: src/app/picked.rs
-//! CONSUMED BY: the page viewer, Select tool and Quantities panel.
+//! CONSUMED BY: Page viewer, quantities table, selection commands.
+
+use std::collections::HashSet;
 
 use markup_model::markup::Geometry;
 use markup_model::Hit;
@@ -34,7 +25,41 @@ pub(super) struct Picked {
     anchor: Option<RowId>,
 }
 
+/// `None` means the row or any member is unavailable; an empty list means
+/// the row is editable and ungrouped.
+pub(super) fn editable_group(session: &Session, id: MarkupId) -> Option<Vec<MarkupId>> {
+    let editable = |id| session.measures().get(id).is_some_and(|m| session.layers().is_editable(m));
+    if !editable(id) { return None; }
+    let members = session.group_members(id);
+    members.iter().copied().all(editable).then_some(members)
+}
+
 impl App {
+    /// Normalizes both explicit picks and legacy callers that set the primary
+    /// row directly. The requested member comes first, followed by its peers.
+    fn expand_picked(&self, ids: impl IntoIterator<Item = RowId>) -> Vec<RowId> {
+        let Some(doc) = self.doc.as_ref() else { return Vec::new() };
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for row in ids {
+            match row {
+                RowId::Measure(id) => {
+                    if !seen.insert(id) { continue; }
+                    let Some(members) = editable_group(&doc.session, id) else { continue };
+                    rows.push(row);
+                    rows.extend(members.into_iter().filter(|id| seen.insert(*id)).map(RowId::Measure));
+                }
+                _ if !rows.contains(&row) && self.row_exists(row) => rows.push(row),
+                _ => {}
+            }
+        }
+        rows
+    }
+
+    pub(super) fn is_grouped_markup(&self, id: MarkupId) -> bool {
+        self.doc.as_ref().and_then(|doc| doc.session.measures().get(id)).is_some_and(|m| m.group_id.is_some())
+    }
+
     /// What the page has picked out, as rows of the table: a measurement, or
     /// a note or a drawing, or once in a while one of each.
     fn page_picked(&self) -> Vec<RowId> {
@@ -49,15 +74,9 @@ impl App {
 
     /// Everything picked out, the one the page has first.
     pub(super) fn picked_rows(&self) -> Vec<RowId> {
-        let mut rows = self.page_picked();
-        if rows.first().is_some() && rows.first() == self.picked.with.as_ref() {
-            for &id in &self.picked.rest {
-                if !rows.contains(&id) && self.row_exists(id) {
-                    rows.push(id);
-                }
-            }
-        }
-        rows
+        let rows = self.page_picked();
+        let rest = if rows.first().is_some() && rows.first() == self.picked.with.as_ref() { &self.picked.rest[..] } else { &[] };
+        self.expand_picked(rows.into_iter().chain(rest.iter().copied()))
     }
 
     /// Lets the rest go once the page has picked out something else. Once a
@@ -74,6 +93,20 @@ impl App {
             self.picked.with = None;
             self.picked.rest.clear();
         }
+        if let Some(id) = self.active_measure {
+            match self.doc.as_ref().and_then(|doc| editable_group(&doc.session, id)) {
+                None => {
+                    let rows = self.picked_rows();
+                    self.pick(&rows);
+                }
+                Some(members) if !members.is_empty() => self.active_vertex = None,
+                _ => {}
+            }
+        }
+        if !self.picked.rest.is_empty() {
+            let primary = self.page_picked();
+            self.picked.rest = self.picked_rows().into_iter().filter(|row| !primary.contains(row)).collect();
+        }
     }
 
     fn row_exists(&self, id: RowId) -> bool {
@@ -85,22 +118,10 @@ impl App {
         }
     }
 
-    /// Picks out these and nothing else, the first on the page, without
-    /// moving the page to them.
+    /// Picks these rows and their editable groups, without scrolling to them.
     pub(super) fn pick(&mut self, ids: &[RowId]) {
         self.pins.selected = None;
-        // Nothing on a layer that is hidden or locked can be picked out, by
-        // whatever way in: the page, the table, a paste.
-        let session = self.doc.as_ref().map(|d| &d.session);
-        let ids: Vec<RowId> = ids
-            .iter()
-            .copied()
-            .filter(|row| match (row, session) {
-                (RowId::Measure(id), Some(s)) => s.measures().get(*id).is_none_or(|m| s.layers().is_editable(m)),
-                _ => true,
-            })
-            .collect();
-        let ids = ids.as_slice();
+        let ids = self.expand_picked(ids.iter().copied());
         self.active = None;
         self.active_measure = None;
         self.active_vertex = None;
@@ -113,8 +134,8 @@ impl App {
         self.picked.rest = ids.iter().skip(1).copied().collect();
     }
 
-    /// A plain click on a row: that row alone, and where a Shift-click will
-    /// pick out from.
+    /// A plain table click drops the old extras and sets the range anchor.
+    /// The reveal caller sets the new primary row.
     pub(super) fn pick_only(&mut self, id: RowId) {
         self.picked.with = None;
         self.picked.rest.clear();
@@ -124,11 +145,13 @@ impl App {
     /// Ctrl-click on a row: in with the rest if it wasn't, out if it was.
     pub(super) fn pick_toggle(&mut self, id: RowId) {
         let mut ids = self.picked_rows();
-        match ids.iter().position(|&picked| picked == id) {
-            Some(at) => {
-                ids.remove(at);
-            }
-            None => ids.push(id),
+        if ids.contains(&id) {
+            let unit = self.expand_picked([id]);
+            ids.retain(|row| !unit.contains(row));
+        } else if self.expand_picked([id]).is_empty() {
+            return;
+        } else {
+            ids.push(id);
         }
         self.pick(&ids);
         self.picked.anchor = Some(id);
@@ -307,12 +330,24 @@ pub(super) fn highlight_outlines(h: &Highlight) -> Vec<Outline> {
 /// them.
 pub(super) fn picks_in_box(doc: &Doc, page: usize, b: &PdfBox, rule: BoxRule) -> Vec<RowId> {
     let session = &doc.session;
-    let measured = session
-        .measures()
-        .iter()
-        .filter(|(m, _)| m.page as usize == page && session.layers().is_editable(m))
-        .filter(|(m, _)| caught(&measurement_outlines(&m.geometry), b, rule))
-        .map(|(m, _)| RowId::Measure(m.id));
+    let mut measured = Vec::new();
+    let mut seen = HashSet::new();
+    let hits = |geometry: &Geometry| caught(&measurement_outlines(geometry), b, rule);
+    for (m, _) in session.measures().iter() {
+        if m.page as usize != page || seen.contains(&m.id) || !session.layers().is_editable(m) || !hits(&m.geometry) {
+            continue;
+        }
+        let Some(members) = editable_group(session, m.id) else { continue };
+        seen.insert(m.id);
+        seen.extend(members.iter().copied());
+        // A crossing box can catch any part of the group; a window must
+        // contain every member.
+        if rule == BoxRule::Inside && !members.iter().all(|&id| session.measures().get(id).is_some_and(|m| hits(&m.geometry))) {
+            continue;
+        }
+        measured.push(RowId::Measure(m.id));
+        measured.extend(members.into_iter().filter(|&id| id != m.id).map(RowId::Measure));
+    }
     let drawn = session
         .markups()
         .iter()
@@ -323,31 +358,58 @@ pub(super) fn picks_in_box(doc: &Doc, page: usize, b: &PdfBox, rule: BoxRule) ->
         .iter()
         .filter(|e| e.hl.page == page && caught(&highlight_outlines(&e.hl), b, rule))
         .map(|e| RowId::Note(e.uid));
-    measured.chain(drawn).chain(highlighted).collect()
+    measured.into_iter().chain(drawn).chain(highlighted).collect()
 }
 
 /* ------------------------------------------------------------------ *
  * The Select tool
  * ------------------------------------------------------------------ */
 
-impl App {
-    /// What a press at `pos` on sheet `sheet` lands on: a measurement first,
-    /// since its corners and edges are what the Select tool takes hold of,
-    /// then something drawn -- the smallest, so one inside another can be
-    /// picked -- then a highlight, the one on top.
-    pub(super) fn pick_at(&self, sheet: usize, pos: Pos2) -> Option<RowId> {
-        if let Some((id, _)) = self.measurement_at(sheet, pos) {
-            return Some(RowId::Measure(id));
+#[derive(Clone, Copy)]
+pub(super) enum SelectHit {
+    Tip(MarkupId),
+    Measure(MarkupId, Hit),
+    Drawing(u64),
+    Note(u64),
+    GroupBody(RowId),
+}
+
+impl SelectHit {
+    pub(super) fn row(self) -> RowId {
+        match self {
+            Self::Tip(id) | Self::Measure(id, _) => RowId::Measure(id),
+            Self::Drawing(uid) => RowId::Drawing(uid),
+            Self::Note(uid) => RowId::Note(uid),
+            Self::GroupBody(row) => row,
         }
+    }
+}
+
+/// Real markup hits beat empty space inside the selected group frame.
+pub(super) fn select_hit(doc: &Doc, page: usize, rect: Rect, point: (f32, f32), per_screen: f32, group: Option<&reshape::Selection>) -> Option<SelectHit> {
+    let slack = measure::PICK_SLACK * per_screen;
+    text::tip_at(doc, page, point, (measure::PICK_SLACK + 3.0) * per_screen).map(SelectHit::Tip)
+        .or_else(|| select_markup_hit(doc, page, rect, point, slack))
+        .or_else(|| group.filter(|s| s.page == page)?.group_body_at(point, slack).map(SelectHit::GroupBody))
+}
+
+fn select_markup_hit(doc: &Doc, page: usize, rect: Rect, point: (f32, f32), slack: f32) -> Option<SelectHit> {
+    if let Some((id, hit)) = measure::measurement_at_in(doc, page, point, slack) { return Some(SelectHit::Measure(id, hit)); }
+    if let Some(uid) = markup_at(doc, page, rect, point) { return Some(SelectHit::Drawing(uid)); }
+    let (x, y) = point;
+    doc.session.highlights().iter().rev().find(|e| e.hl.page == page && e.hl.quads.iter().any(|q| q.contains(x, y)))
+        .map(|note| SelectHit::Note(note.uid))
+}
+
+impl App {
+    pub(super) fn select_at(&self, sheet: usize, pos: Pos2) -> Option<SelectHit> {
         let doc = self.doc.as_ref()?;
         let page = doc.sheet_page(sheet)?;
         let rect = *self.page_rects.get(&sheet)?;
-        let (x, y) = self.pdf_point(sheet, pos)?;
-        if let Some(uid) = markup_at(doc, page, rect, (x, y)) {
-            return Some(RowId::Drawing(uid));
-        }
-        let highlights = doc.session.highlights().iter().rev();
-        highlights.filter(|e| e.hl.page == page && e.hl.quads.iter().any(|q| q.contains(x, y))).map(|e| RowId::Note(e.uid)).next()
+        let point = self.pdf_point(sheet, pos)?;
+        self.callout_tip_at(sheet, pos).map(SelectHit::Tip)
+            .or_else(|| select_markup_hit(doc, page, rect, point, measure::PICK_SLACK * self.points_per_screen(sheet)))
+            .or_else(|| self.picked_group_body_at(sheet, pos).map(SelectHit::GroupBody))
     }
 
     /// Where a point in the user space of the page sheet `sheet` shows is on
@@ -374,13 +436,14 @@ impl App {
         if ctrl {
             return;
         }
-        if let Some(id) = self.callout_tip_at(sheet, pos) {
-            return self.pick(&[RowId::Measure(id)]);
+        let hit = self.select_at(sheet, pos);
+        if let Some(SelectHit::Tip(id)) = hit {
+            if !self.is_grouped_markup(id) { return self.pick(&[RowId::Measure(id)]); }
         }
-        let hit = self.pick_at(sheet, pos);
+        let hit = hit.map(SelectHit::row);
         self.reshaping.pressed_picked = hit.is_some_and(|id| self.picked_rows().contains(&id));
         match hit {
-            Some(id) if self.picked_rows().contains(&id) => {}
+            Some(_) if self.reshaping.pressed_picked => {}
             Some(id) => self.pick(&[id]),
             None => self.pick(&[]),
         }
@@ -394,10 +457,15 @@ impl App {
         if self.handle_at(sheet, pos).is_some() {
             return self.swap_handles();
         }
-        let hit = self.callout_tip_at(sheet, pos).map(RowId::Measure).or_else(|| self.pick_at(sheet, pos));
-        // A click on what was picked out already swaps the frame's handles:
-        // stretching ones for turning ones, and back.
+        let hit = self.select_at(sheet, pos).map(SelectHit::row);
+        // A click on what was picked out already swaps the frame's handles.
+        // In a mixed pick, clicking a group first gives it its own frame.
         if !ctrl && hit.is_some() && std::mem::take(&mut self.reshaping.pressed_picked) {
+            if let Some(row @ RowId::Measure(id)) = hit {
+                if self.is_grouped_markup(id) && self.selection().and_then(|s| s.group_row()).is_none() {
+                    return self.pick(&[row]);
+                }
+            }
             self.swap_handles();
             return;
         }
@@ -442,32 +510,35 @@ impl App {
             return self.start_reshape(sheet, pos, handle);
         }
         if !ctrl {
+            let hit = self.select_at(sheet, pos);
             // A text box's arrow is pointed by its tip, which is off the box.
-            if let Some(id) = self.callout_tip_at(sheet, pos) {
-                self.pick(&[RowId::Measure(id)]);
-                self.drag = Some(Drag::CalloutTip { id, sheet });
+            if let Some(SelectHit::Tip(id)) = hit {
+                if self.is_grouped_markup(id) {
+                    self.drag_picked_row(sheet, pos, RowId::Measure(id));
+                } else {
+                    self.pick(&[RowId::Measure(id)]);
+                    self.drag = Some(Drag::CalloutTip { id, sheet });
+                }
                 self.popup = None;
                 return;
             }
-            if let Some((id, hit)) = self.measurement_at(sheet, pos) {
-                let circle = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).is_some_and(|m| matches!(m.geometry, Geometry::Ellipse { .. }));
-                match hit {
-                    Hit::Edge { .. } | Hit::Inside if !circle || matches!(hit, Hit::Inside) => {
-                        if !self.picked_rows().contains(&RowId::Measure(id)) {
-                            self.pick(&[RowId::Measure(id)]);
-                        }
-                        self.start_moving(sheet, pos);
+            if let Some(SelectHit::Measure(id, hit)) = hit {
+                if self.is_grouped_markup(id) {
+                    // A grouped vertex, midpoint or rim is a grab point for
+                    // the whole group, never an individual edit handle.
+                    self.drag_picked_row(sheet, pos, RowId::Measure(id));
+                } else {
+                    let circle = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).is_some_and(|m| matches!(m.geometry, Geometry::Ellipse { .. }));
+                    match hit {
+                        Hit::Edge { .. } | Hit::Inside if !circle || matches!(hit, Hit::Inside) => self.drag_picked_row(sheet, pos, RowId::Measure(id)),
+                        _ => self.grab_measurement(sheet, pos, id, hit),
                     }
-                    _ => self.grab_measurement(sheet, pos, id, hit),
                 }
                 self.popup = None;
                 return;
             }
-            if let Some(id @ RowId::Drawing(_)) = self.pick_at(sheet, pos) {
-                if !self.picked_rows().contains(&id) {
-                    self.pick(&[id]);
-                }
-                self.start_moving(sheet, pos);
+            if let Some(hit @ (SelectHit::Drawing(_) | SelectHit::GroupBody(_))) = hit {
+                self.drag_picked_row(sheet, pos, hit.row());
                 self.popup = None;
                 return;
             }
@@ -476,6 +547,14 @@ impl App {
             self.drag = Some(Drag::Pick { sheet, start: point, end: point, adding: ctrl });
             self.popup = None;
         }
+    }
+
+    fn drag_picked_row(&mut self, sheet: usize, pos: Pos2, row: RowId) {
+        if !self.picked_rows().contains(&row) {
+            self.pick(&[row]);
+            if self.picked.with != Some(row) { return; }
+        }
+        self.start_moving(sheet, pos);
     }
 
     /// Starts moving everything picked out, from where the pointer is.
@@ -518,7 +597,13 @@ impl App {
                 RowId::Measure(id) => {
                     if let Some(markup) = doc.session.measures().get(id).filter(|m| m.page as usize == page) {
                         let mut moved = markup.clone();
-                        moved.geometry = moved.geometry.moved_by(delta);
+                        if markup.group_id.is_none() {
+                            moved.geometry = moved.geometry.moved_by(delta);
+                        } else {
+                            // A callout tip stays pinned when its box is
+                            // moved alone, but moves with its group.
+                            moved.for_each_place_mut(|p| *p = *p + delta);
+                        }
                         commands.push(Command::ChangeMeasure(Box::new(moved)));
                     }
                 }
@@ -532,7 +617,9 @@ impl App {
         }
         // Kept as one change while the drag lasts, so undo takes the whole
         // move back rather than a frame of it.
-        doc.session.apply_merged(Command::Batch(commands));
+        if !commands.is_empty() {
+            doc.session.apply_merged(Command::Batch(commands));
+        }
     }
 
     /// Letting go of a box: what it caught is picked out, in place of what
@@ -563,7 +650,8 @@ impl App {
     pub(super) fn delete_picked(&mut self) {
         if self.delete_selected_pin() { return; }
         let picked = self.picked_rows();
-        if let ([RowId::Measure(id)], Some((ring, index))) = (&picked[..], self.active_vertex) {
+        let vertex = self.active_vertex.filter(|_| matches!(&picked[..], [RowId::Measure(id)] if !self.is_grouped_markup(*id)));
+        if let ([RowId::Measure(id)], Some((ring, index))) = (&picked[..], vertex) {
             let Some(doc) = self.doc.as_mut() else { return };
             if let Some(mut changed) = doc.session.measures().get(*id).cloned() {
                 if changed.geometry.remove_vertex(ring, index) {
@@ -725,6 +813,314 @@ mod tests {
         };
         let highlight = doc.session.apply(Command::AddHighlights(vec![highlight]))[0];
         Page { app, length: RowId::Measure(id), drawn: RowId::Drawing(drawn), highlight: RowId::Note(highlight) }
+    }
+
+    /// A measured length and a modern drawing, on independently protected layers.
+    fn grouped_page() -> (Page, [MarkupId; 2], markup_model::LayerId) {
+        let mut page = page();
+        let RowId::Measure(length) = page.length else { unreachable!() };
+        let session = &mut page.app.doc.as_mut().unwrap().session;
+        let mut layers = session.layers().clone();
+        let layer = layers.named_path("Drawing");
+        session.apply(Command::SetLayers(layers));
+        let geometry = Geometry::Line { a: markup_model::Pt::new(400.0, 600.0), b: markup_model::Pt::new(450.0, 600.0) };
+        let mut arrow = crate::domain::MeasureMarkup::new(0, markup_model::MarkupKind::Arrow, geometry);
+        arrow.layer = layer;
+        let ids = [length, arrow.id];
+        session.apply(Command::AddMeasure(Box::new(arrow)));
+        let command = session.group_command(&ids).expect("modern drawings can be grouped");
+        session.apply(command);
+        (page, ids, layer)
+    }
+
+    #[test]
+    fn a_group_is_one_pick_for_click_toggle_range_and_box() {
+        let (Page { mut app, highlight, .. }, [length, arrow], _) = grouped_page();
+        let group = [RowId::Measure(length), RowId::Measure(arrow)];
+        let on_length = at(130.0, 700.0);
+        let on_arrow = at(420.0, 600.0);
+        app.press_to_pick(0, on_length, false);
+        app.click_to_pick(0, on_length, false);
+        assert_eq!(app.picked_rows(), group);
+
+        app.pick(&[highlight]);
+        app.click_to_pick(0, on_length, true);
+        assert_eq!(app.picked_rows(), [highlight, group[0], group[1]]);
+        app.click_to_pick(0, on_arrow, true);
+        assert_eq!(app.picked_rows(), [highlight], "toggling a different member removes the whole group");
+        app.pick_range(&[group[0], highlight], group[0], false);
+        assert_eq!(app.picked_rows(), group);
+        // The table's reveal path sets the primary row directly.
+        app.pick_only(group[1]);
+        app.active_measure = Some(arrow);
+        assert_eq!(app.picked_rows(), [group[1], group[0]]);
+
+        app.finish_box(0, (90.0, 690.0), (210.0, 710.0), false);
+        assert!(app.picked_rows().is_empty(), "a window must contain the whole group");
+        app.finish_box(0, (210.0, 710.0), (90.0, 690.0), false);
+        assert_eq!(app.picked_rows(), group, "crossing one member catches the whole group");
+        app.finish_box(0, (90.0, 590.0), (460.0, 710.0), false);
+        assert_eq!(app.picked_rows().len(), 3, "the group is picked once alongside the legacy box");
+    }
+
+    #[test]
+    fn a_group_corner_moves_both_members_until_ungrouped() {
+        let (Page { mut app, .. }, [length, arrow], _) = grouped_page();
+        let at_corner = at(100.0, 700.0);
+        let left = |app: &App, id| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().geometry.bounds().unwrap().min.x;
+        app.start_select_drag(0, at_corner, false);
+        assert!(matches!(app.drag, Some(Drag::MovePicked { .. })));
+        assert!(app.active_vertex.is_none());
+        app.move_picked(0, (100.0, 700.0), at(110.0, 700.0));
+        app.move_picked(0, (110.0, 700.0), at(120.0, 700.0));
+        assert!((left(&app, length) - 120.0).abs() < 1e-3);
+        assert!((left(&app, arrow) - 420.0).abs() < 1e-3);
+        app.drag = None;
+        app.doc.as_mut().unwrap().session.end_merge();
+        app.undo(false);
+        assert_eq!((left(&app, length), left(&app, arrow)), (100.0, 400.0));
+
+        let session = &mut app.doc.as_mut().unwrap().session;
+        let command = session.ungroup_command(&[length, arrow]).unwrap();
+        session.apply(command);
+        app.start_select_drag(0, at_corner, false);
+        assert!(matches!(app.drag, Some(Drag::MeasureVertex { id, .. }) if id == length));
+        assert_eq!(app.picked_rows(), [RowId::Measure(length)]);
+    }
+
+    fn group_angles(app: &App, ids: [MarkupId; 2]) -> [f64; 2] {
+        ids.map(|id| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().group_angle)
+    }
+
+    fn group_lines(app: &App, ids: [MarkupId; 2]) -> [[markup_model::Pt; 2]; 2] {
+        ids.map(|id| match app.doc.as_ref().unwrap().session.measures().get(id).unwrap().geometry {
+            Geometry::Line { a, b } => [a, b],
+            _ => panic!("expected a line"),
+        })
+    }
+
+    fn group_handle(app: &App, handle: reshape::Handle) -> Pos2 {
+        let selection = app.selection().unwrap();
+        let g = app.doc.as_ref().unwrap().sheet_geometry(0).unwrap();
+        let pos = reshape::handles(&selection, app.page_rects[&0], &g).into_iter().find(|(h, _, _)| *h == handle).unwrap().1;
+        assert_eq!(app.handle_at(0, pos), Some(handle));
+        pos
+    }
+
+    #[test]
+    fn an_oriented_group_turn_wraps_on_a_rotated_sheet_and_undoes_as_one() {
+        use markup_model::{Affine, Pt};
+        let (Page { mut app, .. }, ids, _) = grouped_page();
+        let start_angle = 170.0_f64.to_radians();
+        let middle = Pt::new(275.0, 650.0);
+        let doc = app.doc.as_mut().unwrap();
+        doc.arrange.select_all();
+        assert!(doc.arrange.rotate(1));
+        app.page_rects.insert(0, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+        for id in ids {
+            let mut m = doc.session.measures().get(id).unwrap().transformed(&Affine::rotate_about(middle, start_angle));
+            m.group_angle = start_angle;
+            doc.session.apply(Command::ChangeMeasure(Box::new(m)));
+        }
+        app.pick(&[RowId::Measure(ids[0])]);
+        let before = group_lines(&app, ids);
+        let f = app.selection().unwrap().frame;
+        assert!((f.width - 350.0).abs() < 1e-8 && (f.height - 100.0).abs() < 1e-8);
+        assert!(f.to_user(f.width / 2.0, f.height / 2.0).dist(middle) < 1e-8);
+        assert!(f.across.dist(Pt::new(start_angle.cos(), start_angle.sin())) < 1e-8);
+        let screen = |app: &App, p: Pt| app.screen_point(0, (p.x as f32, p.y as f32)).unwrap();
+        let body = screen(&app, middle);
+        app.press_to_pick(0, body, false);
+        app.click_to_pick(0, body, false);
+        assert!(app.selection().unwrap().turning, "repeated click on the group body toggles handles");
+        app.press_to_pick(0, body, false);
+        app.click_to_pick(0, body, false);
+        assert!(!app.selection().unwrap().turning);
+        let handle = reshape::Handle::Corner(1);
+        let pos = group_handle(&app, handle);
+        app.press_to_pick(0, pos, false);
+        app.click_to_pick(0, pos, false);
+        assert!(app.selection().unwrap().turning, "clicking the outer handle also toggles");
+        let pos = group_handle(&app, handle);
+        let ray = app.pdf_point(0, pos).unwrap();
+        let ray = Pt::new(f64::from(ray.0), f64::from(ray.1));
+        app.start_select_drag(0, pos, false);
+        assert!(matches!(app.drag, Some(Drag::Reshape(_))));
+        for degrees in [15.0_f64, 40.0] {
+            let pointer = screen(&app, Affine::rotate_about(middle, degrees.to_radians()).apply(ray));
+            app.drag_reshape(pointer, false, false);
+        }
+        let after = group_lines(&app, ids);
+        let angles = group_angles(&app, ids);
+        assert_eq!(angles[0], angles[1]);
+        assert!((angles[0] - (-150.0_f64).to_radians()).abs() < 1e-5, "{angles:?}");
+        let expected = Affine::rotate_about(middle, 40.0_f64.to_radians());
+        for (a, b) in after.into_iter().flatten().zip(before.into_iter().flatten()) {
+            assert!(a.dist(expected.apply(b)) < 1e-3, "{a:?}");
+        }
+        let f = app.selection().unwrap().frame;
+        assert!((f.width - 350.0).abs() < 1e-8 && (f.height - 100.0).abs() < 1e-8);
+        app.drag = None;
+        app.doc.as_mut().unwrap().session.end_merge();
+        app.undo(false);
+        assert_eq!(group_lines(&app, ids), before);
+        assert_eq!(group_angles(&app, ids), [start_angle; 2]);
+        app.undo(true);
+        assert_eq!(group_lines(&app, ids), after);
+        assert_eq!(group_angles(&app, ids), angles);
+    }
+
+    #[test]
+    fn a_group_side_stretches_along_its_axes_then_the_gap_moves_the_whole_group() {
+        use markup_model::{Affine, Pt};
+        let (Page { mut app, .. }, ids, _) = grouped_page();
+        let angle = 0.6;
+        let doc = app.doc.as_mut().unwrap();
+        for id in ids {
+            let mut m = doc.session.measures().get(id).unwrap().transformed(&Affine::rotate_about(Pt::new(275.0, 650.0), angle));
+            m.group_angle = angle;
+            doc.session.apply(Command::ChangeMeasure(Box::new(m)));
+        }
+        app.pick(&[RowId::Measure(ids[0])]);
+        let f = app.selection().unwrap().frame;
+        let before = group_lines(&app, ids);
+        let pos = group_handle(&app, reshape::Handle::Side(1));
+        let ray = app.pdf_point(0, pos).unwrap();
+        let ray = Pt::new(f64::from(ray.0), f64::from(ray.1));
+        let (x, y) = f.to_box(ray);
+        let end = f.to_user(2.0 * x, y);
+        app.start_select_drag(0, pos, false);
+        app.drag_reshape(at(end.x as f32, end.y as f32), false, false);
+        let stretched = group_lines(&app, ids);
+        let scale = Affine::scale_along(&f, f.origin, 2.0, 1.0);
+        for (a, b) in stretched.into_iter().flatten().zip(before.into_iter().flatten()) {
+            assert!(a.dist(scale.apply(b)) < 1e-3);
+        }
+        let resized = app.selection().unwrap().frame;
+        assert!((resized.width - 700.0).abs() < 1e-3 && (resized.height - 100.0).abs() < 1e-3);
+        assert_eq!(group_angles(&app, ids), [angle; 2]);
+        app.drag = None;
+        app.doc.as_mut().unwrap().session.end_merge();
+        app.undo(false);
+        assert_eq!(group_lines(&app, ids), before);
+        app.undo(true);
+        assert_eq!(group_lines(&app, ids), stretched);
+
+        let body = resized.to_user(resized.width / 2.0, resized.height / 2.0);
+        let from = at(body.x as f32, body.y as f32);
+        app.press_to_pick(0, from, false);
+        app.start_select_drag(0, from, false);
+        let Some(Drag::MovePicked { from, .. }) = app.drag else { panic!("the gap is a body drag") };
+        let delta = Pt::new(20.0, -10.0);
+        app.move_picked(0, from, at((body.x + delta.x) as f32, (body.y + delta.y) as f32));
+        for (a, b) in group_lines(&app, ids).into_iter().flatten().zip(stretched.into_iter().flatten()) {
+            assert!(a.dist(b + delta) < 1e-3);
+        }
+        assert_eq!(group_angles(&app, ids), [angle; 2]);
+    }
+
+    #[test]
+    fn real_markups_inside_the_group_frame_take_precedence_over_its_body() {
+        let (Page { mut app, drawn, .. }, ids, _) = grouped_page();
+        let geometry = Geometry::Line { a: markup_model::Pt::new(250.0, 650.0), b: markup_model::Pt::new(290.0, 650.0) };
+        let line = crate::domain::MeasureMarkup::new(0, markup_model::MarkupKind::Line, geometry);
+        let independent = line.id;
+        app.doc.as_mut().unwrap().session.apply(Command::AddMeasure(Box::new(line)));
+        let group = ids.map(RowId::Measure);
+        app.pick(&group);
+
+        // The same resolver drives hover and right-click. The gap still
+        // targets the group, but both kinds of real markup win inside it.
+        let hit = |point| select_hit(app.doc.as_ref().unwrap(), 0, app.page_rects[&0], point, 1.0, app.selection().as_ref());
+        assert!(matches!(hit((245.0, 675.0)), Some(SelectHit::GroupBody(_))));
+        assert!(matches!(hit((250.0, 650.0)), Some(SelectHit::Measure(id, _)) if id == independent));
+        assert!(matches!(hit((325.0, 675.0)), Some(SelectHit::Drawing(uid)) if RowId::Drawing(uid) == drawn));
+        assert!(matches!(hit((130.0, 700.0)), Some(SelectHit::Measure(id, _)) if id == ids[0]));
+
+        let corner = at(250.0, 650.0);
+        app.press_to_pick(0, corner, false);
+        app.click_to_pick(0, corner, false);
+        assert_eq!(app.picked_rows(), [RowId::Measure(independent)]);
+        app.pick(&group);
+        app.start_select_drag(0, corner, false);
+        assert!(matches!(app.drag, Some(Drag::MeasureVertex { id, .. }) if id == independent));
+        assert_eq!(app.picked_rows(), [RowId::Measure(independent)]);
+    }
+
+    #[test]
+    fn an_intervening_member_edit_ends_a_merged_reshape_without_overwriting_it() {
+        let (Page { mut app, .. }, ids, layer) = grouped_page();
+        let before = group_lines(&app, ids);
+        app.pick(&ids.map(RowId::Measure));
+        let pos = group_handle(&app, reshape::Handle::Side(1));
+        app.start_select_drag(0, pos, false);
+        app.drag_reshape(pos + vec2(10.0, 0.0), false, false);
+        app.drag_reshape(pos + vec2(20.0, 0.0), false, false);
+        let stretched = group_lines(&app, ids);
+        assert_ne!(stretched, before);
+
+        let session = &mut app.doc.as_mut().unwrap().session;
+        let mut edited = session.measures().get(ids[0]).unwrap().clone();
+        edited.meta.name = "Edited during drag".to_owned();
+        edited.style.width += 1.0;
+        edited.layer = layer;
+        session.apply(Command::ChangeMeasure(Box::new(edited.clone())));
+        app.drag_reshape(pos + vec2(40.0, 0.0), false, false);
+        assert!(app.drag.is_none());
+        assert_eq!(app.doc.as_ref().unwrap().session.measures().get(ids[0]), Some(&edited));
+        assert_eq!(group_lines(&app, ids), stretched);
+        app.undo(false); // The independent edit has its own history step.
+        assert_eq!(group_lines(&app, ids), stretched);
+        app.undo(false); // Both prior reshape frames undo together.
+        assert_eq!(group_lines(&app, ids), before);
+    }
+
+    #[test]
+    fn a_group_handle_stops_when_a_member_becomes_protected() {
+        let (Page { mut app, .. }, ids, layer) = grouped_page();
+        app.pick(&[RowId::Measure(ids[0])]);
+        let pos = group_handle(&app, reshape::Handle::Side(1));
+        let before = group_lines(&app, ids);
+        app.start_select_drag(0, pos, false);
+        assert!(matches!(app.drag, Some(Drag::Reshape(_))));
+        let session = &mut app.doc.as_mut().unwrap().session;
+        let mut layers = session.layers().clone();
+        layers.set_locked(layer, true);
+        session.apply(Command::SetLayers(layers));
+        assert!(app.selection().is_none());
+        assert!(app.handle_at(0, pos).is_none());
+        app.drag_reshape(pos + vec2(50.0, 0.0), false, false);
+        assert!(app.drag.is_none());
+        assert_eq!(group_lines(&app, ids), before);
+    }
+
+    #[test]
+    fn a_locked_or_hidden_member_blocks_selection_and_an_in_progress_move() {
+        for hidden in [false, true] {
+            let (Page { mut app, .. }, [length, arrow], layer) = grouped_page();
+            let at_corner = at(100.0, 700.0);
+            app.start_select_drag(0, at_corner, false);
+            assert!(matches!(app.drag, Some(Drag::MovePicked { .. })));
+            let session = &mut app.doc.as_mut().unwrap().session;
+            let mut layers = session.layers().clone();
+            if hidden { layers.set_visible(layer, false); } else { layers.set_locked(layer, true); }
+            session.apply(Command::SetLayers(layers));
+            assert!(app.picked_rows().is_empty());
+            app.move_picked(0, (100.0, 700.0), at(120.0, 700.0));
+            let session = &app.doc.as_ref().unwrap().session;
+            for (id, x) in [(length, 100.0), (arrow, 400.0)] {
+                assert_eq!(session.measures().get(id).unwrap().geometry.bounds().unwrap().min.x, x);
+            }
+            app.drag = None;
+            app.start_select_drag(0, at_corner, false);
+            assert!(app.drag.is_none(), "the visible member has no individual drag target");
+            app.finish_box(0, (210.0, 710.0), (90.0, 690.0), false);
+            assert!(app.picked_rows().is_empty());
+            app.active_measure = Some(length);
+            assert!(app.picked_rows().is_empty(), "a direct reveal cannot pick a protected group");
+            app.settle_picked();
+            assert!(app.active_measure.is_none());
+        }
     }
 
     #[test]

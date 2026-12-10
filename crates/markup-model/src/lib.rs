@@ -1,5 +1,5 @@
-//! Measurement markups as data, and the maths that turns them into
-//! quantities.
+//! Drawing and measurement markups as data, and the maths that turns
+//! measurements into quantities.
 //!
 //! Geometry plus scale is the source of truth: every quantity is worked out
 //! from vertices in PDF points and the scale the markup resolves to, and any
@@ -14,7 +14,7 @@
 //! - `units`: length, area and volume units; formatting and parsing
 //! - `scale`: scales and calibration, sheet sizes, verification
 //! - `viewport`: per-page viewports and resolving a markup's scale
-//! - `markup`: the markup, its kinds, geometry, style and metadata
+//! - `markup`: kinds, geometry, style, metadata and structural group membership
 //! - `quantity`: quantities, the `Measure` trait, totals
 //! - `layers`: named layers and what stacks above what
 //! - `hit`: picking vertices, edges and bodies
@@ -49,7 +49,7 @@ pub mod viewport;
 pub use affine::{box_mapped, Affine};
 pub use geom::{Pt, Rect};
 pub use hit::Hit;
-pub use id::{LayerId, MarkupId, PageIndex, ScaleId, ViewportId};
+pub use id::{LayerId, MarkupGroupId, MarkupId, PageIndex, ScaleId, ViewportId};
 pub use layers::{next_z, restacked, Layer, LayerStack, Place, Restack};
 pub use markup::{clip_resized, ClipArt, Extras, FillPattern, Geometry, LabelFont, Markup, MarkupKind, MarkupMeta, Slope, Style};
 pub use quantity::{quantities, Measure, Quantities, QuantityError, Totals};

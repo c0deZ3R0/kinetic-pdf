@@ -49,6 +49,8 @@ mod copying;
 mod discard;
 mod drag;
 mod gpu;
+#[cfg(test)]
+mod group_gestures;
 mod icons;
 
 mod layers;
@@ -544,7 +546,7 @@ pub struct App {
     /// What the toolbar's page box holds: the page in view, unless it is being
     /// typed in.
     page_box: String,
-    /// Move keyboard focus to the page box next frame (Ctrl+G).
+    /// Move keyboard focus to the page box next frame (Ctrl+L).
     page_box_focus: bool,
     /// When the pages were last drawn, and the top of the view then: how fast
     /// the view is moving.
@@ -1301,12 +1303,21 @@ impl App {
                 // Shift+F3 before F3, which would otherwise match it too.
                 i.consume_key(Modifiers::SHIFT, Key::F3),
                 i.consume_key(Modifiers::NONE, Key::F3),
-                i.consume_key(Modifiers::COMMAND, Key::G),
+                i.consume_key(Modifiers::COMMAND, Key::L),
             )
         });
+        let typing = ctx.memory(|m| m.focused().is_some());
+        if !typing && self.doc.is_some() && !self.sheet_mode() && self.drag.is_none() && self.popup.is_none() && self.discarding.is_none() && self.text_editing.is_none() {
+            let action = ctx.input_mut(|i| {
+                // Consume the shifted chord first: Ctrl+G also matches Shift.
+                if i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::G) { Some(context::Action::Ungroup) }
+                else if i.consume_key(Modifiers::COMMAND, Key::G) { Some(context::Action::Group) }
+                else { None }
+            });
+            if let Some(action) = action { self.act_on_context(action); }
+        }
         // Home and End go to the start and end of the document, with or without
         // Ctrl -- unless something is being typed in, where they move the cursor.
-        let typing = ctx.memory(|m| m.focused().is_some());
         let (start, end) = if typing || self.doc.is_none() {
             (false, false)
         } else {

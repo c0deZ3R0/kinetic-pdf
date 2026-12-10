@@ -1,10 +1,13 @@
-//! Stable 128-bit identities for markups, scales and viewports.
+//! Stable 128-bit identities for markups, groups, layers, scales and viewports.
 //!
 //! A markup's identity never depends on where its annotation sits in a page's
 //! /Annots array, which changes whenever anything before it is deleted. Ours
 //! are random (UUID version 4) and written to /NM as hyphenated lowercase hex.
 //! Annotations from other programs carry /NM strings of any form, or none, so
 //! those get a fresh ID and keep their own /NM unchanged beside it.
+//!
+//! PATH: crates/markup-model/src/id.rs
+//! CONSUMED BY: markup-model, pdf-io and the app's session
 
 use std::fmt;
 
@@ -23,13 +26,13 @@ macro_rules! id_type {
                 $name(Uuid::new_v4().as_u128())
             }
 
-            /// The ID as written to /NM, with its kind in front so the three
-            /// kinds can't be mistaken for each other in a file.
+            /// The ID as written to PDF, with its kind in front so IDs of
+            /// different kinds can't be mistaken for each other.
             pub fn to_nm(self) -> String {
                 format!(concat!($prefix, "{}"), Uuid::from_u128(self.0).hyphenated())
             }
 
-            /// An ID this app wrote, read back from /NM. `None` for any other
+            /// An ID this app wrote, read back from PDF. `None` for any other
             /// string, including another kind of ID.
             pub fn from_nm(nm: &str) -> Option<$name> {
                 let uuid = nm.strip_prefix($prefix)?;
@@ -51,6 +54,11 @@ id_type!(
     /// A markup, written to its annotation's /NM.
     MarkupId,
     "KPDF-"
+);
+id_type!(
+    /// A structural markup group, written to each member's /KPDF /GroupId.
+    MarkupGroupId,
+    "KPDF-GR-"
 );
 id_type!(
     /// A scale, written to the /NM of its /Measure dictionary's /KPDF entry.

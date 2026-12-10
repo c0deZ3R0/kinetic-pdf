@@ -1,4 +1,6 @@
-//! Page drag updates, incoming curve handles, highlight selection, and note clicks.
+//! Dispatches page drags for markup transforms, curve handles and highlight selection.
+//! Converts pointer positions through sheet geometry and closes merged edits.
+//!
 //! PATH: src/app/drag.rs
 //! CONSUMED BY: the page viewer and app placement tools.
 
@@ -75,6 +77,19 @@ impl App {
     }
 
     pub(super) fn update_drag(&mut self, ui: &Ui) {
+        // A group or layer change can invalidate an individual handle while
+        // the pointer is down. Stop rather than editing one group member.
+        let individual = match self.drag {
+            Some(Drag::MeasureVertex { id, .. } | Drag::ClipCorner { id, .. } | Drag::TextCorner { id, .. } | Drag::CalloutTip { id, .. }) => Some(id),
+            _ => None,
+        };
+        if individual.is_some_and(|id| !self.doc.as_ref().is_some_and(|doc| {
+            doc.session.measures().get(id).is_some_and(|m| m.group_id.is_none() && doc.session.layers().is_editable(m))
+        })) {
+            self.drag = None;
+            if let Some(doc) = self.doc.as_mut() { doc.session.end_merge(); }
+            return;
+        }
         let (pos, down) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down()));
 
         if let Some(pos) = pos {

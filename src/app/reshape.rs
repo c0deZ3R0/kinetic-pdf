@@ -2,18 +2,18 @@
 //! frame round it with handles to stretch it by, which a click on it again
 //! swaps for handles to turn it by, and back.
 //!
-//! The frame is square to the sheet as it's seen, round everything picked
-//! out on the page -- or, for one text box, clip, rectangle or ellipse
-//! alone, that thing's own box, turned as it is, so it stretches along its
-//! own sides. A drag works out one map of the page (`Affine`) from where it
-//! started to where the pointer is, and puts it on each thing as it was
-//! when the drag began, so nothing creeps however long it goes on, and the
-//! whole drag is one step to undo. Each kind takes the map its own way:
-//! see `markup_model::affine`, and `drawing_reshaped` for drawn markups.
+//! A single editable group has one frame in its saved PDF-space orientation;
+//! the sheet transform puts it on screen. Mixed selections containing a
+//! group can move but have no reshape handles. Gestures map the starting
+//! geometry and save a group turn's shared angle in the same merged undo step.
+//! An intervening document edit ends the gesture before its snapshot goes stale.
 //!
-//! Shift stretches about the middle; Ctrl keeps the proportions, and turns
-//! in steps of 15 degrees. Drawings already saved into the file, and
-//! highlights, stay as they are.
+//! Shift stretches about the middle; Ctrl keeps the proportions or snaps a
+//! turn to 15 degrees. Highlights and legacy drawings saved into the file
+//! stay as they are.
+//!
+//! PATH: src/app/reshape.rs
+//! CONSUMED BY: Select tool hit testing, drag dispatch and overlay painting.
 
 use std::f32::consts::FRAC_PI_2;
 
@@ -75,10 +75,27 @@ pub(super) struct Selection {
     pub(super) page: usize,
     pub(super) frame: Frame,
     rows: Vec<RowId>,
+    group_angle: Option<f64>,
     pub(super) turning: bool,
 }
 
 impl Selection {
+    pub(super) fn group_row(&self) -> Option<RowId> {
+        self.group_angle.and(self.rows.first().copied())
+    }
+
+    /// The outer group frame is a move target, including gaps between its
+    /// members. Use a little hit slack for a collapsed side (e.g. a line).
+    pub(super) fn group_body_at(&self, (x, y): (f32, f32), slack: f32) -> Option<RowId> {
+        let row = self.group_row()?;
+        let (u, v) = self.frame.to_box(Pt::new(f64::from(x), f64::from(y)));
+        let contains = |value: f64, span| {
+            let margin = if span <= 0.5 { f64::from(slack) } else { 0.0 };
+            (-margin..=span + margin).contains(&value)
+        };
+        (contains(u, self.frame.width) && contains(v, self.frame.height)).then_some(row)
+    }
+
     /// Whether it's more than a line along one of the frame's sides: a frame
     /// with no width, or no height, has nothing to stretch that way.
     fn stretches(&self) -> (bool, bool) {
@@ -107,6 +124,9 @@ pub(super) struct Reshape {
     pub(super) cursor: CursorIcon,
     start: Pt,
     frame: Frame,
+    page: usize,
+    revision: u64,
+    group_angle: Option<f64>,
     was: Vec<Was>,
 }
 
@@ -115,20 +135,88 @@ enum Was {
     Drawing { uid: u64, kind: MarkupKind, points: Vec<[f32; 2]> },
 }
 
+impl Reshape {
+    /// A layer or group change can arrive while the pointer is down. Never
+    /// apply a snapshot to only the still-editable members of a group.
+    fn can_continue(&self, doc: &Doc) -> bool {
+        if doc.sheet_page(self.sheet) != Some(self.page) { return false; }
+        let session = &doc.session;
+        // Intervening commands also end Session's merge run. Cancel rather
+        // than overwrite their changes or start a second reshape undo step.
+        if !session.can_edit() || session.revision() != self.revision { return false; }
+        if self.group_angle.is_some() {
+            let Some(Was::Measure(first)) = self.was.first() else { return false };
+            if session.group_members(first.id).len() != self.was.len() { return false; }
+        }
+        self.was.iter().all(|was| match was {
+            Was::Measure(before) => session.measures().get(before.id).is_some_and(|m| {
+                m.page as usize == self.page && m.group_id == before.group_id && session.layers().is_editable(m)
+            }),
+            Was::Drawing { uid, .. } => session.markup(*uid).is_some_and(|e| e.markup.page == self.page && e.markup.key.is_none()),
+        })
+    }
+}
+
+/// Keep wraparound out of the saved orientation and pointer delta.
+fn wrap_angle(angle: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    (angle + PI).rem_euclid(TAU) - PI
+}
+
+/// Project the actual ellipse onto each frame axis, rather than taking the
+/// two opposite corners used to store it (which can collapse on an axis).
+fn group_extent(m: &MeasureMarkup, axis: Pt) -> Option<(f64, f64)> {
+    let mut extent = None;
+    let mut include = |p: f64| {
+        extent = Some(extent.map_or((p, p), |(min, max): (f64, f64)| (min.min(p), max.max(p))));
+    };
+    if let Geometry::Ellipse { rect } = &m.geometry {
+        let mid = rect.center().dot(axis);
+        let radius = (rect.width() * axis.x / 2.0).hypot(rect.height() * axis.y / 2.0);
+        include(mid - radius);
+        include(mid + radius);
+    } else if matches!(m.geometry, Geometry::CurvedPath { .. } | Geometry::CurvedPolygon { .. }) {
+        // Anchors alone miss the bow of the curve. In frame coordinates the
+        // model's exact Bézier bounds include extrema along the requested axis.
+        let mut projected = m.geometry.clone();
+        projected.for_each_point_mut(|p| *p = Pt::new(p.dot(axis), 0.0));
+        if let Some(bounds) = projected.bounds() {
+            include(bounds.min.x);
+            include(bounds.max.x);
+        }
+    } else {
+        for p in m.geometry.rings().into_iter().flatten() {
+            include(p.dot(axis));
+        }
+    }
+    if let Some(tip) = m.extras.text.as_ref().and_then(|t| t.callout) {
+        include(tip.dot(axis));
+    }
+    extent
+}
+
+fn enclosing_frame(across: Pt, up: Pt, extent: impl Fn(Pt) -> (f64, f64)) -> Option<Frame> {
+    let (x0, x1) = extent(across);
+    let (y0, y1) = extent(up);
+    [x0, x1, y0, y1].into_iter().all(f64::is_finite).then_some(Frame {
+        origin: across * x0 + up * y0, across, up, width: x1 - x0, height: y1 - y0,
+    })
+}
+
 /// Where each handle of `selection` is on the sheet drawn at `rect` with
 /// geometry `g`, and which way is out from the frame there, on screen.
 pub(super) fn handles(selection: &Selection, rect: Rect, g: &PageGeometry) -> Vec<(Handle, Pos2, Vec2)> {
     let f = &selection.frame;
-    let at = |x: f64, y: f64| {
-        let p = f.to_user(x * f.width, y * f.height);
+    let screen = |p: Pt| {
         let (fx, fy) = g.to_view(p.x as f32, p.y as f32);
         pos2(rect.min.x + fx * rect.width(), rect.min.y + fy * rect.height())
     };
-    // Which way across and up the frame run on screen, to put a handle out
-    // from its corner or side whatever size the frame is.
-    let (across, up) = ((at(1.0, 0.5) - at(0.0, 0.5)).normalized(), (at(0.5, 1.0) - at(0.5, 0.0)).normalized());
-    let across = if across == Vec2::ZERO { vec2(1.0, 0.0) } else { across };
-    let up = if up == Vec2::ZERO { vec2(-across.y, across.x) } else { up };
+    let at = |x, y| screen(f.to_user(x * f.width, y * f.height));
+    // Project unit axes so even a zero-width or zero-height frame offsets
+    // its handles in the correct direction on rotated sheets.
+    let origin = screen(f.origin);
+    let across = (screen(f.origin + f.across) - origin).normalized();
+    let up = (screen(f.origin + f.up) - origin).normalized();
     Handle::ALL
         .into_iter()
         .filter(|h| selection.shows(*h))
@@ -174,6 +262,25 @@ impl App {
             RowId::Drawing(uid) => doc.session.markup(*uid)?.markup.page,
             RowId::Note(_) => return None,
         };
+        // An exact group selection gets its own frame. A mixed selection
+        // containing a group still moves together, but has no resize handles.
+        if let RowId::Measure(id) = picked[0] {
+            let first = doc.session.measures().get(id)?;
+            if let Some(group) = first.group_id {
+                let members = doc.session.group_members(id);
+                if members.len() != picked.len() || !first.group_angle.is_finite() { return None; }
+                let marks = picked.iter().map(|row| match *row {
+                    RowId::Measure(id) => doc.session.measures().get(id).filter(|m| m.page == first.page && m.group_id == Some(group)),
+                    _ => None,
+                }).collect::<Option<Vec<_>>>()?;
+                let angle = first.group_angle;
+                let (sin, cos) = angle.sin_cos();
+                let frame = enclosing_frame(Pt::new(cos, sin), Pt::new(-sin, cos), |axis| {
+                    marks.iter().filter_map(|m| group_extent(m, axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), (lo, hi)| (min.min(lo), max.max(hi)))
+                })?;
+                return Some(Selection { page, frame, rows: picked, group_angle: Some(angle), turning: self.is_turning() });
+            }
+        }
         let mut rows = Vec::new();
         let mut points: Vec<Pt> = Vec::new();
         // A lone box's own frame, turned as it is.
@@ -182,6 +289,7 @@ impl App {
             match row {
                 RowId::Measure(id) => {
                     let Some(m) = doc.session.measures().get(id).filter(|m| m.page as usize == page) else { continue };
+                    if m.group_id.is_some() { return None; }
                     let mut all = m.clone();
                     all.for_each_place_mut(|p| points.push(*p));
                     if let (MeasureKind::Clip | MeasureKind::Text | MeasureKind::Box | MeasureKind::Ellipse, Geometry::Polygon { pts, .. }) = (m.kind, &m.geometry) {
@@ -210,18 +318,20 @@ impl App {
                 // Square to the sheet, round everything.
                 let sheet = doc.first_sheet_showing(page)?;
                 let (right, up) = self.sheet_axes(sheet)?;
-                let (xs, ys): (Vec<f64>, Vec<f64>) = points.iter().map(|p| (p.dot(right), p.dot(up))).unzip();
-                let (x0, x1) = (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-                let (y0, y1) = (ys.iter().copied().fold(f64::INFINITY, f64::min), ys.iter().copied().fold(f64::NEG_INFINITY, f64::max));
-                if !(x0.is_finite() && y0.is_finite()) {
-                    return None;
-                }
-                Frame { origin: right * x0 + up * y0, across: right, up, width: x1 - x0, height: y1 - y0 }
+                enclosing_frame(right, up, |axis| {
+                    points.iter().map(|p| p.dot(axis)).fold((f64::INFINITY, f64::NEG_INFINITY), |(min, max), p| (min.min(p), max.max(p)))
+                })?
             }
         };
-        let selection = Selection { page, frame, rows, turning: self.is_turning() };
+        let selection = Selection { page, frame, rows, group_angle: None, turning: self.is_turning() };
         let (across, up) = selection.stretches();
         (across || up).then_some(selection)
+    }
+
+    pub(super) fn picked_group_body_at(&self, sheet: usize, pos: Pos2) -> Option<RowId> {
+        let selection = self.selection()?;
+        if self.doc.as_ref()?.sheet_page(sheet)? != selection.page { return None; }
+        selection.group_body_at(self.pdf_point(sheet, pos)?, measure::PICK_SLACK * self.points_per_screen(sheet))
     }
 
     /// The handle under `pos` on sheet `sheet`, if the frame shows there.
@@ -246,6 +356,7 @@ impl App {
         let Some(selection) = self.selection() else { return };
         let Some((x, y)) = self.pdf_point(sheet, pos) else { return };
         let Some(doc) = self.doc.as_ref() else { return };
+        if doc.sheet_page(sheet) != Some(selection.page) || !selection.shows(handle) { return; }
         let was = selection
             .rows
             .iter()
@@ -261,7 +372,10 @@ impl App {
             _ => vec2(1.0, 0.0),
         };
         let cursor = if selection.turning { CursorIcon::Grabbing } else { stretch_cursor(out) };
-        self.drag = Some(Drag::Reshape(Box::new(Reshape { sheet, handle, turning: selection.turning, cursor, start, frame: selection.frame, was })));
+        self.drag = Some(Drag::Reshape(Box::new(Reshape {
+            sheet, handle, turning: selection.turning, cursor, start, frame: selection.frame,
+            page: selection.page, revision: doc.session.revision(), group_angle: selection.group_angle, was,
+        })));
         self.popup = None;
     }
 
@@ -269,16 +383,23 @@ impl App {
     /// from where the drag began, put on everything as it was then.
     pub(super) fn drag_reshape(&mut self, pos: Pos2, ctrl: bool, shift: bool) {
         let Some(Drag::Reshape(r)) = self.drag.as_ref() else { return };
+        if !self.doc.as_ref().is_some_and(|doc| r.can_continue(doc)) {
+            self.drag = None;
+            if let Some(doc) = self.doc.as_mut() { doc.session.end_merge(); }
+            return;
+        }
         let Some((x, y)) = self.pdf_point(r.sheet, pos) else { return };
         let point = Pt::new(f64::from(x), f64::from(y));
         let f = &r.frame;
+        let mut group_angle = r.group_angle;
         let map = if r.turning {
             let middle = f.to_user(f.width / 2.0, f.height / 2.0);
             let angle_of = |p: Pt| (p.y - middle.y).atan2(p.x - middle.x);
-            let mut angle = angle_of(point) - angle_of(r.start);
+            let mut angle = wrap_angle(angle_of(point) - angle_of(r.start));
             if ctrl {
                 angle = (angle / TURN_STEP).round() * TURN_STEP;
             }
+            group_angle = group_angle.map(|start| wrap_angle(start + angle));
             Affine::rotate_about(middle, angle)
         } else {
             let (hx, hy) = r.handle.at();
@@ -313,8 +434,19 @@ impl App {
             .iter()
             .map(|was| match was {
                 Was::Measure(m) => {
-                    let mut changed = m.transformed(&map);
-                    if let (Some(before), Some(after)) = (&m.extras.text, &mut changed.extras.text) {
+                    let mut changed = if r.turning && group_angle.is_some() && !matches!(m.geometry, Geometry::Ellipse { .. }) {
+                        // A rigid turn needs no box reconstruction: preserve
+                        // every original point, including the callout tip.
+                        let mut changed = m.as_ref().clone();
+                        changed.for_each_place_mut(|p| *p = map.apply(*p));
+                        changed
+                    } else {
+                        m.transformed(&map)
+                    };
+                    if let Some(angle) = group_angle {
+                        changed.group_angle = angle;
+                    } else if let (Some(before), Some(after)) = (&m.extras.text, &mut changed.extras.text) {
+                        // Ungrouped callouts keep their arrow pinned in place.
                         after.callout = before.callout;
                     }
                     changed.meta.modified_ms = Some(now);
@@ -325,6 +457,9 @@ impl App {
             .collect();
         if let Some(doc) = self.doc.as_mut() {
             doc.session.apply_merged(Command::Batch(commands));
+            if let Some(Drag::Reshape(r)) = self.drag.as_mut() {
+                r.revision = doc.session.revision();
+            }
         }
     }
 
@@ -429,6 +564,16 @@ pub(super) fn paint_turn_pointer(ctx: &egui::Context, pos: Pos2) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn group_frame_includes_curve_extrema_along_its_own_axes() {
+        let axis = Pt::new(0.6, 0.8);
+        let along = Pt::new(-0.8, 0.6);
+        let curve = Geometry::CurvedPath { anchors: vec![along * -10.0, along * 10.0], controls: vec![Some(axis * 40.0)] };
+        let m = MeasureMarkup::new(0, MeasureKind::Polylength, curve);
+        let (lo, hi) = group_extent(&m, axis).unwrap();
+        assert!(lo.abs() < 1e-9 && (hi - 20.0).abs() < 1e-9);
+    }
 
     #[test]
     fn a_turned_box_stays_a_box_and_other_drawings_turn_point_by_point() {

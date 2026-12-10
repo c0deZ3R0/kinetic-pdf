@@ -2,10 +2,11 @@
 //! an estimator attaches to it.
 //!
 //! Style and metadata are plain serialisable data kept apart from any tool
-//! logic, so reusable tool presets can be stored later without changing them.
+//! logic. Structural groups carry a name and orientation separate from each
+//! member's own descriptive metadata and geometry.
 //!
 //! PATH: crates/markup-model/src/markup.rs
-//! CONSUMED BY: the app, measurement model, and PDF I/O.
+//! CONSUMED BY: markup-model, the app's session and tools, and pdf-io
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::geom::{self, Pt, Rect};
-use crate::id::{LayerId, MarkupId, PageIndex};
+use crate::id::{LayerId, MarkupGroupId, MarkupId, PageIndex};
 use crate::text::{callout_start, Frame};
 use crate::viewport::ScaleRef;
 
@@ -30,8 +31,21 @@ pub struct Markup {
     /// The layer it is on. See `layers`.
     #[serde(default)]
     pub layer: LayerId,
+    /// Structural membership, scoped to this page. Not the legacy group label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<MarkupGroupId>,
+    /// The group's display name; empty means unnamed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_name: String,
+    /// The orientation of the group's axes, in radians in PDF user space.
+    #[serde(default, skip_serializing_if = "zero_angle")]
+    pub group_angle: f64,
     pub scale_ref: ScaleRef,
     pub extras: Extras,
+}
+
+fn zero_angle(angle: &f64) -> bool {
+    *angle == 0.0
 }
 
 impl Markup {
@@ -45,6 +59,9 @@ impl Markup {
             style: Style::default(),
             meta: MarkupMeta::default(),
             layer: LayerId::DEFAULT,
+            group_id: None,
+            group_name: String::new(),
+            group_angle: 0.0,
             scale_ref: ScaleRef::Page,
             extras: Extras::default(),
         }
@@ -812,7 +829,7 @@ pub struct Extras {
     /// For volumes: metres below (or above) the area.
     pub depth_m: Option<f64>,
     pub slope: Option<Slope>,
-    /// The group the markup belongs to, if any.
+    /// Legacy group metadata (/KPDF /Group); not a structural identity.
     pub group: Option<String>,
     /// Its place among the markups of its layer, larger in front. See
     /// `layers`.

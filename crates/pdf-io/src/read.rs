@@ -1,4 +1,4 @@
-//! Reads Kinetic PDF markups and viewports, plus standard ISO dimension
+//! Reads Kinetic PDF markups, group metadata and viewports, plus standard ISO dimension
 //! annotations from other PDF readers. Private curves are restored only
 //! while their sampled polygon, polyline, or ink fallback is intact.
 //!
@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use markup_model::hash::geom_hash_hex;
 use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, Style, WidthUnit};
-use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
+use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupGroupId, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::curve;
@@ -42,7 +42,8 @@ const ANNOT_KEYS: &[&[u8]] = &[
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
     b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
-    b"Corners", b"Text", b"Z", b"LayerId", curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
+    b"Corners", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
+    curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
 
 /// Scales already read, by the object or contents they came from.
@@ -464,7 +465,15 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
             None => LayerId::DEFAULT,
         },
     };
-    Ok(Markup { id, page, kind, geometry, style, meta, layer, scale_ref, extras })
+    let group_id = text_of(b"GroupId").and_then(|nm| MarkupGroupId::from_nm(&nm));
+    let (group_name, group_angle) = if group_id.is_some() {
+        let name = text_of(b"GroupName").unwrap_or_default();
+        let angle = kpdf.and_then(|k| number(doc, k, b"GroupAngle")).filter(|angle| angle.is_finite()).unwrap_or_default();
+        (name, angle)
+    } else {
+        (String::new(), 0.0)
+    };
+    Ok(Markup { id, page, kind, geometry, style, meta, layer, group_id, group_name, group_angle, scale_ref, extras })
 }
 
 /// A face a text box's appearance is set in, as the file carries it.

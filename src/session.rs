@@ -2,6 +2,8 @@
 //!
 //! The UI never edits them directly: it hands the session a `Command`, which
 //! the session applies and remembers, so any change can be undone and redone.
+//! Structural group edits change membership, names and orientation metadata
+//! in the modern markup store without rewriting member geometry.
 //! Save plans are diffed against the saved state, including scale changes
 //! that affect measurement appearances, so undoing back to the saved state
 //! leaves nothing to save.
@@ -21,7 +23,7 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
-use markup_model::{LayerId, LayerStack, MarkupId, MarkupStore};
+use markup_model::{LayerId, LayerStack, MarkupGroupId, MarkupId, MarkupStore};
 
 use crate::domain::{AnnotEdit, AnnotKey, Changes, DrawStyle, Erasure, Highlight, Markup, MeasureChanges, MeasureMarkup, NewHighlight, Rgb, ScaleChanges, ScaleStore};
 
@@ -92,6 +94,12 @@ pub enum Command {
     /// A measurement changed: a vertex moved, a label typed, a depth set.
     ChangeMeasure(Box<MeasureMarkup>),
     RemoveMeasure(MarkupId),
+    /// Make a new group from the selection, keeping any touched groups whole.
+    GroupMarkups(Vec<MarkupId>),
+    /// Dissolve every group touched by the selection.
+    UngroupMarkups(Vec<MarkupId>),
+    /// Set the name on the entire group containing `member`.
+    RenameGroup { member: MarkupId, name: String },
     /// Several changes made as one, from the details panel editing several
     /// things picked out at once: one step to undo, however many it changed.
     /// Those that change nothing are left out of it, and a batch that changes
@@ -140,6 +148,20 @@ pub struct Look {
 }
 
 #[derive(Clone, Debug)]
+struct GroupState {
+    id: Option<MarkupGroupId>,
+    name: String,
+    angle: f64,
+}
+
+#[derive(Clone, Debug)]
+enum GroupEdit {
+    /// New groups and detached members start unnamed and unrotated.
+    Reset(Option<MarkupGroupId>),
+    Rename(String),
+}
+
+#[derive(Clone, Debug)]
 enum Step {
     PageLabels { before: Vec<Option<String>>, after: Vec<Option<String>> },
     Pinned { before: Vec<crate::pins::Pin>, after: Vec<crate::pins::Pin> },
@@ -154,6 +176,7 @@ enum Step {
     /// A measurement added, taken out, or changed: `before` is how it stood,
     /// `after` how it stands, either being `None` for one that wasn't there.
     Measured { id: MarkupId, before: Option<Box<MeasureMarkup>>, after: Option<Box<MeasureMarkup>> },
+    Grouped { before: Vec<(MarkupId, GroupState)>, after: GroupEdit },
     /// A `Command::Batch`: its steps, undone last first.
     Batch(Vec<Step>),
     /// A drawn markup moved across its page.
@@ -436,11 +459,75 @@ impl Session {
         crate::layering::target_for_new(&mut self.layers, active, preset, colour)
     }
 
-    /// The measurements: lengths, areas and the rest, with their quantities
-    /// kept up to date. Changed through `AddMeasure`, `ChangeMeasure` and
-    /// `RemoveMeasure`, so they undo and save with everything else.
+    /// The modern markups, including drawings, with their quantities kept up
+    /// to date. Commands change them so edits undo and save with everything else.
     pub fn measures(&self) -> &MarkupStore {
         &self.measures
+    }
+
+    /// All members of `id`'s group on its page, including `id` and any hidden
+    /// or locked members. An unknown or ungrouped ID has no members.
+    pub fn group_members(&self, id: MarkupId) -> Vec<MarkupId> {
+        let Some(m) = self.measures.get(id) else { return Vec::new() };
+        let Some(group) = m.group_id else { return Vec::new() };
+        self.measures.group_members(m.page, group).collect()
+    }
+
+    /// Build a group command for at least two distinct modern markups on one
+    /// page. Existing groups are included whole and an unchanged group is a no-op.
+    pub fn group_command(&self, ids: &[MarkupId]) -> Option<Command> {
+        self.group_change(ids, true)?;
+        Some(Command::GroupMarkups(ids.to_vec()))
+    }
+
+    /// Build an ungroup command for the groups touched by a same-page selection.
+    /// Selecting any member is enough, but protected members prevent the edit.
+    pub fn ungroup_command(&self, ids: &[MarkupId]) -> Option<Command> {
+        self.group_change(ids, false)?;
+        Some(Command::UngroupMarkups(ids.to_vec()))
+    }
+
+    /// Rename every same-page member, or clear the name with an empty string.
+    /// Returns no command if any member is protected or all names already match.
+    pub fn rename_group_command(&self, member: MarkupId, name: &str) -> Option<Command> {
+        self.rename_members(member, name)?;
+        Some(Command::RenameGroup { member, name: name.to_owned() })
+    }
+
+    fn rename_members(&self, member: MarkupId, name: &str) -> Option<Vec<MarkupId>> {
+        let members = self.group_change(&[member], false)?;
+        members.iter().any(|&id| self.measures.get(id).is_some_and(|m| m.group_name != name)).then_some(members)
+    }
+
+    /// Validate the selection and return every affected markup's ID. Only the
+    /// modern store participates: legacy drawings cannot move after reopening.
+    /// The page check also isolates groups on duplicated pages.
+    fn group_change(&self, ids: &[MarkupId], grouping: bool) -> Option<Vec<MarkupId>> {
+        if !self.can_edit() { return None; }
+        let page = self.measures.get(*ids.first()?)?.page;
+        let mut members = BTreeSet::new();
+        let mut groups = HashSet::new();
+        for &id in ids {
+            let m = self.measures.get(id)?;
+            if m.page != page || !self.layers.is_editable(m) { return None; }
+            if let Some(group) = m.group_id {
+                groups.insert(group);
+            }
+            if grouping || m.group_id.is_some() {
+                members.insert((id, m.group_id));
+            }
+        }
+        if grouping && members.len() < 2 { return None; }
+        for &group in &groups {
+            for id in self.measures.group_members(page, group) {
+                if !self.layers.is_editable(self.measures.get(id)?) { return None; }
+                members.insert((id, Some(group)));
+            }
+        }
+        if members.is_empty() || (grouping && groups.len() == 1 && members.iter().all(|(_, group)| group.is_some())) {
+            return None;
+        }
+        Some(members.into_iter().map(|(id, _)| id).collect())
     }
 
     /// Takes in the measurements read from the file, keeping any made before
@@ -791,6 +878,12 @@ impl Session {
                 let before = self.set_measure_by(id, None).map(Box::new);
                 (before.map(|before| Step::Measured { id, before: Some(before), after: None }), Vec::new())
             }
+            Command::GroupMarkups(ids) => (self.apply_group_change(&ids, true), Vec::new()),
+            Command::UngroupMarkups(ids) => (self.apply_group_change(&ids, false), Vec::new()),
+            Command::RenameGroup { member, name } => {
+                let step = self.rename_members(member, &name).and_then(|ids| self.apply_group_edit(&ids, GroupEdit::Rename(name)));
+                (step, Vec::new())
+            }
             Command::Batch(commands) => {
                 let mut steps = Vec::new();
                 let mut added = Vec::new();
@@ -820,6 +913,33 @@ impl Session {
                 }
                 (usable.then(|| Step::Erased(Box::new(erasure))), Vec::new())
             }
+        }
+    }
+
+    fn apply_group_change(&mut self, ids: &[MarkupId], grouping: bool) -> Option<Step> {
+        // Revalidate when applied: menu commands may outlive their selection
+        // or the layers' edit permissions.
+        let members = self.group_change(ids, grouping)?;
+        self.apply_group_edit(&members, GroupEdit::Reset(grouping.then(MarkupGroupId::new)))
+    }
+
+    fn apply_group_edit(&mut self, ids: &[MarkupId], after: GroupEdit) -> Option<Step> {
+        let before = ids.iter().map(|&id| {
+            let m = self.measures.get(id)?;
+            Some((id, GroupState { id: m.group_id, name: m.group_name.clone(), angle: m.group_angle }))
+        }).collect::<Option<Vec<_>>>()?;
+        self.set_groups(&before, Some(&after));
+        Some(Step::Grouped { before, after })
+    }
+
+    fn set_groups(&mut self, before: &[(MarkupId, GroupState)], edit: Option<&GroupEdit>) {
+        for (id, original) in before {
+            let (group, name, angle) = match edit {
+                Some(GroupEdit::Reset(group)) => (*group, "", 0.0),
+                Some(GroupEdit::Rename(name)) => (original.id, name.as_str(), original.angle),
+                None => (original.id, original.name.as_str(), original.angle),
+            };
+            self.measures.set_group(*id, group, name, angle);
         }
     }
 
@@ -879,6 +999,7 @@ impl Session {
             Step::Measured { id, before, .. } => {
                 self.set_measure_by(*id, before.as_deref().cloned());
             }
+            Step::Grouped { before, .. } => self.set_groups(before, None),
             Step::Erased(erasure) => {
                 if let Some(at) = self.erasures.iter().rposition(|e| e == &**erasure) {
                     self.erasures.remove(at);
@@ -925,6 +1046,7 @@ impl Session {
             Step::Measured { id, after, .. } => {
                 self.set_measure_by(*id, after.as_deref().cloned());
             }
+            Step::Grouped { before, after } => self.set_groups(before, Some(after)),
             Step::Erased(erasure) => self.push_erasure((**erasure).clone()),
             Step::Batch(steps) => steps.iter().for_each(|step| self.step_forward(step)),
             Step::Moved { uid, by } => {
@@ -942,7 +1064,7 @@ impl Session {
                 Step::Removed(uid) => {
                     wanted.insert(*uid);
                 }
-                Step::PageLabels { .. } | Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
+                Step::PageLabels { .. } | Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Grouped { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
                 Step::Measured { id, .. } => {
                     measures.insert(*id);
                 }
@@ -1790,6 +1912,192 @@ mod tests {
     /// A length measurement on page 0, from (0,0) to (`length`,0).
     fn measure(length: f64) -> MeasureMarkup {
         MeasureMarkup::new(0, markup_model::MarkupKind::Length, markup_model::Geometry::Line { a: markup_model::Pt::new(0.0, 0.0), b: markup_model::Pt::new(length, 0.0) })
+    }
+
+    #[test]
+    fn grouping_modern_markups_is_one_undoable_membership_edit() {
+        let mut s = opened();
+        let mut length = measure(20.0);
+        length.extras.group = Some("Existing group label".into());
+        length.meta.label = "Run".into();
+        let mut drawing = measure(30.0);
+        drawing.kind = markup_model::MarkupKind::Arrow;
+        drawing.extras.z = 12.0;
+        let (a, b) = (length.id, drawing.id);
+        let mut expected = vec![a, b];
+        expected.sort_unstable();
+        s.load_measures(vec![length.clone(), drawing.clone()]);
+        assert!(s.group_members(a).is_empty());
+        assert!(s.ungroup_command(&[a, b]).is_none());
+        assert!(s.group_command(&[a, a]).is_none());
+        assert!(s.group_command(&[a, MarkupId::new()]).is_none());
+        let command = s.group_command(&[b, a, b]).unwrap();
+        assert!(!s.is_dirty() && !s.can_undo(), "building a command changes nothing");
+        s.apply(command);
+        assert_eq!(s.group_members(a), expected);
+        assert_eq!(s.group_members(b), expected);
+        assert!(s.group_command(&[a, b]).is_none(), "already one group");
+        let group = s.measures().get(a).unwrap().group_id.unwrap();
+        length.group_id = Some(group);
+        drawing.group_id = Some(group);
+        assert_eq!(s.measures().get(a), Some(&length));
+        assert_eq!(s.measures().get(b), Some(&drawing));
+        assert!(s.undo() && !s.is_dirty());
+        assert!(s.group_members(a).is_empty());
+        assert!(s.redo() && s.is_dirty());
+        assert_eq!(s.measures().get(a).unwrap().group_id, Some(group));
+
+        let changes = s.begin_save("me".into()).unwrap();
+        assert_eq!(changes.measures.written.len(), 2);
+        assert_eq!(changes.measures.removed.len(), 2);
+        assert!(changes.measures.written.iter().all(|m| m.group_id == Some(group)));
+        s.apply(s.ungroup_command(&[b]).unwrap());
+        assert!(s.saved(&[], Vec::new(), Vec::new()));
+        assert!(s.is_dirty(), "ungrouping during the save still needs saving");
+        assert!(s.group_members(a).is_empty() && s.group_members(b).is_empty());
+        assert!(s.undo() && !s.is_dirty(), "one undo restores the group as saved");
+        assert_eq!(s.group_members(a), expected);
+        assert!(s.redo());
+        assert!(s.group_members(b).is_empty());
+    }
+
+    #[test]
+    fn regrouping_keeps_existing_groups_whole_and_undo_restores_the_old_group() {
+        let mut s = opened();
+        let mut a = measure(20.0);
+        let mut b = measure(30.0);
+        let c = measure(40.0);
+        let old_group = MarkupGroupId::new();
+        for m in [&mut a, &mut b] {
+            m.group_id = Some(old_group);
+            m.group_name = "Canopy".into();
+            m.group_angle = 0.75;
+        }
+        let (a_id, b_id, c_id) = (a.id, b.id, c.id);
+        s.load_measures(vec![a, b, c]);
+        s.apply(s.group_command(&[a_id, c_id]).unwrap());
+        assert_ne!(s.measures().get(a_id).unwrap().group_id, Some(old_group));
+        let mut expected = vec![a_id, b_id, c_id];
+        expected.sort_unstable();
+        assert_eq!(s.group_members(b_id), expected);
+        for id in [a_id, b_id, c_id] {
+            let m = s.measures().get(id).unwrap();
+            assert!(m.group_name.is_empty());
+            assert_eq!(m.group_angle, 0.0);
+        }
+        assert!(s.undo() && !s.is_dirty());
+        assert!(s.group_members(c_id).is_empty());
+        s.apply(s.ungroup_command(&[b_id]).unwrap());
+        let check = |s: &Session, group, name, angle| {
+            for id in [a_id, b_id] {
+                let m = s.measures().get(id).unwrap();
+                assert_eq!((m.group_id, m.group_name.as_str(), m.group_angle), (group, name, angle));
+            }
+        };
+        check(&s, None, "", 0.0);
+        assert!(s.undo() && !s.is_dirty());
+        check(&s, Some(old_group), "Canopy", 0.75);
+        assert!(s.redo());
+        check(&s, None, "", 0.0);
+    }
+
+    #[test]
+    fn renaming_is_one_undoable_save_edit_and_preserves_membership_and_angle() {
+        let mut s = opened();
+        let mut a = measure(20.0);
+        let mut b = measure(30.0);
+        let mut elsewhere = measure(40.0);
+        let group = MarkupGroupId::new();
+        for m in [&mut a, &mut b, &mut elsewhere] {
+            m.group_id = Some(group);
+            m.group_name = "Old name".into();
+            m.group_angle = -0.5;
+        }
+        elsewhere.page = 1;
+        a.meta.name = "Member's own name".into();
+        let (a_id, b_id, elsewhere_id) = (a.id, b.id, elsewhere.id);
+        s.load_measures(vec![a.clone(), b.clone(), elsewhere.clone()]);
+        assert!(s.rename_group_command(a_id, "Old name").is_none());
+        assert!(s.rename_group_command(MarkupId::new(), "New name").is_none());
+        let rename = s.rename_group_command(b_id, "New name").unwrap();
+        assert!(!s.is_dirty() && !s.can_undo());
+        s.apply(rename);
+        for m in [&mut a, &mut b] {
+            m.group_name = "New name".into();
+            assert_eq!(s.measures().get(m.id), Some(&*m));
+        }
+        assert_eq!(s.measures().get(elsewhere_id), Some(&elsewhere));
+        assert!(s.undo() && !s.is_dirty());
+        assert_eq!(s.measures().get(a_id).unwrap().group_name, "Old name");
+        assert!(s.redo() && s.is_dirty());
+        assert_eq!(s.measures().get(a_id), Some(&a));
+
+        let changes = s.begin_save("me".into()).unwrap();
+        assert_eq!(changes.measures.written.len(), 2);
+        assert!(changes.measures.written.contains(&a) && changes.measures.written.contains(&b));
+        assert!(s.saved(&[], Vec::new(), Vec::new()) && !s.is_dirty());
+        s.apply(s.rename_group_command(a_id, "").unwrap());
+        assert!(s.measures().get(b_id).unwrap().group_name.is_empty());
+        assert!(s.undo() && !s.is_dirty());
+        assert_eq!(s.measures().get(b_id), Some(&b));
+    }
+
+    #[test]
+    fn protected_members_are_reported_but_block_group_edits() {
+        let mut s = opened();
+        let mut a = measure(20.0);
+        let mut b = measure(30.0);
+        let c = measure(40.0);
+        let mut elsewhere = measure(50.0);
+        let layer = LayerId::new();
+        let group = MarkupGroupId::new();
+        a.group_id = Some(group);
+        b.group_id = Some(group);
+        b.layer = layer;
+        elsewhere.page = 1;
+        elsewhere.group_id = Some(group);
+        let (a, b, c, elsewhere) = {
+            let ids = (a.id, b.id, c.id, elsewhere.id);
+            s.load_measures(vec![a, b, c, elsewhere]);
+            ids
+        };
+        let mut layers = s.layers().clone();
+        layers.insert(markup_model::Layer::new(layer, "Review"));
+        s.load_layers(layers.clone());
+        assert!(s.group_command(&[c, elsewhere]).is_none());
+        assert!(s.ungroup_command(&[a, elsewhere]).is_none());
+        let ungroup = s.ungroup_command(&[a]).unwrap();
+        let regroup = s.group_command(&[a, c]).unwrap();
+        let rename = s.rename_group_command(a, "Protected group").unwrap();
+        assert!(s.rename_group_command(c, "Not grouped").is_none());
+        let mut expected = vec![a, b];
+        expected.sort_unstable();
+        for (locked, visible) in [(true, true), (false, false)] {
+            layers.set_locked(layer, locked);
+            layers.set_visible(layer, visible);
+            s.load_layers(layers.clone());
+            assert_eq!(s.group_members(a), expected);
+            assert_eq!(s.group_members(elsewhere), vec![elsewhere]);
+            assert!(s.ungroup_command(&[a]).is_none());
+            assert!(s.group_command(&[a, c]).is_none());
+            assert!(s.rename_group_command(a, "Protected group").is_none());
+            s.apply(ungroup.clone());
+            s.apply(regroup.clone());
+            s.apply(rename.clone());
+            assert_eq!(s.group_members(a), expected, "stale commands cannot modify protected groups");
+            assert!(!s.is_dirty() && !s.can_undo());
+        }
+        layers.set_visible(layer, true);
+        s.load_layers(layers);
+        s.block_editing(true);
+        assert!(s.ungroup_command(&[a]).is_none());
+        assert!(s.group_command(&[a, c]).is_none());
+        s.block_editing(false);
+        s.set_signature_discovery(crate::domain::SignatureDiscovery::Present { count: 1 });
+        assert!(s.ungroup_command(&[a]).is_none());
+        assert!(s.group_command(&[a, c]).is_none());
+        assert!(s.rename_group_command(a, "Read-only").is_none());
+        assert_eq!(s.group_members(a), expected);
     }
 
     #[test]

@@ -195,7 +195,7 @@ impl Action {
             Action::ZoomIn => "Ctrl++",
             Action::ZoomOut => "Ctrl+-",
             Action::FitWidth => "Ctrl+0",
-            Action::GoToPage => "Ctrl+G",
+            Action::GoToPage => "Ctrl+L",
             Action::FirstPage => "Home",
             Action::LastPage => "End",
             Action::NextPage => "Page Down",
