@@ -1,5 +1,6 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
-//! keeping textures within budget, drawing markup overlays, and routing page gestures.
+//! keeping textures within budget, drawing markup overlays, and routing page
+//! gestures including open split paths.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -1567,7 +1568,9 @@ impl App {
                         }
                     });
                 }
-                if response.double_clicked_by(egui::PointerButton::Primary) {
+                if response.double_clicked_by(egui::PointerButton::Primary)
+                    || (self.measure_tool == Some(MeasureTool::Split) && response.triple_clicked_by(egui::PointerButton::Primary))
+                {
                     double_clicked = true;
                 }
             }
@@ -1703,6 +1706,12 @@ impl App {
         } else if curve_input {
             self.update_curve_press(curve_started, double_clicked, clicked);
             self.curve_capture = ctx.input(|i| i.pointer.primary_down() && i.focused);
+        } else if self.measure_tool == Some(MeasureTool::Split) {
+            // egui reports a double click on release. Unlike measurement
+            // presses, Split needs that signal even on a later frame.
+            if let Some((sheet, pos)) = clicked.filter(|_| focused) {
+                self.split_click(sheet, pos, double_clicked);
+            }
         } else if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some_and(|t| t.kind().is_some())) {
             self.measure_click(sheet, pos, double_clicked);
         } else if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some()) {

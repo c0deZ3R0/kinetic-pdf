@@ -73,9 +73,8 @@ impl App {
             return Some(ToolKey::Text { arrow });
         }
         match (self.measure_tool, self.tool) {
-            // Calibrating and checking set the page's scale rather than
-            // drawing anything that is kept, so they have nothing to set.
-            (Some(MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify), _) => None,
+            // Scale actions and Split have no markup appearance to set.
+            (Some(MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify | MeasureTool::Split), _) => None,
             (Some(tool), _) => Some(ToolKey::Measure(tool)),
             (None, Some(kind)) => Some(ToolKey::Draw(kind)),
             (None, None) if self.highlighting() => Some(ToolKey::Highlight),

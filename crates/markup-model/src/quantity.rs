@@ -6,7 +6,7 @@
 //! gives an error for the UI to show, never a wrong number.
 //!
 //! PATH: crates/markup-model/src/quantity.rs
-//! CONSUMED BY: the app's measurement tools, summaries, and PDF labels.
+//! CONSUMED BY: the app's measurement tools, summaries, PDF labels, and `split` (polygon validation).
 
 use std::fmt;
 
@@ -198,7 +198,7 @@ struct Areal;
 
 /// Checks an area's outline and cutouts make a shape whose area is the
 /// outline's less the cutouts', giving the cleaned-up rings.
-fn valid_rings(pts: &[Pt], holes: &[Vec<Pt>]) -> Result<(Vec<Pt>, Vec<Vec<Pt>>), QuantityError> {
+pub(crate) fn valid_rings(pts: &[Pt], holes: &[Vec<Pt>]) -> Result<(Vec<Pt>, Vec<Vec<Pt>>), QuantityError> {
     let outline = geom::dedup_ring(pts);
     need(&outline, 3)?;
     if !geom::is_simple(&outline) {
