@@ -1,0 +1,4 @@
+New in this version:
+- Use Split to divide supported markups and measurements without changing the page drawing. Click two or more points across the items on one sheet, then press Enter to split them.
+- The pieces stay independently editable, with quantities recalculated for each piece. One Undo restores all the originals.
+- Split skips hidden or locked layers and leaves unsupported markups intact. Ungroup grouped markups before splitting them.
