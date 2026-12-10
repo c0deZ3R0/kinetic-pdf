@@ -9,7 +9,7 @@
 //! CONSUMED BY: app quantities dock, selection tools and headless table tests.
 
 use markup_model::markup::MarkupKind;
-use markup_model::quantity::{QuantityError, Totals};
+use markup_model::quantity::QuantityError;
 use markup_model::units::{format_area, format_length, format_volume, group_thousands, DisplayUnits, Precision};
 use markup_model::{MarkupId, Quantities};
 
@@ -17,6 +17,7 @@ use egui_extras::{Column, TableBuilder};
 
 use super::*;
 
+mod csv;
 mod structural;
 use structural::{Entry, GroupKey, Parent, Summary};
 
@@ -347,20 +348,6 @@ fn columns(q: Option<Quantities>, units: &DisplayUnits, precision: Precision) ->
     ]
 }
 
-/// The same for a group's or the table's totals, where nothing of a kind
-/// leaves its column empty rather than showing a zero.
-fn total_columns(totals: &Totals, units: &DisplayUnits, precision: Precision) -> [String; 4] {
-    let some = |v: f64| (v > 0.0).then_some(v);
-    let q = Quantities {
-        length_m: some(totals.length_m),
-        area_m2: some(totals.area_m2),
-        perimeter_m: some(totals.perimeter_m),
-        count: (totals.count > 0).then_some(totals.count),
-        ..Quantities::default()
-    };
-    columns(Some(q), units, precision)
-}
-
 /// A volume, or nothing when there's none: its own column, since a depth is
 /// typed into the row beside it.
 fn volume_cell(m3: Option<f64>, units: &DisplayUnits, precision: Precision) -> String {
@@ -369,55 +356,6 @@ fn volume_cell(m3: Option<f64>, units: &DisplayUnits, precision: Precision) -> S
 
 const HEADINGS: [&str; 12] =
     ["Name", "Description", "Author", "Kind", "Page", "Measured", "Length", "Area", "Perimeter", "Depth", "Volume", "Count"];
-
-/// A cell in a CSV file, quoted if it has to be.
-fn cell(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
-    } else {
-        s.to_owned()
-    }
-}
-
-/// A measurement's line in a CSV file: what the table shows, then the raw
-/// numbers in metres and square metres whatever the page is shown in, so a
-/// spreadsheet has something to add up.
-fn csv_line(row: &Row, group: &str, shown: &[String; 4], depth: &str, volume: &str) -> String {
-    let number = |v: Option<f64>| v.map_or(String::new(), |v| format!("{v:.6}"));
-    let q = row.numbers().unwrap_or_default();
-    let note = match &row.result {
-        Ok(q) if q.uncalibrated => "no scale on this page".to_owned(),
-        Ok(_) => String::new(),
-        Err(e) => e.to_string(),
-    };
-    let mut fields = vec![
-        cell(group),
-        cell(&row.name),
-        cell(&row.label),
-        cell(&row.author),
-        cell(row.kind.label()),
-        (row.page + 1).to_string(),
-        cell(&row.text),
-    ];
-    fields.extend(shown[..3].iter().map(|s| cell(s)));
-    fields.extend([cell(depth), cell(volume), cell(&shown[3])]);
-    fields.extend([
-        row.depth_m.map_or(String::new(), |d| format!("{d:.6}")),
-        number(q.length_m),
-        number(q.area_m2),
-        number(q.perimeter_m),
-        number(q.volume_m3),
-        q.count.map_or(String::new(), |c| c.to_string()),
-        number(q.angle_deg),
-        number(q.radius_m),
-        number(q.diameter_m),
-        cell(&note),
-    ]);
-    fields.join(",")
-}
-
-const CSV_HEADINGS: &str = "Group,Name,Description,Author,Kind,Page,Measured,Length,Area,Perimeter,Depth,Volume,Count,\
-Depth (m),Length (m),Area (m2),Perimeter (m),Volume (m3),Count (n),Angle (deg),Radius (m),Diameter (m),Note";
 
 /// An area or volume given `depth` metres, or none: a depth makes it a volume,
 /// and clearing the depth makes it an area again. The one statement of the rule,
@@ -526,19 +464,20 @@ impl App {
         rows
     }
 
-    /// The rows under the heading each belongs to, in the order the headings
-    /// first appear. One nameless group when nothing is grouped.
+    fn quantity_sections(&self, rows: Vec<Row>) -> Vec<(String, Vec<Entry>)> {
+        structural::sections(rows, self.quantity_sort, self.doc.as_ref().map(|d| &d.session))
+    }
+
+    /// The same headings and order as the dock, flattened to detail records
+    /// for CSV and the control API, independent of what the user expanded.
     pub(super) fn quantity_groups(&self, rows: Vec<Row>) -> Vec<(String, Vec<Row>)> {
-        let by = GroupBy::of_column(self.quantity_sort);
-        let mut groups: Vec<(String, Vec<Row>)> = Vec::new();
-        for row in rows {
-            let name = row.group(by);
-            match groups.iter_mut().find(|(n, _)| *n == name) {
-                Some((_, rows)) => rows.push(row),
-                None => groups.push((name, vec![row])),
+        self.quantity_sections(rows).into_iter().map(|(name, entries)| {
+            let mut leaves = Vec::new();
+            for entry in entries {
+                match entry { Entry::Leaf(r) => leaves.push(r), Entry::Group(g) => leaves.extend(g.members) }
             }
-        }
-        groups
+            (name, leaves)
+        }).collect()
     }
 
     /// The units the table is written in: the current page's, since a drawing
@@ -702,35 +641,7 @@ impl App {
 
     /// The whole table as CSV, grouped and ordered as it's shown.
     pub(super) fn quantities_csv(&self) -> String {
-        let (units, precision) = self.quantity_units();
-        // Excel on Windows otherwise often reads UTF-8 CSV as Windows-1252,
-        // turning units such as m² into mÂ².
-        let mut out = format!("\u{feff}{CSV_HEADINGS}");
-        for (name, rows) in self.quantity_groups(self.quantity_rows()) {
-            for row in &rows {
-                let depth = row.depth_m.map_or(String::new(), |d| format_length(d, units.length, precision));
-                let volume = volume_cell(row.numbers().and_then(|q| q.volume_m3), &units, precision);
-                out.push('\n');
-                out.push_str(&csv_line(row, &name, &columns(row.numbers(), &units, precision), &depth, &volume));
-            }
-            // A group's subtotal is a line of its own, so a spreadsheet shows
-            // the same shape as the table.
-            if GroupBy::of_column(self.quantity_sort) != GroupBy::None {
-                let totals: Totals = rows.iter().filter(|r| r.is_measured()).map(|r| &r.result).collect();
-                let shown = total_columns(&totals, &units, precision);
-                // The group, the subtotal in the name column, then blanks as
-                // far as the numbers: description, author, kind, page and
-                // what was measured.
-                let measured = rows.iter().filter(|r| r.is_measured()).count();
-                let mut fields = vec![cell(&name), format!("Subtotal ({measured} measurements)")];
-                fields.extend(std::iter::repeat_n(String::new(), 5));
-                fields.extend(shown[..3].iter().map(|s| cell(s)));
-                fields.extend([String::new(), cell(&volume_cell(Some(totals.volume_m3).filter(|v| *v > 0.0), &units, precision)), cell(&shown[3])]);
-                out.push('\n');
-                out.push_str(&fields.join(","));
-            }
-        }
-        out
+        csv::export(self)
     }
 
     /// The table across the bottom of the window.
@@ -769,7 +680,7 @@ impl App {
         if let Some(error) = failed {
             ui.label(RichText::new(format!("The measurements couldn't be read: {error}")).size(11.5).color(DANGER));
         }
-        let groups = structural::sections(self.quantity_rows(), self.quantity_sort, self.doc.as_ref().map(|doc| &doc.session));
+        let groups = self.quantity_sections(self.quantity_rows());
         let (units, precision) = self.quantity_units();
         let grouped = GroupBy::of_column(self.quantity_sort) != GroupBy::None;
         let expansion_id = Id::unique("quantities-structural-expansion");
@@ -1391,6 +1302,8 @@ fn write_cell(ui: &mut Ui, edit: Option<&mut Edit>, number: bool) -> Option<Stri
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+    use super::csv::{csv_line, CSV_HEADINGS};
+    use markup_model::quantity::Totals;
 
     fn row(label: &str, page: usize, kind: MarkupKind, result: Result<Quantities, QuantityError>) -> Row {
         Row {
@@ -1496,13 +1409,13 @@ pub(super) mod tests {
     fn a_row_becomes_a_line_of_the_file() {
         let row = row("Slab, ground floor", 4, MarkupKind::Area, area(188.0));
         let (shown, depth, volume) = as_shown(&row);
-        let line = csv_line(&row, "Slabs", &shown, &depth, &volume);
+        let line = csv_line(&row, "Slabs", &shown, &depth, &volume, None);
         // The page as people count them, the description quoted for its
         // comma, what the table shows, then the numbers in metres.
         // The group, an empty Name, the description quoted for its comma,
         // then an empty Author.
         assert!(line.starts_with("Slabs,,\"Slab, ground floor\",,Area,5,188.00 m²,,188.00 m²,56.50 m,,,"), "{line}");
-        assert!(line.ends_with(",,188.000000,56.500000,,,,,,"), "the raw numbers, and no note: {line}");
+        assert!(line.ends_with(",,188.000000,56.500000,,,,,,,,"), "the raw numbers, and no note: {line}");
         // One comma of the description's own is inside quotes.
         assert_eq!(line.split(',').count() - 1, CSV_HEADINGS.split(',').count(), "a cell for each heading: {line}");
     }
@@ -1513,7 +1426,7 @@ pub(super) mod tests {
         assert_eq!(no_scale.numbers(), None);
         let (shown, depth, volume) = as_shown(&no_scale);
         assert!(shown.iter().all(|s| s.is_empty()) && depth.is_empty() && volume.is_empty(), "no numbers to show");
-        assert!(csv_line(&no_scale, "", &shown, &depth, &volume).ends_with("no scale on this page"));
+        assert!(csv_line(&no_scale, "", &shown, &depth, &volume, None).ends_with("no scale on this page,,"));
 
         let crossed = row("", 1, MarkupKind::Area, Err(QuantityError::SelfIntersecting));
         let totals: Totals = [no_scale.result, crossed.result, area(10.0)].iter().collect();
