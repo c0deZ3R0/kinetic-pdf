@@ -672,7 +672,10 @@ search with thousands of matches stays quick.
   around its centre. **Keep proportions** is on for a new alignment; untick
   it to stretch width and height independently with the corner handles or
   percentage fields. Turning it back on locks the current ratio without
-  changing the sheet. Ctrl+wheel zooms, the middle button pans, and arrow keys
+  changing the sheet. **Scale / Rotate** (or `R`) switches what the corner
+  handles do: in Rotate they turn the sheet freely about its centre, Shift
+  snapping to 15° steps, and the Angle field takes an exact value; the live
+  overlay and the exported PDF place the sheet the same way. Ctrl+wheel zooms, the middle button pans, and arrow keys
   nudge the sheet (Shift for a larger step). The size field, Centre sheets,
   Reset, and Fit view allow precise adjustment and recovery. Apply commits
   the draft; Cancel or Escape leaves the comparison unchanged.

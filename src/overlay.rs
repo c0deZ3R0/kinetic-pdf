@@ -40,39 +40,80 @@ use pdf_content::lexer::{each_operation_with_inline_length, Operand};
 
 /// Placement of the compared sheet relative to the original. Offsets are
 /// fractions of the original's width and height, so a document alignment
-/// also works for sheets of different paper sizes. Resizing keeps the centre.
+/// also works for sheets of different paper sizes. Resizing and turning keep
+/// the centre. `rotation` is in degrees, clockwise as the sheet is seen.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Alignment {
     pub scale: [f32; 2],
     pub offset: [f32; 2],
+    pub rotation: f32,
 }
 
 impl Default for Alignment {
     fn default() -> Self {
-        Self { scale: [1.0; 2], offset: [0.0; 2] }
+        Self { scale: [1.0; 2], offset: [0.0; 2], rotation: 0.0 }
     }
 }
 
 /// Common top-down placement used by the live comparison and PDF export.
+/// `origins` are the top-left corners of the scaled sheets before the
+/// compared one is turned about its centre by `rotation` degrees.
 pub(crate) struct OverlayLayout {
     pub size: [f32; 2],
     pub origins: [[f32; 2]; 2],
     pub scales: [[f32; 2]; 2],
+    pub rotation: f32,
+}
+
+impl OverlayLayout {
+    /// The affine map `[a, b, c, d, e, f]` taking a point of sheet `side`
+    /// (`size` points, x across and y down from its top-left corner) to the
+    /// overlay, top-down as well: `x' = a x + c y + e`, `y' = b x + d y + f`.
+    pub fn matrix(&self, side: usize, size: [f32; 2]) -> [f32; 6] {
+        let [sx, sy] = self.scales[side];
+        let [x, y] = self.origins[side];
+        if side == 0 || self.rotation == 0.0 {
+            return [sx, 0.0, 0.0, sy, x, y];
+        }
+        let (sin, cos) = self.rotation.to_radians().sin_cos();
+        let half = [size[0] * sx * 0.5, size[1] * sy * 0.5];
+        [
+            cos * sx, sin * sx, -sin * sy, cos * sy,
+            x + half[0] - cos * half[0] + sin * half[1],
+            y + half[1] - sin * half[0] - cos * half[1],
+        ]
+    }
 }
 
 pub(crate) fn overlay_layout(sizes: [[f32; 2]; 2], alignment: Option<Alignment>) -> OverlayLayout {
     let [a, b] = sizes;
     let alignment = alignment.filter(|_| a[0] > 0.0 && b[0] > 0.0);
     let scale = alignment.map_or([1.0; 2], |v| v.scale);
+    // Whole turns are upright; the sign is kept, so a hair's turn anticlockwise
+    // doesn't round up to a whole one clockwise.
+    let rotation = alignment.map_or(0.0, |v| v.rotation) % 360.0;
+    let rotation = if rotation.is_finite() { rotation } else { 0.0 };
     let origin = alignment.map_or([0.0; 2], |v| [
         (a[0] - b[0] * scale[0]) * 0.5 + v.offset[0] * a[0],
         (a[1] - b[1] * scale[1]) * 0.5 + v.offset[1] * a[1],
     ]);
-    let min = [origin[0].min(0.0), origin[1].min(0.0)];
+    // What the compared sheet covers: upright, exactly its scaled box, as it
+    // always was; turned, as far as its corners reach about its centre.
+    let (low, high) = if rotation == 0.0 {
+        (origin, [origin[0] + b[0] * scale[0], origin[1] + b[1] * scale[1]])
+    } else {
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let half = [b[0] * scale[0] * 0.5, b[1] * scale[1] * 0.5];
+        let reach = [cos.abs() * half[0] + sin.abs() * half[1], sin.abs() * half[0] + cos.abs() * half[1]];
+        let centre = [origin[0] + half[0], origin[1] + half[1]];
+        ([centre[0] - reach[0], centre[1] - reach[1]], [centre[0] + reach[0], centre[1] + reach[1]])
+    };
+    let min = [low[0].min(0.0), low[1].min(0.0)];
     OverlayLayout {
-        size: [a[0].max(origin[0] + b[0] * scale[0]) - min[0], a[1].max(origin[1] + b[1] * scale[1]) - min[1]],
+        size: [a[0].max(high[0]) - min[0], a[1].max(high[1]) - min[1]],
         origins: [[-min[0], -min[1]], [origin[0] - min[0], origin[1] - min[1]]],
         scales: [[1.0; 2], scale],
+        rotation,
     }
 }
 
@@ -607,6 +648,9 @@ pub fn write_aligned(original: &Path, compared: &Path, rows: &[[Option<usize>; 2
     if alignments.len() != rows.len() || alignments.iter().flatten().any(|a| a.scale.iter().any(|v| !v.is_finite() || *v <= 0.0) || a.offset.iter().any(|v| !v.is_finite())) {
         return Err("Invalid comparison alignment".into());
     }
+    if alignments.iter().flatten().any(|a| !a.rotation.is_finite()) {
+        return Err("an alignment's angle is not a number".into());
+    }
     let destination = crate::output_safety::inspect_destination(out, &[original, compared])?;
     let mut written = Document::with_version("1.7");
     let pages_id = written.new_object_id();
@@ -661,10 +705,18 @@ pub fn write_aligned(original: &Path, compared: &Path, rows: &[[Option<usize>; 2
             let (name, oc) = (format!("Fm{side}"), format!("OC{side}"));
             xobjects.set(name.as_bytes().to_vec(), Object::Reference(form));
             properties.set(oc.as_bytes().to_vec(), Object::Reference(source.ocg));
-            let [sx, sy] = layout.scales[side];
-            let [x, top] = layout.origins[side];
-            let y = height - top - size[1] * sy;
-            content += &format!("/OC /{oc} BDC q {sx} 0 0 {sy} {x} {y} cm /GSm gs /{name} Do Q EMC\n");
+            // The layout runs top-down; the page, and the sheet's form, bottom-up.
+            // An upright sheet is written exactly as it was before sheets could turn.
+            let placement = if side == 0 || layout.rotation == 0.0 {
+                let [sx, sy] = layout.scales[side];
+                let [x, top] = layout.origins[side];
+                let y = height - top - size[1] * sy;
+                format!("{sx} 0 0 {sy} {x} {y}")
+            } else {
+                let [a, b, c, d, e, f] = layout.matrix(side, size);
+                format!("{a} {} {} {d} {} {}", -b, -c, c * size[1] + e, height - d * size[1] - f)
+            };
+            content += &format!("/OC /{oc} BDC q {placement} cm /GSm gs /{name} Do Q EMC\n");
         }
         let contents = written.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
         page_calls.push((contents, calls));
@@ -901,20 +953,41 @@ mod tests {
     #[test]
     fn centred_alignment_keeps_both_sheets_inside_the_output() {
         let sizes = [[100.0, 200.0], [200.0, 400.0]];
-        let aligned = overlay_layout(sizes, Some(Alignment { scale: [0.5; 2], offset: [-0.25, 0.1] }));
+        let aligned = overlay_layout(sizes, Some(Alignment { scale: [0.5; 2], offset: [-0.25, 0.1], rotation: 0.0 }));
         assert_eq!(aligned.size, [125.0, 220.0]);
         assert_eq!(aligned.origins, [[25.0, 0.0], [0.0, 20.0]]);
         assert_eq!(aligned.scales, [[1.0; 2], [0.5; 2]]);
         let plain = overlay_layout(sizes, None);
         assert_eq!(plain.size, [200.0, 400.0]);
         assert_eq!(plain.origins, [[0.0; 2]; 2]);
-        let alone = overlay_layout([[0.0; 2], sizes[1]], Some(Alignment { scale: [0.5; 2], offset: [-0.25, 0.1] }));
+        let alone = overlay_layout([[0.0; 2], sizes[1]], Some(Alignment { scale: [0.5; 2], offset: [-0.25, 0.1], rotation: 0.0 }));
         assert_eq!(alone.size, sizes[1], "a missing partner must not shrink or move a sheet");
     }
 
     #[test]
+    fn a_turned_sheet_keeps_its_centre_and_the_output_holds_its_corners() {
+        let sizes = [[100.0, 100.0], [200.0, 100.0]];
+        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3;
+        let at = |m: [f32; 6], [x, y]: [f32; 2]| [m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]];
+        let quarter = overlay_layout(sizes, Some(Alignment { rotation: 90.0, ..Alignment::default() }));
+        assert!(close(quarter.size, [100.0, 200.0]), "{:?}", quarter.size);
+        let m = quarter.matrix(1, sizes[1]);
+        assert!(close(at(m, [100.0, 50.0]), [50.0, 100.0]), "the centre stays on the original's");
+        assert!(close(at(m, [0.0, 0.0]), [100.0, 0.0]), "clockwise: the top-left corner goes to the top right");
+        assert!(close(at(quarter.matrix(0, sizes[0]), [0.0, 0.0]), [0.0, 50.0]), "the original makes room above");
+        let slanted = overlay_layout(sizes, Some(Alignment { scale: [0.5, 2.0], offset: [0.3, -0.1], rotation: -30.0 }));
+        let m = slanted.matrix(1, sizes[1]);
+        for corner in [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]] {
+            let [x, y] = at(m, corner);
+            assert!(x > -1e-3 && y > -1e-3 && x < slanted.size[0] + 1e-3 && y < slanted.size[1] + 1e-3, "{corner:?} -> {x}, {y}");
+        }
+        let whole = overlay_layout(sizes, Some(Alignment { rotation: 360.0, ..Alignment::default() }));
+        assert_eq!(whole.matrix(1, sizes[1]), overlay_layout(sizes, Some(Alignment::default())).matrix(1, sizes[1]));
+    }
+
+    #[test]
     fn document_offsets_follow_the_reference_paper_size() {
-        let alignment = Some(Alignment { scale: [0.75; 2], offset: [0.1, -0.2] });
+        let alignment = Some(Alignment { scale: [0.75; 2], offset: [0.1, -0.2], rotation: 0.0 });
         let sizes = [[100.0, 200.0], [120.0, 240.0]];
         let first = overlay_layout(sizes, alignment);
         let double = overlay_layout(sizes.map(|s| s.map(|v| v * 2.0)), alignment);
@@ -1263,7 +1336,7 @@ mod written {
         source.save(&a).unwrap();
         std::fs::copy(&a, &b).unwrap();
         let size = page_size(&source, 1).unwrap();
-        let alignment = Alignment { scale: [1.5, 0.75], offset: [-0.7, 0.8] };
+        let alignment = Alignment { scale: [1.5, 0.75], offset: [-0.7, 0.8], rotation: 25.0 };
         let layout = overlay_layout([size; 2], Some(alignment));
         write_aligned(&a, &b, &[[Some(0), Some(0)]], &[Some(alignment)], &out).unwrap();
         let written = Document::load(&out).unwrap();
@@ -1276,18 +1349,18 @@ mod written {
             assert_eq!(primitives.len(), raw.primitives.len());
             for (actual, original) in primitives.iter().zip(&raw.primitives) {
                 for (actual, point) in actual.points.iter().zip(original.points) {
-                    let expected = [
-                        layout.origins[side][0] + point[0] * layout.scales[side][0],
-                        layout.size[1] - layout.origins[side][1] - (size[1] - point[1]) * layout.scales[side][1],
-                    ];
-                    assert!((actual[0] - expected[0]).abs() < 0.001 && (actual[1] - expected[1]).abs() < 0.001,
+                    let m = layout.matrix(side, size);
+                    let down = size[1] - point[1];
+                    let expected = [m[0] * point[0] + m[2] * down + m[4], layout.size[1] - (m[1] * point[0] + m[3] * down + m[5])];
+                    assert!((actual[0] - expected[0]).abs() < 0.01 && (actual[1] - expected[1]).abs() < 0.01,
                         "side {side}: {actual:?} != {expected:?}");
                 }
             }
         }
         assert_eq!(std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap(), "the source PDFs are unchanged");
         assert!(write_aligned(&a, &b, &[[Some(0), Some(0)]], &[], &out).is_err());
-        assert!(write_aligned(&a, &b, &[[Some(0), Some(0)]], &[Some(Alignment { scale: [f32::NAN; 2], offset: [0.0; 2] })], &out).is_err());
+        assert!(write_aligned(&a, &b, &[[Some(0), Some(0)]], &[Some(Alignment { scale: [f32::NAN; 2], offset: [0.0; 2], rotation: 0.0 })], &out).is_err());
+        assert!(write_aligned(&a, &b, &[[Some(0), Some(0)]], &[Some(Alignment { rotation: f32::NAN, ..Alignment::default() })], &out).is_err());
     }
 
     #[test]
@@ -1359,5 +1432,4 @@ mod written {
         assert_eq!(alone.layers, vec![original], "only the original opposite a blank");
         assert!(compare_layers(&Document::load_mem(&pdf_content::fixtures::stamped_pdf()).unwrap()).is_none(), "any other PDF isn't one");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+    }}

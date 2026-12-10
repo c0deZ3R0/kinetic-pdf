@@ -18,6 +18,9 @@
 //! pages drawn into one image, each in a colour of its own and multiplied
 //! (`paint_some_tinted`): what both draw comes out dark, what only the
 //! original draws red, what only the other draws blue.
+//!
+//! PATH: src/app/compare.rs
+//! CONSUMED BY: src/app/mod.rs (the Compare view), with src/app/compare_align.rs
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -65,19 +68,27 @@ struct AlignEditor {
     zoom: f32,
     pan: Vec2,
     keep_proportions: bool,
+    /// Corner handles turn the sheet about its centre instead of resizing it.
+    rotating: bool,
+    /// The sheet's angle and the pointer's bearing when a turn began.
+    turn_from: Option<(f32, f32)>,
+    /// The corner handle the drag under way was pressed on.
+    handle: Option<usize>,
+    /// The body drag under way began on the sheet, so it moves it.
+    moving: bool,
 }
 
 /// Exact float bits make the placement part of a cached overlay's identity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct AlignmentKey(Option<[u32; 4]>);
+struct AlignmentKey(Option<[u32; 5]>);
 
 impl AlignmentKey {
     fn new(value: Option<Alignment>) -> Self {
-        Self(value.map(|a| [a.scale[0].to_bits(), a.scale[1].to_bits(), a.offset[0].to_bits(), a.offset[1].to_bits()]))
+        Self(value.map(|a| [a.scale[0].to_bits(), a.scale[1].to_bits(), a.offset[0].to_bits(), a.offset[1].to_bits(), a.rotation.to_bits()]))
     }
 
     fn value(self) -> Option<Alignment> {
-        self.0.map(|v| Alignment { scale: [f32::from_bits(v[0]), f32::from_bits(v[1])], offset: [f32::from_bits(v[2]), f32::from_bits(v[3])] })
+        self.0.map(|v| Alignment { scale: [f32::from_bits(v[0]), f32::from_bits(v[1])], offset: [f32::from_bits(v[2]), f32::from_bits(v[3])], rotation: f32::from_bits(v[4]) })
     }
 }
 
@@ -456,7 +467,7 @@ impl Compare {
         let draft = if all { self.alignments.document } else { self.alignments.get([Some(a), Some(b)]) }.unwrap_or_default();
         self.active_row = row;
         self.moving = None;
-        self.aligning = Some(AlignEditor { pair: [a, b], all, draft, zoom: 1.0, pan: Vec2::ZERO, keep_proportions: draft.scale[0] == draft.scale[1] });
+        self.aligning = Some(AlignEditor { pair: [a, b], all, draft, zoom: 1.0, pan: Vec2::ZERO, keep_proportions: draft.scale[0] == draft.scale[1], rotating: false, turn_from: None, handle: None, moving: false });
     }
 
     /// The size a blank put in at row `row` of side `side` takes: the sheet
@@ -920,7 +931,7 @@ impl App {
                     match sheet {
                         Some((page, size, true)) => {
                             pages[side] = Some((page, size));
-                            drawing |= compare.drawings.cell(gpu, &painter, Content::Sheet { side, page }, rect, [size, [0.0; 2]], row.scale, ppp, now, &mut budget);
+                            drawing |= compare.drawings.cell(gpu, &painter, Content::Sheet { side, page }, rect, [size, [0.0; 2]], row.scale, 0.0, ppp, now, &mut budget);
                         }
                         Some((_, _, false)) => paint_blank(&painter, rect, "Blank sheet"),
                         None => paint_missing(&painter, rect),
@@ -996,7 +1007,7 @@ impl App {
                 let rect = Rect::from_min_size(pos2(left, top), overlay_size);
                 let overlay = Content::Overlay { a: pair[0], b: pair[1], alignment: AlignmentKey::new(alignment) };
                 if pages.iter().any(Option::is_some) {
-                    drawing |= compare.drawings.cell(gpu, &painter, overlay, rect, sizes, row.scale, ppp, now, &mut budget);
+                    drawing |= compare.drawings.cell(gpu, &painter, overlay, rect, sizes, row.scale, 0.0, ppp, now, &mut budget);
                 } else {
                     paint_blank(&painter, rect, "Nothing to lay over");
                 }
@@ -1101,9 +1112,11 @@ impl Drawings {
     /// point. What's shown meanwhile is the same content at another size,
     /// stretched, or paper. Says whether its image is still being drawn: a
     /// page still being read has nothing to draw yet, and its reader wakes
-    /// the window when it comes.
+    /// the window when it comes. `turn` shows the finished image turned that
+    /// many degrees clockwise about the middle of `rect`: the alignment
+    /// editor's green sheet, which is drawn once and moved as it is.
     #[allow(clippy::too_many_arguments)]
-    fn cell(&mut self, gpu: &Gpu, painter: &egui::Painter, content: Content, rect: Rect, sizes: [[f32; 2]; 2], scale: f32, ppp: f32, now: f64, budget: &mut f32) -> bool {
+    fn cell(&mut self, gpu: &Gpu, painter: &egui::Painter, content: Content, rect: Rect, sizes: [[f32; 2]; 2], scale: f32, turn: f32, ppp: f32, now: f64, budget: &mut f32) -> bool {
         let size = canvas_size(rect.size(), ppp);
         // Its pages, in the order they're drawn: (side, page), size, tint.
         let pages: Vec<((usize, usize), [f32; 2], Tint)> = match content {
@@ -1141,20 +1154,18 @@ impl Drawings {
                     break;
                 };
                 let Some((uploaded, _)) = self.uploads.get(&key) else { break };
-                let (origin, factor) = match content {
-                    Content::Overlay { alignment, .. } => {
-                        let layout = overlay_layout(sizes, alignment.value());
-                        (layout.origins[key.0], layout.scales[key.0])
-                    }
-                    _ => ([0.0; 2], [1.0; 2]),
+                // The sheet's place in the cell, top-down, in points.
+                let placed = match content {
+                    Content::Overlay { alignment, .. } => overlay_layout(sizes, alignment.value()).matrix(key.0, page_size),
+                    Content::AlignmentSheet { .. } => [1.0, 0.0, 0.0, size[1] as f32 / (k * page_size[1].max(1.0)), 0.0, 0.0],
+                    Content::Sheet { .. } => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                 };
-                let sx = k * factor[0];
-                let sy = if matches!(content, Content::AlignmentSheet { .. }) {
-                    size[1] as f32 / page_size[1].max(1.0)
-                } else {
-                    k * factor[1]
-                };
-                let to_pixels = [sx, 0.0, 0.0, -sy, origin[0] * k, origin[1] * k + page_size[1] * sy];
+                let (sx, sy) = (k * placed[0].hypot(placed[1]), k * placed[2].hypot(placed[3]));
+                // Page points run up from the bottom; the cell's pixels down.
+                let to_pixels = [
+                    k * placed[0], k * placed[1], -k * placed[2], -k * placed[3],
+                    k * (placed[2] * page_size[1] + placed[4]), k * (placed[3] * page_size[1] + placed[5]),
+                ];
                 let tinted = (!matches!(content, Content::Sheet { .. })).then_some(tint);
                 let (reached, spent) = gpu.renderer.paint_some_tinted(&gpu.gl, uploaded, &cell.canvas, to_pixels, sx.max(sy), cell.progress, *budget, tinted, cell.stage == 0);
                 *budget -= spent.max(1.0);
@@ -1177,17 +1188,24 @@ impl Drawings {
             Some(cell) => {
                 cell.used = now;
                 let (texture, renderer) = (cell.canvas.texture(), Arc::clone(&gpu.renderer));
-                let visible = rect.intersect(painter.clip_rect());
+                // Turned, it reaches as far as its corners do.
+                let (sin, cos) = turn.to_radians().sin_cos();
+                let reach = vec2(cos.abs() * rect.width() + sin.abs() * rect.height(), sin.abs() * rect.width() + cos.abs() * rect.height());
+                // A point to spare, so a turned corner isn't shaved where the viewport rounds inward.
+                let visible = Rect::from_center_size(rect.center(), reach).expand(if turn == 0.0 { 0.0 } else { 1.0 }).intersect(painter.clip_rect());
                 if visible.is_positive() {
                     let callback = egui_glow::CallbackFn::new(move |info, painter| {
                         let ppp = info.pixels_per_point;
                         let viewport = info.viewport_in_pixels();
                         let screen = [viewport.width_px as f32, viewport.height_px as f32];
-                        let left = (rect.min.x * ppp - viewport.left_px as f32).round();
-                        let top = (rect.min.y * ppp - viewport.top_px as f32).round();
+                        // An upright image sits on whole pixels; a turned one
+                        // where its outline is drawn.
+                        let snap = |v: f32| if turn == 0.0 { v.round() } else { v };
+                        let left = snap(rect.min.x * ppp - viewport.left_px as f32);
+                        let top = snap(rect.min.y * ppp - viewport.top_px as f32);
                         let to = [left, top, rect.width() * ppp, rect.height() * ppp];
                         if multiply {
-                            renderer.blit_multiply(painter.gl(), texture, to, screen);
+                            renderer.blit_multiply(painter.gl(), texture, to, screen, turn.to_radians());
                         } else {
                             renderer.blit(painter.gl(), texture, to, screen, false);
                         }
@@ -1215,8 +1233,8 @@ mod tests {
 
     #[test]
     fn page_alignment_overrides_the_document_and_tracks_source_pairs() {
-        let document = Alignment { scale: [0.5; 2], offset: [0.1, 0.2] };
-        let custom = Alignment { scale: [0.8; 2], offset: [-0.1, 0.0] };
+        let document = Alignment { scale: [0.5; 2], offset: [0.1, 0.2], rotation: 0.0 };
+        let custom = Alignment { scale: [0.8; 2], offset: [-0.1, 0.0], rotation: 12.5 };
         let mut alignments = Alignments { document: Some(document), pages: HashMap::new() };
         alignments.pages.insert([2, 5], custom);
         assert_eq!(alignments.get([Some(2), Some(5)]), Some(custom));
@@ -1236,7 +1254,7 @@ mod tests {
             side.sizes = Some(vec![[100.0, 200.0]; 2]);
             side.arrange = Some(Arrangement::new(2));
         }
-        let custom = Alignment { scale: [0.75; 2], offset: [0.2, -0.1] };
+        let custom = Alignment { scale: [0.75; 2], offset: [0.2, -0.1], rotation: -3.0 };
         compare.alignment_changed();
         compare.alignments.pages.insert([0, 0], custom);
         compare.sides[0].arrange.as_mut().unwrap().click(0, false, false);
