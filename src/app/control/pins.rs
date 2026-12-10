@@ -92,7 +92,7 @@ impl App {
         checked_batch(items.len())?;
         let placements = items
             .into_iter()
-            .map(|item| markups::Placement { kind: Some("pin".into()), preset: item.preset, page: item.page, anchor: item.anchor, label: item.name, colour: None })
+            .map(|item| markups::Placement { settings: None, name: None, kind: Some("pin".into()), preset: item.preset, page: item.page, anchor: item.anchor, label: item.name, colour: None })
             .collect();
         match self.place_markups(placements, validate_only)? {
             markups::Reply::Placed { ids, .. } => Ok(Reply::Placed { ids }),

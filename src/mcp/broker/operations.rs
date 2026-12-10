@@ -102,6 +102,8 @@ impl Handles {
     fn content(&self, req: &mut Value) -> Result<(), String> {
         if req["operation"] == "status" {
             self.lifts.resolve(&mut req["lift"])?;
+        } else if req["operation"] == "cancel_batch" {
+            self.operations.resolve(&mut req["id"])?;
         }
         Ok(())
     }
@@ -141,6 +143,17 @@ impl Handles {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn cancelling_a_clip_batch_resolves_only_an_operation_from_this_window() {
+        let mut h = Handles::default();
+        let mut reply = json!({"operation":{"id":123,"status":"pending"}});
+        h.reply(&mut reply, "window").unwrap();
+        let mut request = json!({"request":{"operation":"cancel_batch", "id":reply["operation"]["id"]}});
+        assert!(Handles::default().request("kinetic_content", request.as_object_mut().unwrap()).is_err());
+        h.request("kinetic_content", request.as_object_mut().unwrap()).unwrap();
+        assert_eq!(request["request"]["id"], 123);
+    }
+
     #[test]
     fn continuations_are_typed_and_every_next_call_keeps_its_window() {
         let mut h = Handles::default();

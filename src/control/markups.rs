@@ -1,6 +1,7 @@
 //! Markup contract - read, place, edit, reshape and delete markups and measurements.
 //!
-//! Plain request and reply data for one area: everything drawn over a page (measurements,
+//! Plain request and reply data for one area: live property reads and selective copies,
+//! and everything drawn over a page (measurements,
 //! shapes, text boxes, highlights and drawings held the older way). Listing with quantities and totals,
 //! bulk placement and replacement (one undo step, with `validate_only`), bulk edits and geometry
 //! changes, deletion, selection and copying for the user, the Quantities table and its CSV
@@ -16,6 +17,28 @@ use super::{Paging, PdfRect};
 #[cfg(feature = "mcp")]
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
+
+/// Filter aliases: `kind` reports item names; tool names filter by how an
+/// item was drawn. Both discovery and validation use this table.
+pub const FILTER_KINDS: &[&str] = &["length", "polylength", "area", "perimeter", "count", "angle", "radius", "diameter", "volume", "text", "cloud", "highlight", "pen", "box", "ellipse", "line", "arrow", "clip", "drawing", "pin", "measure.length", "measure.polylength", "measure.area", "measure.count", "measure.angle", "measure.radius", "measure.diameter", "text.box", "text.callout", "draw.pen", "draw.rectangle", "draw.ellipse", "draw.line", "draw.arrow"];
+
+#[cfg(feature = "mcp")]
+fn kinds_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({"type":"array", "items":{"type":"string", "enum":FILTER_KINDS}})
+}
+
+/// Stable markup row ids or a snapshot of the current markup selection at dispatch.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(untagged)]
+pub enum Ids { Explicit(Vec<String>), Selected(Selection) }
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Selection { CurrentSelection }
+
+impl From<Vec<String>> for Ids { fn from(ids: Vec<String>) -> Self { Self::Explicit(ids) } }
 
 /// Items per `list` page when no limit is given.
 pub const DEFAULT_ITEMS: u32 = 100;
@@ -50,8 +73,9 @@ pub enum Request {
         layer: Option<String>,
         /// Item kinds such as `area`, `count`, `box`, `highlight` or `drawing` (held
         /// the older way), or tool kinds such as `measure.area` or `draw.rectangle`.
-        /// Any one matches; empty means all.
+        /// Each row's `kind` is the item name; tool names are filter aliases. Any one matches; empty means all.
         #[serde(default)]
+        #[cfg_attr(feature = "mcp", schemars(schema_with = "kinds_schema"))]
         kinds: Vec<String>,
         /// Exact preset name (the Name column a saved preset writes).
         #[serde(default)]
@@ -71,6 +95,16 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// Read live edit-shaped properties for 1–16 ids, or the current selection if ids is omitted.
+    /// Optional fields are edit paths, e.g. settings.style.fill, settings.style.fill_opacity,
+    /// settings.text.align, depth_m, slope_degrees. Unknown paths are refused; known
+    /// but inapplicable paths are reported as absent on each item.
+    Properties { ids: Option<Ids>, #[serde(default)] fields: Vec<String>,
+        /// True returns only id, values and mixed/absent paths; omit repeated capability lists.
+        #[serde(default)] compact: bool },
+    /// Apply only the named live properties from one source to 1–200 other ids as one undo step.
+    /// Width alone needs matching units; to change units, name width_unit too and use a destination that accepts it.
+    CopyProperties { source: String, ids: Ids, fields: Vec<String>, #[serde(default)] validate_only: bool },
     /// Place up to 200 items (20,000 vertices in all) as one undoable edit. Every
     /// item is checked first; if any fails, nothing is placed and the error lists
     /// each failure. With `validate_only`, report per-item results and change nothing.
@@ -81,7 +115,7 @@ pub enum Request {
     },
     /// Replace up to 500 existing ids with a placement batch as one undo step.
     /// Returns the totals of the removed items and of the new items, also on a valid dry run.
-    Replace { ids: Vec<String>, items: Vec<Placement>, #[serde(default)] validate_only: bool },
+    Replace { ids: Ids, items: Vec<Placement>, #[serde(default)] validate_only: bool },
     /// Change up to 200 items by id as one undoable edit. All or nothing, as `place`.
     Edit {
         items: Vec<Edit>,
@@ -96,11 +130,11 @@ pub enum Request {
         validate_only: bool,
     },
     /// Delete up to 500 items by id, any kind `list` gives, as one undoable edit.
-    Delete { ids: Vec<String> },
+    Delete { ids: Ids },
     /// Pick out up to 500 items for the user, as clicking them would; not a document
     /// edit. Items on hidden or locked layers are skipped. `reveal` scrolls to the first.
     Select {
-        ids: Vec<String>,
+        ids: Ids,
         #[serde(default)]
         reveal: bool,
     },
@@ -108,7 +142,7 @@ pub enum Request {
     /// down with `kinetic_content` `paste` on any page or at a point. Measurements,
     /// shapes and drawings this session made can be copied; highlights and drawings
     /// the file holds cannot. Not a document edit.
-    Copy { ids: Vec<String> },
+    Copy { ids: Ids },
     /// The Quantities table's rows as the panel shows them (grouped and ordered as
     /// the user has it), in pages of `limit` rows (default 100, max 500).
     Quantities {
@@ -138,9 +172,9 @@ impl Request {
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
+            Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
-            Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
+            Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
 
@@ -162,6 +196,42 @@ impl Request {
             _ => self.mutates(),
         }
     }
+}
+
+/// Live item values use the edit payload's field names, nesting and units.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct LiveProperties {
+    pub id: String,
+    /// Requested single values only. JSON null is a value, not an absent path.
+    pub values: serde_json::Value,
+    /// All readable paths for this item, including mixed fields.
+    pub supported_fields: Vec<String>,
+    /// Legacy item-level appearance editability, before document-wide guards.
+    /// Use writable_fields to check individual paths.
+    pub writable: bool,
+    /// All paths this item can take as an edit/copy destination. Document-wide
+    /// edit guards still apply; a mixed path may accept one explicit value.
+    #[serde(default)]
+    pub writable_fields: Vec<String>,
+    /// Reshape change tags supported by this item's current geometry and layer.
+    #[serde(default)]
+    pub geometry_changes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixed_fields: Vec<String>,
+    /// Paths explicitly requested that are not readable on this item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_fields: Vec<String>,
+}
+
+/// Compact live-property response, retaining the difference between null, absent and mixed.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PropertyValues {
+    pub id: String,
+    pub values: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mixed_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_fields: Vec<String>,
 }
 
 /// A saved preset, by the group and name `list_tools` or `save_preset` gives.
@@ -231,6 +301,10 @@ impl Anchor {
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Placement {
+    /// Override the Name column for the new item (not the text body or description).
+    pub name: Option<String>,
+    /// Partial preset settings applied before the explicit name and colour overrides.
+    pub settings: Option<serde_json::Value>,
     /// Built-in tool kind from workspace `list_tools`, such as `measure.area`, `draw.rectangle`,
     /// `text.box`, `highlight` or `pin`; keeps current style, layer and measurement settings,
     /// but starts with blank name, description, status and item code.
@@ -323,6 +397,11 @@ pub enum GeometryChange {
     Replace { anchor: Anchor },
     /// Move the whole item by this offset in PDF points. It must stay on the page.
     Move { by: [f32; 2] },
+    /// Clip only: set absolute uniform paper scale, holding this destination PDF point fixed.
+    SetScale { scale: f64, about: [f64; 2] },
+    /// Clip only: set the art x-axis to this absolute counterclockwise angle from
+    /// destination PDF +x, keeping the destination PDF point `about` fixed.
+    SetRotation { degrees: f64, about: [f64; 2] },
     /// Areas and volumes: cut this outline (3 or more points) out of the area.
     AddCutout { anchor: Anchor },
     /// Areas and volumes: remove cutout `number` (one-based, as listed).
@@ -417,6 +496,12 @@ pub struct Item {
     /// example a self-crossing outline). Absent when it measures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
+    /// Current clip width divided by its original paper width.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_scale: Option<f64>,
+    /// Absolute counterclockwise orientation of clip-art +x in destination PDF space, in [0, 360).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clip_rotation_degrees: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -523,6 +608,8 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    Properties { items: Vec<LiveProperties> },
+    PropertyValues { items: Vec<PropertyValues> },
     Listed {
         items: Vec<Item>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -572,9 +659,10 @@ mod tests {
         let place = |validate_only| Request::Place { items: Vec::new(), validate_only };
         assert!(place(false).mutates() && place(false).requires_target());
         assert!(!place(true).mutates() && !place(true).requires_target());
-        assert!(Request::Delete { ids: Vec::new() }.mutates());
+        assert!(Request::Delete { ids: Vec::new().into() }.mutates());
         assert!(!Request::Discard.mutates());
         let pixels = Placement {
+            name: None, settings: None,
             kind: Some("pin".into()),
             preset: None,
             page: 1,

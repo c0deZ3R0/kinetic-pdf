@@ -30,13 +30,19 @@ impl AssistantRender {
 
 pub(super) fn render(pdfium: &Pdfium, bytes: &[u8], job: &AssistantRender) -> Result<AssistantImage, Error> {
     job.check_cancelled()?;
-    let (plan, rgb) = if let Some(blank) = job.blank {
+    let (plan, rgb) = if let Some(blank) = job.blank.filter(|_| !appends(&job.changes)) {
         let plan = Plan::new(blank, job.turns, job.region, job.dpi)?;
         let rgb = blank_with_highlights(&plan, job)?;
         (plan, rgb)
     } else {
         // Borrow the snapshot, not a full copy of a potentially huge PDF,
         // unless there are markups to write into a copy.
+        let synthetic;
+        let (bytes, index) = if let Some(g) = job.blank {
+            let mut pdf = annots::blank_sheet(g);
+            synthetic = { let mut buf = Vec::new(); pdf.save_to(&mut buf).map_err(failed)?; buf };
+            (&synthetic[..], 0)
+        } else { (bytes, job.page) };
         let written;
         let (bytes, edits_left) = if appends(&job.changes) {
             written = with_unsaved(pdfium, bytes, job)?;
@@ -45,7 +51,7 @@ pub(super) fn render(pdfium: &Pdfium, bytes: &[u8], job: &AssistantRender) -> Re
             (bytes, true)
         };
         let doc = pdfium.load_pdf_from_byte_slice(bytes, None).map_err(failed)?;
-        let index = PdfPageIndex::try_from(job.page).map_err(failed)?;
+        let index = PdfPageIndex::try_from(index).map_err(failed)?;
         let mut page = doc.pages().get(index).map_err(failed)?;
         let plan = Plan::new(annots::page_geometry(&page), job.turns, job.region, job.dpi)?;
         job.check_cancelled()?;

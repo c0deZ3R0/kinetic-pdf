@@ -4,11 +4,11 @@ Two tools cover everything drawn over the pages: measurements, shapes, text boxe
 highlights, and drawings held the older way. Both take
 `{"target": …, "request": {"operation": …}}`.
 
-- **`kinetic_read_markups`** (read-only): `list` and `quantities`.
-- **`kinetic_markups`** (writes): `place`, `replace`, `edit`, `reshape`, `delete`, `select`, `copy`,
-  `export_csv`, `preview`, `commit`, `discard`.
+- **`kinetic_read_markups`**: `list`, `quantities` and [`properties`](#read-and-copy-live-properties).
+- **`kinetic_markups`**: `place`, `replace`, `edit`, `copy_properties`, `reshape`, `delete`,
+  `select`, `copy`, `export_csv`, `preview`, `commit`, `discard`.
 
-The same requests run through `kinetic_control` as `{"command": "markups", "request": …}`.
+Discovery advertises the area tools for direct calls. Nested commands and legacy clients can still send the same requests through `kinetic_control` as `{"command": "markups", "request": …}`.
 
 ## Conventions
 
@@ -16,9 +16,11 @@ The same requests run through `kinetic_control` as `{"command": "markups", "requ
   included. `page` is the one-based displayed sheet.
 - **Ids:** measurement, shape and text-box ids look like `KPDF-…`; highlights and older
   drawings have numeric ids (see [Highlights and older drawings](#highlights-and-older-drawings)).
-  Every operation takes any id `list` gives.
+  For `properties`, `replace`, `copy_properties`, `delete`, `select` and `copy`, pass an array of row ids or `"ids":"current_selection"`. Selection is resolved at execution, not when a client builds the request. This does not select vector paths or pins. Use explicit ids when the exact set must stay fixed between calls.
 - **Target:** writes need the latest document target and return the new one. A
   `validate_only` batch, `list`, `quantities`, `select`, `copy` and `discard` do not.
+- **Placement overrides:** `place` items accept a partial `settings` patch and a separate `name`. The patch applies to the preset or built-in defaults first; explicit `colour` and `name` win. `label` still sets the description or text body. These overrides do not change the saved tool.
+- **Capabilities:** `properties` includes `geometry_changes` (for example `move`, `replace`, `set_rotation`). Hidden or locked native items report no geometry changes. Shape validity and document-wide guards are still checked on writes. For read-back use `compact: true` and `fields` on `properties`: `property_values` returns each id, the requested values and mixed/absent paths, without repeating capability lists.
 - **One undo step per batch.** Every item is checked first; if any item fails, nothing
   changes and the error names each failing item (`Item 3: …`). Use `validate_only: true`
   to get a per-item report without editing.
@@ -52,6 +54,49 @@ a shape cannot be trusted (for example a self-crossing outline). Filters: `page`
 and `label` (case-insensitive text). `vertices: true` adds each item's points: outline
 first, then cutouts; a highlight's bands as four corners each. `totals` groups every match by `preset`, `layer`, `page` or `kind`;
 uncalibrated or invalid items are counted in `excluded`, not summed.
+
+## Read and copy live properties
+
+`properties` reads the open session, including unsaved edits. Pass `ids` (1–16) or
+omit it to read the selection; ordinary `list` stays compact. Each item reports:
+
+- `supported_fields`: all paths this item can report. `values` uses the same nesting
+  as `edit` and contains only single values. Optionally pass `fields` (up to 24 paths)
+  to project `values`. Unknown paths are refused; known paths unavailable on an
+  item are listed in `absent_fields` when requested.
+- `mixed_fields`: readable paths with differing values inside the item, such as
+  paragraph alignment. No single value is returned. `null` is different: it is a
+  real value for no fill or for a pattern colour that follows the stroke.
+- `writable_fields`: paths the item accepts as a destination, even if their current
+  values are mixed. Use this rather than the older item-level `writable` flag.
+  Hidden and locked layers and file-held appearances have no writable appearance
+  paths. Document-wide edit guards still apply.
+
+```json
+{"operation":"copy_properties","source":"<area id>","ids":["<rectangle id>"],
+ "fields":["settings.style.stroke","settings.style.opacity","settings.style.fill","settings.style.fill_opacity"]}
+```
+
+Send this to `kinetic_markups` with the latest target. It copies only those paths
+from the live source. A source path must have one readable value and every
+recipient must accept it. Use `validate_only: true` for per-destination checks;
+if any destination fails, nothing changes. Success is one undo step, without
+changing the source, using the clipboard, saving or creating a live link.
+
+**Stroke width:** `settings.style.width_unit` is `Points` (scales with the page)
+or `ScreenPixels` (constant on screen). Copying `settings.style.width` alone
+requires matching units. To transfer both the width and its unit, name both
+paths on a destination with writable `width_unit`. Editable older drawings have
+fixed `ScreenPixels` widths: omit `width_unit` when matching another pixel width.
+There is no implicit conversion. Legacy width and pattern size are stored at
+single precision.
+
+Stroke and fill colours are RGB fractions; their independent opacities are 0–1.
+Depth is in metres and slope is in degrees; 0 clears either. Clip artwork has no
+restylable stroke or fill. On a file-held drawing or highlight, the recorded
+stroke colour is inspectable but may not match its PDF appearance stream. Other
+file-held style values are not extracted; run-level rich text formatting is not
+part of this property catalog. Notes and author metadata use `edit` directly.
 
 ## Read the Quantities table
 

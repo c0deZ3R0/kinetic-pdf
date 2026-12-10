@@ -35,8 +35,18 @@ struct Input {
     /// Also draw unsaved markups and measurements, to check an edit before saving.
     #[serde(default)]
     include_unsaved: bool,
+    /// Optional context beside the PNG. Omit for both; [] skips both reads.
+    include: Option<Vec<ContextPart>>,
+    /// Add bounds_px [left, top, right, bottom] on each positioned text line,
+    /// relative to this PNG (rotation and crop applied). PDF bounds stay exact.
+    #[serde(default)]
+    displayed_bounds: bool,
     target: Option<DocumentTarget>,
 }
+
+#[derive(Clone, Copy, PartialEq, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum ContextPart { Text, Markups }
 
 pub(super) fn tool() -> Tool {
     let schema = schemars::schema_for!(Input).to_value();
@@ -87,18 +97,36 @@ impl Handler {
         // from here without another image.
         let region = Some(render.region);
         let lines = Command::ReadText { page: input.page, detail: TextDetail::Lines, region, offset: 0, limit: Some(LINES) };
-        let text = match self.read_text_now(request(lines), end, cancel).await? {
-            Ok(text) => text,
-            Err(waited) => {
-                let next = "Poll the render operation for its PNG. Poll the text operation, then repeat read_text with the render region.";
-                return Ok(CallToolResult::structured(json!({"target": target, "render_operation": operation, "text_operation": waited.operation, "next": next})));
+        let includes = |part| input.include.as_ref().is_none_or(|v| v.contains(&part));
+        let mut body = json!({"target": target, "render": render});
+        if includes(ContextPart::Text) {
+            match self.read_text_now(request(lines), end, cancel).await? {
+                Ok(text) => {
+                    body["text"] = json!(text);
+                    if input.displayed_bounds {
+                        use crate::raster::assistant::{project, rect};
+                        for (i, line) in text.lines.iter().enumerate() {
+                            if let Some(r) = &line.bounds {
+                                let px = |x: f32, y: f32| project(render.pdf_to_pixel, [x.into(), y.into()]);
+                                let bounds = rect(px(r.left, r.bottom), px(r.right, r.top));
+                                body["text"]["lines"][i]["bounds_px"] = json!(bounds.map(|n| (n * 100.).round() / 100.));
+                            }
+                        }
+                    }
+                }
+                Err(waited) => {
+                    let next = "Poll the render operation for its PNG. Poll the text operation, then repeat read_text with the render region.";
+                    return Ok(CallToolResult::structured(json!({"target": target, "render_operation": operation, "text_operation": waited.operation, "next": next})));
+                }
             }
-        };
-        let list = Markups::List { page: Some(input.page), region, layer: None, kinds: Vec::new(), preset: None, label: None, vertices: false, totals: None, offset: 0, limit: Some(MARKUPS) };
-        let markups = markups_or_error(self.submit(request(Command::Markups { request: list }), end, cancel).await);
+        }
+        if includes(ContextPart::Markups) {
+            let list = Markups::List { page: Some(input.page), region, layer: None, kinds: Vec::new(), preset: None, label: None, vertices: false, totals: None, offset: 0, limit: Some(MARKUPS) };
+            body["markups"] = markups_or_error(self.submit(request(Command::Markups { request: list }), end, cancel).await);
+        }
         let latest = self.submit(request(Command::PollOperation { id: operation.id }), end, cancel).await?;
         let png = latest.image_png.ok_or_else(|| Error::new(ErrorCode::Unavailable, "Image expired or was invalidated; inspect the region again"))?;
-        let mut result = CallToolResult::structured(json!({"target": target, "render": render, "text": text, "markups": markups}));
+        let mut result = CallToolResult::structured(body);
         result.content.push(ContentBlock::image(BASE64_STANDARD.encode(&png), "image/png"));
         Ok(result)
     }

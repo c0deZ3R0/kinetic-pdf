@@ -158,17 +158,7 @@ fn overlaps(b: &PdfBox, r: &PdfBox) -> bool {
     b.left <= r.right && b.right >= r.left && b.bottom <= r.top && b.top >= r.bottom
 }
 
-/// Whether `name` is a tool kind (`measure.area`), an item kind (`area`), or
-/// `highlight` or `drawing`. Item kinds are the model's variant names, lowercased,
-/// so parsing the capitalised name checks against every kind there is.
-fn known_kind(name: &str) -> bool {
-    if name == HIGHLIGHT || name == DRAWING || ToolKey::from_stored(name).is_some() {
-        return true;
-    }
-    let mut chars = name.chars();
-    let capitalised: String = chars.next().map(|first| first.to_uppercase().chain(chars).collect()).unwrap_or_default();
-    serde_json::from_value::<markup_model::MarkupKind>(serde_json::Value::String(capitalised)).is_ok()
-}
+fn known_kind(name: &str) -> bool { contract::FILTER_KINDS.contains(&name) }
 
 /// Outline, then cutouts or strokes, in PDF points.
 fn vertices(geometry: &Geometry) -> Vec<Vec<[f64; 2]>> {
@@ -205,7 +195,9 @@ impl App {
         let sheet = filter.page.map(|page| self.control_page(page)).transpose()?;
         for kind in &filter.kinds {
             if !known_kind(kind) {
-                return Err(invalid(format!("Unknown kind {kind}; use an item kind such as area or highlight, or a tool kind such as measure.area")));
+                let mut error = invalid(format!("Unknown kind {kind}; use an item kind such as area or highlight, or a tool kind such as measure.area"));
+                error.details = Some(Box::new(serde_json::json!({"path":"request.kinds", "value":kind, "allowed":contract::FILTER_KINDS})));
+                return Err(error);
             }
         }
         let doc = self.control_document()?;
@@ -260,6 +252,8 @@ impl App {
                 bounds: entry.extent().map(text::extent),
                 quantities: Quantities::default(),
                 problem: None,
+                clip_scale: None,
+                clip_rotation_degrees: None,
                 depth_m: None,
                 slope_degrees: None,
                 vertices: None,
@@ -267,6 +261,12 @@ impl App {
             match entry {
                 Entry::Measure(m, measured) => {
                     (item.quantities, item.problem) = measured_values(measured);
+                    if let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &m.geometry) {
+                        if let Some(matrix) = art.placement(pts) {
+                            item.clip_scale = Some(matrix[0].hypot(matrix[1]));
+                            item.clip_rotation_degrees = super::super::content::rotation::orientation(matrix);
+                        }
+                    }
                     item.id = m.id.to_nm();
                     item.item_code = m.meta.item_code.clone();
                     item.author = m.meta.author.clone();

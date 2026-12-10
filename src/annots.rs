@@ -22,6 +22,21 @@ use pdfium_render::prelude::*;
 use crate::domain::{AnnotKey, Changes, Highlight, Markup, MarkupKind, PageGeometry, PageNotes, PdfBox, Rgb, TextChar};
 use crate::{markup, selection};
 
+/// A transient single-page backing for capturing and rendering an inserted sheet.
+pub(crate) fn blank_sheet(g: PageGeometry) -> pdf_content::lopdf::Document {
+    use pdf_content::lopdf::{dictionary, Document, Object};
+    let mut pdf = Document::with_version("1.7");
+    let pages = pdf.new_object_id();
+    let b = g.bounds;
+    let page = pdf.add_object(dictionary! { "Type" => "Page", "Parent" => pages,
+        "MediaBox" => vec![Object::Real(b.left), b.bottom.into(), b.right.into(), b.top.into()],
+        "Rotate" => i64::from(g.rotation) * 90, "Resources" => dictionary!{} });
+    pdf.objects.insert(pages, dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page)] }.into());
+    let catalog = pdf.add_object(dictionary! { "Type" => "Catalog", "Pages" => pages });
+    pdf.trailer.set("Root", catalog);
+    pdf
+}
+
 pub const DEFAULT_COLOR: Rgb = [1.0, 0.93, 0.25];
 
 fn err(e: PdfiumError) -> String {

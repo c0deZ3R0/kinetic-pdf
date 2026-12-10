@@ -152,7 +152,7 @@ mod tests {
     /// A highlight over `quads`, placed as markups place highlights.
     fn highlight(app: &mut App, page: u32, quads: Vec<PdfRect>) -> String {
         no_stored_measurements(app);
-        let item = Placement { kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: String::new(), colour: None };
+        let item = Placement { settings: None, name: None, kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: String::new(), colour: None };
         match run(app, C::Markups { request: Markups::Place { items: vec![item], validate_only: false } }).unwrap().data {
             Some(api::Data::Markups(Reply::Placed { ids, .. })) => ids[0].clone(),
             other => panic!("expected an id, got {other:?}"),

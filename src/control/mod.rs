@@ -14,6 +14,7 @@
 pub mod layers;
 pub mod markups;
 pub mod content;
+pub mod content_batch;
 pub mod pins;
 pub mod workspace;
 pub mod sheets;
@@ -436,6 +437,13 @@ pub enum ErrorCode {
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
+    /// Destination's current revision on a rejected target check. Reconcile the
+    /// intended edit with this revision before resubmitting; never auto-replay.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_target: Option<Box<DocumentTarget>>,
+    /// Optional machine-readable diagnostics (for example rejected batch item indices).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<Box<serde_json::Value>>,
 }
 
 impl Error {
@@ -443,6 +451,8 @@ impl Error {
         Self {
             code,
             message: message.into(),
+            current_target: None,
+            details: None,
         }
     }
 }

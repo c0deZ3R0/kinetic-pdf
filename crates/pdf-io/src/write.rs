@@ -1,8 +1,10 @@
-//! Appending measurement markups, viewports and scales to a PDF as an
-//! incremental update: the original bytes stay exactly as they were, with the
-//! new and changed objects after them.
+//! Append markups, viewports, scales and layers as a PDF incremental update.
+//! Original bytes stay untouched; replacement clips keep their annotation slots.
+//!
+//! PATH: crates/pdf-io/src/write.rs
+//! CONSUMED BY: pdf_io::append, Kinetic PDF saves and unsaved verification renders
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use markup_model::hash::geom_hash_hex;
 use markup_model::markup::{MetaValue, WidthUnit};
@@ -98,9 +100,9 @@ pub struct Changes<'a> {
 /// bytes stay as they are, with the new and changed objects after them.
 /// `now_ms` stamps what's written.
 ///
-/// A markup that is in both `removed` and `markups` is written again in place
-/// of what was there, which is how one is changed: the annotation is replaced
-/// under the same /NM.
+/// A markup in both `removed` and `markups` is replaced under the same /NM.
+/// Replacing an unambiguous clip on the same page keeps its `/Annots` slot;
+/// it does not change how the page stacks the other entries.
 pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i64) -> Result<Vec<u8>, Error> {
     let Changes { viewport_pages, markups, removed, layers } = *changes;
     let previous = Document::load_mem(&bytes)?;
@@ -119,13 +121,9 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         (None, _) => HashMap::new(),
     };
 
-    // Taken out first, so a markup written again lands after what's left.
-    let mut by_page: HashMap<PageIndex, Vec<&str>> = HashMap::new();
+    let mut by_page: HashMap<ObjectId, AnnotationChanges> = HashMap::new();
     for gone in removed {
-        by_page.entry(gone.page).or_default().push(&gone.nm);
-    }
-    for (page, names) in by_page {
-        remove_annotations(&mut update, page_id(page)?, &names)?;
+        by_page.entry(page_id(gone.page)?).or_default().removed.insert(&gone.nm);
     }
 
     for &page in viewport_pages {
@@ -163,8 +161,19 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         };
         let mut annot = annot;
         crate::layers::tag(&mut annot, m.layer, &groups);
-        let annot = update.new_document.add_object(annot);
-        push_annotation(&mut update, page, annot)?;
+        let changes = by_page.entry(page).or_default();
+        if m.kind == MarkupKind::Clip {
+            let nm = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
+            if changes.removed.contains(nm.as_str()) {
+                let index = changes.added.len();
+                // A repeated name isn't enough to identify a replacement slot.
+                changes.clips.entry(nm).and_modify(|slot| *slot = None).or_insert(Some(index));
+            }
+        }
+        changes.added.push(Some(update.new_document.add_object(annot).into()));
+    }
+    for (page, changes) in by_page {
+        changes.apply(&mut update, page)?;
     }
 
     let mut out = Vec::new();
@@ -469,61 +478,84 @@ pub(crate) fn kpdf(
     k
 }
 
-/// Adds annotation `annot` to the end of page `page`'s /Annots in `update`.
-fn push_annotation(update: &mut IncrementalDocument, page: ObjectId, annot: ObjectId) -> Result<(), Error> {
-    update.opt_clone_object_to_new_document(page)?;
-    // An /Annots array that's an object of its own changes there; one written
-    // into the page changes with the page.
-    let own_object = update.new_document.get_dictionary(page)?.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
-    let annots = match own_object {
-        Some(array) => {
-            update.opt_clone_object_to_new_document(array)?;
-            update.new_document.get_object_mut(array)?.as_array_mut()?
-        }
-        None => {
-            let page = update.new_document.get_dictionary_mut(page)?;
-            if !page.has(b"Annots") {
-                page.set("Annots", Vec::<Object>::new());
-            }
-            page.get_mut(b"Annots")?.as_array_mut()?
-        }
-    };
-    annots.push(annot.into());
-    Ok(())
+/// Changes to one page's `/Annots`. Only explicit clip replacements use an
+/// existing slot; all other additions keep their original append behavior.
+#[derive(Default)]
+struct AnnotationChanges<'a> {
+    removed: HashSet<&'a str>,
+    added: Vec<Option<Object>>,
+    clips: HashMap<String, Option<usize>>,
 }
 
-/// Takes the annotations named `names` out of page `page`'s /Annots.
-fn remove_annotations(update: &mut IncrementalDocument, page: ObjectId, names: &[&str]) -> Result<(), Error> {
-    update.opt_clone_object_to_new_document(page)?;
-    let own_object = update.new_document.get_dictionary(page)?.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
-    if let Some(array) = own_object {
-        update.opt_clone_object_to_new_document(array)?;
+impl AnnotationChanges<'_> {
+    fn apply(mut self, update: &mut IncrementalDocument, page: ObjectId) -> Result<(), Error> {
+        update.opt_clone_object_to_new_document(page)?;
+        let dict = update.new_document.get_dictionary(page)?;
+        let own_object = dict.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
+        let entries: &[Object] = match own_object {
+            Some(array) => {
+                update.opt_clone_object_to_new_document(array)?;
+                update.new_document.get_object(array)?.as_array()?
+            }
+            None => match dict.get(b"Annots").and_then(Object::as_array) {
+                Ok(entries) => entries,
+                Err(_) if !dict.has(b"Annots") => &[],
+                Err(_) if self.added.is_empty() => return Ok(()),
+                Err(error) => return Err(error.into()),
+            },
+        };
+
+        let names: Vec<_> = if self.removed.is_empty() {
+            Vec::new()
+        } else {
+            entries.iter().map(|entry| annotation_name(update, entry).filter(|nm| self.removed.contains(nm.as_str()))).collect()
+        };
+        let drops_entries = names.iter().any(Option::is_some);
+        if !drops_entries && self.added.is_empty() {
+            return Ok(());
+        }
+        let entries = match own_object {
+            Some(array) => update.new_document.get_object_mut(array)?.as_array_mut()?,
+            None => {
+                let page = update.new_document.get_dictionary_mut(page)?;
+                if !page.has(b"Annots") {
+                    page.set("Annots", Vec::<Object>::new());
+                }
+                page.get_mut(b"Annots")?.as_array_mut()?
+            }
+        };
+        if !drops_entries {
+            entries.extend(self.added.into_iter().flatten());
+            return Ok(());
+        }
+
+        let mut counts = HashMap::new();
+        for name in names.iter().flatten().filter(|nm| self.clips.contains_key(*nm)) {
+            *counts.entry(name.as_str()).or_insert(0) += 1;
+        }
+        let mut output = Vec::with_capacity(entries.len() + self.added.len());
+        for (entry, name) in std::mem::take(entries).into_iter().zip(&names) {
+            match name.as_deref() {
+                None => output.push(entry),
+                // Ambiguous names keep the prior remove-then-append behavior.
+                Some(nm) if counts.get(nm) == Some(&1) => {
+                    if let Some(Some(slot)) = self.clips.get(nm) {
+                        output.extend(self.added[*slot].take());
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        output.extend(self.added.into_iter().flatten());
+        *entries = output;
+        Ok(())
     }
-    // Which entries to drop, read before the array is borrowed to change it.
-    let annots = match own_object {
-        Some(array) => update.new_document.get_object(array)?.as_array()?.clone(),
-        None => update.new_document.get_dictionary(page)?.get(b"Annots").and_then(Object::as_array).cloned().unwrap_or_default(),
+}
+
+fn annotation_name(update: &IncrementalDocument, entry: &Object) -> Option<String> {
+    let dict = match entry {
+        Object::Reference(id) => update.new_document.get_dictionary(*id).ok().or_else(|| update.get_prev_documents().get_dictionary(*id).ok())?,
+        _ => entry.as_dict().ok()?,
     };
-    let dropped: Vec<usize> = annots
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            let dict = match entry {
-                Object::Reference(id) => update.new_document.get_dictionary(*id).ok().or_else(|| update.get_prev_documents().get_dictionary(*id).ok()),
-                Object::Dictionary(d) => Some(d),
-                _ => None,
-            };
-            dict.and_then(|d| d.get(b"NM").ok()).and_then(|nm| pdf_content::lopdf::decode_text_string(nm).ok()).is_some_and(|nm| names.contains(&nm.as_str()))
-        })
-        .map(|(i, _)| i)
-        .collect();
-    if dropped.is_empty() {
-        return Ok(());
-    }
-    let kept: Vec<Object> = annots.into_iter().enumerate().filter(|(i, _)| !dropped.contains(i)).map(|(_, entry)| entry).collect();
-    match own_object {
-        Some(array) => *update.new_document.get_object_mut(array)? = Object::Array(kept),
-        None => update.new_document.get_dictionary_mut(page)?.set("Annots", kept),
-    }
-    Ok(())
+    pdf_content::lopdf::decode_text_string(dict.get(b"NM").ok()?).ok()
 }

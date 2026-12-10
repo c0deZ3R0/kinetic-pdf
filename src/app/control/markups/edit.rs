@@ -3,26 +3,47 @@
 //! Edits change what a measurement is called and priced as, its style (a saved
 //! preset or a settings patch validated as presets are), layer, depth and slope, as
 //! the details panel does. Depth follows the Quantities table's rule. Reshapes
-//! replace points, move, add or remove cutouts and add count marks, checked with
+//! move items, scale/rotate editable clips, replace points, change cutouts or add count marks, checked with
 //! the same rules as placement (`place::check_shape`). Highlights and drawings
 //! held the older way go through `older`. Every item in a batch is checked before
 //! any is applied; the batch is one undo step.
 //!
 //! PATH: src/app/control/markups/edit.rs
-//! CONSUMED BY: src/app/control/markups.rs (edit, reshape)
+//! CONSUMED BY: the markups area (edit, reshape, copy_properties)
 use super::place::{self, check_shape, MOST_LABEL};
 use super::*;
 use crate::app::tools::{ToolKey, ToolSettings};
 use crate::control::markups::{Edit, GeometryChange, Reshape, MAX_BATCH, MAX_VERTICES};
 use markup_model::{Geometry, LayerId, Markup, MarkupKind as Kind, Pt, Slope};
 
+/// Shape-specific operations before document and layer guards. Used by discovery
+/// and refusal messages; point validity is still checked by the requested edit.
+pub(super) fn geometry_changes(m: &Markup) -> Vec<String> {
+    let mut changes = vec!["move"];
+    if matches!(ToolKey::of_markup(m), Some(ToolKey::Measure(_) | ToolKey::Draw(_))) { changes.push("replace"); }
+    if let Geometry::Polygon { pts, holes } = &m.geometry {
+        if m.kind == Kind::Clip && m.extras.clip.as_ref().is_some_and(|art| art.placement(pts).is_some()) {
+            changes.push("set_scale");
+            if holes.is_empty() { changes.push("set_rotation"); }
+        }
+        if matches!(m.kind, Kind::Area | Kind::Volume) {
+            changes.push("add_cutout");
+            if !holes.is_empty() { changes.push("remove_cutout"); }
+        }
+    }
+    if matches!(m.geometry, Geometry::Points { .. }) { changes.push("add_marks"); }
+    changes.into_iter().map(str::to_owned).collect()
+}
+
 /// Steepest slope accepted, in degrees.
 const STEEPEST: f64 = 89.0;
 
 /// Kinds whose plan lengths or areas a slope corrects.
-fn takes_slope(kind: Kind) -> bool {
+pub(super) fn takes_slope(kind: Kind) -> bool {
     matches!(kind, Kind::Length | Kind::Polylength | Kind::Area | Kind::Perimeter | Kind::Volume)
 }
+
+pub(super) fn takes_depth(kind: Kind) -> bool { matches!(kind, Kind::Area | Kind::Volume) }
 
 /// Settings an existing item takes through its own fields, not a settings patch:
 /// depth and slope keep their kind rules, and an item's layer is moved with `layer`.
@@ -36,7 +57,7 @@ const PATCH_ELSEWHERE: [(&str, &str); 4] = [
 /// A depth for an area or volume, by the Quantities table's rule (see
 /// `quantities::with_depth`); 0 clears it.
 fn deepened(m: &Markup, depth_m: f64) -> Result<Markup, Error> {
-    if !matches!(m.kind, Kind::Area | Kind::Volume) {
+    if !takes_depth(m.kind) {
         return Err(invalid("Only areas and volumes take a depth"));
     }
     if !depth_m.is_finite() || !(0.0..=100_000.0).contains(&depth_m) {
@@ -57,7 +78,20 @@ fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
     }
     let settings = super::super::tools::patched_settings(ToolSettings::of_markup(m), patch.clone())?;
     let mut restyled = m.clone();
-    settings.apply(&mut restyled);
+    if patch.get("defaults").is_some() {
+        settings.apply(&mut restyled);
+    } else {
+        // An appearance-only edit must not normalize unrelated metadata, clear an
+        // ellipse fill, or restyle rich text just because a border was copied.
+        if patch.get("style").is_some() { restyled.style = settings.style.clone(); }
+        if patch.get("text").is_some() {
+            if let Some(text) = &m.extras.text {
+                let mut updated = settings.text.apply(text);
+                if patch.pointer("/text/align").is_some() { updated = updated.aligned(settings.text.align); }
+                restyled.extras.text = Some(updated);
+            }
+        }
+    }
     Ok(restyled)
 }
 
@@ -91,30 +125,36 @@ impl App {
     pub(super) fn edit_markups(&mut self, items: Vec<Edit>, validate_only: bool) -> Result<Reply, Error> {
         check_batch(items.len(), MAX_BATCH)?;
         self.control_measurements()?;
+        self.apply_markup_edits(items.into_iter().map(Ok).collect(), validate_only)
+    }
+
+    /// Common validation and commit for edits and selective copies. A copy can
+    /// supply a property-specific failure at a destination's original index.
+    /// Callers check the batch size and document editability before this step.
+    pub(super) fn apply_markup_edits(&mut self, items: Vec<Result<Edit, Error>>, validate_only: bool) -> Result<Reply, Error> {
+        let count = items.len();
         let mut failures = Vec::new();
         let mut edited = Vec::new();
         let mut older = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            if items[..index].iter().any(|earlier| earlier.id == item.id) {
-                failures.push((index, invalid("This id is already edited earlier in the batch; merge the changes")));
-                continue;
-            }
-            let result = match self.row_of(&item.id) {
-                Ok(RowId::Measure(_)) => self.edited(item).map(|change| edited.push(change)),
-                Ok(row) => self.edited_older(row, item).map(|commands| older.extend(commands)),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                failures.push((index, error));
-            }
+        let mut ids = Vec::with_capacity(count);
+        for (index, item) in items.into_iter().enumerate() {
+            let result = item.and_then(|item| {
+                if ids.contains(&item.id) {
+                    return Err(invalid("This id is already edited earlier in the batch; merge the changes"));
+                }
+                let row = self.row_of(&item.id);
+                let result = match row {
+                    Ok(RowId::Measure(_)) => self.edited(&item).map(|change| edited.push(change)),
+                    Ok(row) => self.edited_older(row, &item).map(|commands| older.extend(commands)),
+                    Err(error) => Err(error),
+                };
+                ids.push(item.id);
+                result
+            });
+            if let Err(error) = result { failures.push((index, error)); }
         }
-        if validate_only {
-            return Ok(checks(items.len(), &failures));
-        }
-        if !failures.is_empty() {
-            return Err(batch_failure("edited", items.len(), failures));
-        }
-        let ids = items.into_iter().map(|item| item.id).collect();
+        if validate_only { return Ok(checks(count, &failures)); }
+        if !failures.is_empty() { return Err(batch_failure("edited", count, failures)); }
         let mut commands = self.with_layer_moves(edited);
         commands.extend(older);
         self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));
@@ -205,7 +245,7 @@ impl App {
         check_batch(items.len(), MAX_BATCH)?;
         let vertices = |item: &Reshape| match &item.change {
             GeometryChange::Replace { anchor } | GeometryChange::AddCutout { anchor } | GeometryChange::AddMarks { anchor } => anchor.vertex_count(),
-            GeometryChange::Move { .. } | GeometryChange::RemoveCutout { .. } => 0,
+            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::SetRotation { .. } | GeometryChange::RemoveCutout { .. } => 0,
         };
         if items.iter().map(vertices).sum::<usize>() > MAX_VERTICES {
             return Err(invalid(format!("A batch may have at most {MAX_VERTICES} vertices; split it")));
@@ -252,6 +292,26 @@ impl App {
             GeometryChange::Replace { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
                 replace_points(&mut m, &resolved.points)?;
+            }
+            GeometryChange::SetRotation { degrees, about } => {
+                let (Kind::Clip, Some(art), Geometry::Polygon { pts, holes }) = (m.kind, &m.extras.clip, &mut m.geometry) else {
+                    let allowed = geometry_changes(&m);
+                    let mut error = invalid(format!("set_rotation requires an editable clip; supported changes: {}", allowed.join(", ")));
+                    error.details = Some(Box::new(serde_json::json!({"path":"change.type", "value":"set_rotation", "allowed":allowed})));
+                    return Err(error);
+                };
+                if !holes.is_empty() { return Err(invalid("Cannot rotate a clip with cutouts")); }
+                let matrix = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;
+                super::super::content::rotation::set_orientation(pts, matrix, *degrees, Pt::new(about[0], about[1]))?;
+            }
+            GeometryChange::SetScale { scale, about } => {
+                let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &mut m.geometry) else { return Err(invalid("set_scale requires an editable clip")); };
+                if !scale.is_finite() || *scale <= 0.0 || !about.iter().all(|p| p.is_finite()) { return Err(invalid("Expected a finite positive scale and finite about point")); }
+                let a = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;
+                let ratio = scale / a[0].hypot(a[1]);
+                let pivot = Pt::new(about[0], about[1]);
+                for p in pts.iter_mut() { *p = pivot + (*p - pivot) * ratio; }
+                if (pts[1]-pts[0]).len()==0.0 || (pts[3]-pts[0]).len()==0.0 { return Err(invalid("Scale collapses the clip")); }
             }
             GeometryChange::Move { by } => {
                 if !by.iter().all(|n| n.is_finite()) {

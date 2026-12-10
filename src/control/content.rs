@@ -38,6 +38,7 @@ pub enum Request {
     Cut {
         page: u32,
         region: Region,
+        #[cfg_attr(feature = "mcp", schemars(schema_with = "optional_clipboard_position"))]
         #[serde(default)]
         place_at: Option<PlaceAt>,
     },
@@ -57,7 +58,14 @@ pub enum Request {
     /// Put what's on the clipboard down as new markups, as Ctrl+V does: a
     /// clip or cut piece, or markups copied in any window of the app. One
     /// undoable edit.
-    Paste { place_at: PlaceAt },
+    Paste {
+        #[cfg_attr(feature = "mcp", schemars(schema_with = "clipboard_position"))]
+        place_at: PlaceAt,
+    },
+    /// Capture up to 16 regions and place them as editable clips in one undo step. No clipboard or save. Poll the returned operation for ordered placement receipts.
+    PlaceBatch { items: Vec<super::content_batch::Item> },
+    /// Cancel a still-pending batch using its operation id. A completed batch cannot be cancelled; use Undo.
+    CancelBatch { id: u64 },
     /// Whether cut or clip `lift` has finished, and what came of it.
     Status { lift: u64 },
 }
@@ -68,7 +76,8 @@ impl Request {
         match self {
             Request::Erase { .. } | Request::Cut { .. } | Request::Paste { .. } => true,
             Request::Clip { place_at, .. } => place_at.is_some(),
-            Request::Status { .. } => false,
+            Request::PlaceBatch { .. } => true,
+            Request::Status { .. } | Request::CancelBatch { .. } => false,
         }
     }
 
@@ -88,9 +97,26 @@ pub enum Region {
     Outline(Vec<[f32; 2]>),
 }
 
+// Keep the existing Rust/wire placement type and legacy null defaults, but do
+// not advertise a clip-only parameter as a valid operation on a cut or paste.
+#[cfg(feature = "mcp")]
+fn clipboard_position(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = <PlaceAt as schemars::JsonSchema>::json_schema(generator);
+    let properties = schema.get_mut("properties").and_then(|v| v.as_object_mut()).expect("PlaceAt object schema");
+    properties.retain(|key, _| matches!(key.as_str(), "page" | "at"));
+    schema
+}
+#[cfg(feature = "mcp")]
+fn optional_clipboard_position(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = clipboard_position(generator);
+    schema.insert("type".into(), serde_json::json!(["object", "null"]));
+    schema
+}
+
 /// Where to put a piece down.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[derive(Default)]
 #[serde(deny_unknown_fields)]
 pub struct PlaceAt {
     /// One-based displayed page.
@@ -99,6 +125,16 @@ pub struct PlaceAt {
     /// the same place on a sheet the same size, as Ctrl+Shift+V does.
     #[serde(default)]
     pub at: Option<[f32; 2]>,
+    /// Clip only: source-page PDF point to map to `at`. At zero rotation the source PDF axes are preserved.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub source_point: Option<[f32; 2]>,
+    /// Clip only: positive uniform multiplier of original paper dimensions (default 1).
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub scale: Option<f64>,
+    /// Clip only: turn counterclockwise in destination PDF space about `at` (or the
+    /// placed centre). Relative to source PDF axes with a landmark, displayed orientation otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_degrees: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -129,6 +165,9 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         render: Option<Operation>,
     },
+    /// Completed batch, in input order; returned by poll_operation.
+    BatchPlaced { items: Vec<super::content_batch::Placed> },
+    BatchCancelled,
     /// What came of a lift: its size in points, the markups it was put down as,
     /// or why it failed. The piece stays on the clipboard to paste again.
     Lift {

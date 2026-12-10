@@ -17,6 +17,8 @@
 //! CONSUMED BY: cargo test (one test per process: it redirects APPDATA/LOCALAPPDATA)
 #![cfg(all(windows, feature = "mcp"))]
 mod common;
+#[path = "control_live/clips.rs"]
+mod clips;
 use base64::{Engine, prelude::BASE64_STANDARD};
 use eframe::{egui, App as _};
 use kinetic_pdf::{
@@ -197,7 +199,7 @@ impl Live {
 
 /// A highlight placement over `quads` with a note, in a light blue.
 fn highlight_at(page: u32, quads: Vec<PdfRect>, note: &str) -> Placement {
-    Placement { kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: note.into(), colour: Some([0.2, 0.8, 1.0]) }
+    Placement { name: None, settings: None, kind: Some("highlight".into()), preset: None, page, anchor: Anchor::Quads { quads }, label: note.into(), colour: Some([0.2, 0.8, 1.0]) }
 }
 
 fn inside(inner: &PdfRect, outer: &PdfRect) -> bool {
@@ -262,7 +264,7 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
 
     // A single visual read must return the same evidence as separate calls, not
     // just an image. Inspect the known cropped/rotated text highlight.
-    let inspect = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad}}}));
+    let inspect = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad,"displayed_bounds":true}}}));
     let combined = &inspect["result"];
     assert_ne!(combined["isError"],true,"{}",combined["structuredContent"]);
     let context = &combined["structuredContent"];
@@ -270,6 +272,12 @@ fn positions_round_trip_into_highlights(live: &mut Live) {
     assert!(context["text"]["lines"].as_array().is_some_and(|lines| !lines.is_empty()));
     assert!(context["markups"]["value"]["items"].as_array().unwrap().iter().any(|a| a["label"] == "clipped roundtrip"));
     assert_eq!(combined["content"][1]["mimeType"],"image/png");
+    let bounds = context["text"]["lines"][0]["bounds_px"].as_array().unwrap();
+    assert!(bounds[0].as_f64() < bounds[2].as_f64() && bounds[1].as_f64() < bounds[3].as_f64());
+    let image = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"kinetic_inspect_region","arguments":{"page":2,"region":quad,"include":[]}}}));
+    let body = &image["result"]["structuredContent"];
+    assert!(body.get("text").is_none() && body.get("markups").is_none());
+    assert_eq!(image["result"]["content"][1]["mimeType"], "image/png");
 
     let items = live.markups(2, None);
     let comments: Vec<_> = items.iter().map(|a| (a.label.as_str(), a.page)).collect();
@@ -349,6 +357,34 @@ fn image_result(value: &serde_json::Value) -> (u64, RenderRead, Vec<u8>) {
     (op.id, render, pixels)
 }
 
+/// An unsaved area is the swatch source, never a preset. Exercise the host-facing contract.
+fn verify_legend_properties(live: &mut Live) {
+    use serde_json::json;
+    let placement = |kind, label, points: Vec<[i32;2]>| json!({"kind":kind,"page":1,"label":label,"anchor":{"space":"pdf_points","points":points}});
+    let placed = tool(live,"kinetic_markups",json!({"operation":"place","items":[
+        placement("measure.area","Source",vec![[100,100],[200,100],[200,200]]),
+        placement("draw.rectangle","Swatch",vec![[300,300],[350,340]])]}));
+    let ids = placed["data"]["value"]["ids"].as_array().unwrap();
+    let read = |l:&mut Live| tool(l,"kinetic_read_markups",json!({"operation":"properties","ids":ids}))["data"]["value"]["items"].clone();
+    let before=read(live);
+    let style=json!({"stroke":[0.25,0.5,0.75],"opacity":0.5,"fill":[0.125,0.25,1.0],"fill_opacity":0.375});
+    tool(live,"kinetic_markups",json!({"operation":"edit","items":[{"id":ids[0],"settings":{"style":style}}]}));
+    let edited=read(live);
+    let fields=["settings.style.stroke","settings.style.opacity","settings.style.fill","settings.style.fill_opacity"];
+    tool(live,"kinetic_markups",json!({"operation":"copy_properties","source":ids[0],"ids":[ids[1]],"fields":fields}));
+    let after=read(live);
+    assert_eq!(after[0],edited[0]);
+    let mut expected=before[1].clone();
+    for (key,value) in style.as_object().unwrap() {
+        assert_eq!(&edited[0]["values"]["settings"]["style"][key],value);
+        expected["values"]["settings"]["style"][key]=value.clone();
+    }
+    assert_eq!(after[1],expected);
+    live.call(Command::Invoke{action:Action::Undo},true); assert_eq!(read(live),edited);
+    live.call(Command::Invoke{action:Action::Undo},true);
+    live.call(Command::Invoke{action:Action::Undo},true);
+}
+
 fn render_and_preview_over_http(live: &mut Live) {
     let page = 1;
     let region = PdfRect { left: 330., bottom: 450., right: 450., top: 540. };
@@ -373,7 +409,7 @@ fn render_and_preview_over_http(live: &mut Live) {
     live.click_label("Cancel");
     live.click_label("Done");
     let anchor = Anchor::RenderPixels { render_id: overview.render_id.clone(), points: vec![[20., 30.], [50., 60.]] };
-    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into(), colour: None } } }, true);
+    let preview = live.call(Command::Markups { request: Markups::Preview { item: Placement { name: None, settings: None, kind: Some("highlight".into()), preset: None, page, anchor, label: "Pixel anchor".into(), colour: None } } }, true);
     let Some(Data::Markups(MarkupsReply::Previewed { preview })) = preview.data else { panic!("missing pixel preview") };
     assert_eq!(preview.quads, [PdfRect { left: 360., bottom: 470., right: 390., top: 500. }]);
     live.call(Command::Markups { request: Markups::Commit { preview: preview.id } }, true);
@@ -601,6 +637,9 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     };
     let initialized = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"roundtrip-test","version":"1"}}}));
     assert!(initialized["result"]["protocolVersion"].is_string());
+    assert_eq!(initialized["result"]["serverInfo"]["name"], "Kinetic PDF");
+    assert_eq!(initialized["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    clips::roundtrip(&mut live, directory.path());
     let windows = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_list_windows","arguments":{}}}));
     assert_eq!(windows["result"]["structuredContent"]["windows"][0]["window_id"], live.app.control_state().instance);
     let opened = live.call(
@@ -644,6 +683,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert_eq!(live.app.control_state().current_page, 2);
     live.call(Command::GoToPage { page: 1 }, true);
     positions_round_trip_into_highlights(&mut live);
+    verify_legend_properties(&mut live);
     render_and_preview_over_http(&mut live);
     preset_workflow(&mut live);
     // An invalid second item leaves the first unapplied. A valid two-sheet edit

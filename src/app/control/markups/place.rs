@@ -82,6 +82,21 @@ impl App {
         Ok((key, kind, settings))
     }
 
+    pub(super) fn configured_placement(&self, item: &Placement) -> Result<(ToolKey, String, ToolSettings), Error> {
+        let (key, kind, mut settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        if let Some(patch) = &item.settings {
+            settings = super::super::tools::patched_settings(settings, patch.clone())?;
+        }
+        if let Some(name) = &item.name {
+            check_label(name)?;
+            if key == ToolKey::Highlight || (key == ToolKey::Pin && !item.label.is_empty()) {
+                return Err(invalid("Highlights have no Name column; for pins give name or label, not both"));
+            }
+            settings.defaults.name = name.clone();
+        }
+        Ok((key, kind, settings))
+    }
+
     /// A saved preset by group and name.
     pub(super) fn saved_preset(&self, preset: &PresetRef) -> Result<&crate::app::tools::SavedTool, Error> {
         Ok(self.tools.saved_tool(self.preset_at(preset)?).unwrap())
@@ -115,7 +130,7 @@ impl App {
     /// Checks one placement and builds what it makes, without editing.
     pub(super) fn plan_placement(&self, item: &Placement) -> Result<Planned, Error> {
         check_label(&item.label)?;
-        let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        let (key, kind, settings) = self.configured_placement(item)?;
         let sheet = self.control_page(item.page)?;
         let (resolved, geometry) = self.resolve_on_sheet(sheet, &item.anchor)?;
         let file_page = self.control_document()?.sheet_page(sheet).unwrap();

@@ -19,7 +19,7 @@ pub(super) struct Removals {
 
 impl App {
     /// Rows for ids, each named once, in the order given.
-    fn rows_of(&self, ids: &[String]) -> Result<Vec<RowId>, Error> {
+    pub(super) fn rows_of(&self, ids: &[String]) -> Result<Vec<RowId>, Error> {
         if ids.is_empty() || ids.len() > MAX_IDS {
             return Err(invalid(format!("Give between 1 and {MAX_IDS} ids")));
         }
