@@ -1,5 +1,7 @@
-//! Reading a PDF content stream: its operators, each with the operands written
-//! before it.
+//! Reads content operators, operands and byte ranges, skipping inline data.
+//!
+//! PATH: crates/pdf-content/src/lexer.rs
+//! CONSUMED BY: GPU content interpretation and PDF export rewrites.
 
 use std::borrow::Cow;
 use std::ops::Range;
@@ -110,15 +112,50 @@ pub fn each_operation<'a>(content: &'a [u8], mut visit: impl FnMut(&'a [u8], &[O
 
 /// `each_operation`, stopping as soon as `visit` returns false.
 pub fn each_operation_while<'a>(content: &'a [u8], mut visit: impl FnMut(&'a [u8], &[Operand<'a>], Range<usize>) -> bool) {
+    walk(content, None::<fn(&[Operand<'a>], &'a [u8]) -> Option<usize>>, |op, operands, range, _| visit(op, operands, range));
+}
+
+/// Like `each_operation_while`, but prefers a verified inline image endpoint.
+/// `length` sees the image dictionary and bytes starting after ID's single
+/// whitespace byte. If the length is unknown or not followed by a delimited
+/// `EI`, scanning uses the usual EI guess. The last argument to `visit` is
+/// true only for an `ID` with a verified endpoint.
+pub fn each_operation_with_inline_length<'a>(content: &'a [u8], length: impl FnMut(&[Operand<'a>], &'a [u8]) -> Option<usize>,
+    visit: impl FnMut(&'a [u8], &[Operand<'a>], Range<usize>, bool) -> bool,
+) {
+    walk(content, Some(length), visit);
+}
+
+fn walk<'a>(content: &'a [u8], mut length: Option<impl FnMut(&[Operand<'a>], &'a [u8]) -> Option<usize>>,
+    mut visit: impl FnMut(&'a [u8], &[Operand<'a>], Range<usize>, bool) -> bool,
+) {
     let mut operands: Vec<Operand<'a>> = Vec::new();
     // Arrays and dictionaries being read, innermost last, and whether each is
     // a dictionary.
     let mut open: Vec<(Vec<Operand<'a>>, bool)> = Vec::new();
-    for token in Tokens::new(content) {
+    let mut tokens = Tokens { data: content, at: 0, guess_inline_end: length.is_none() };
+    let mut inline = false;
+    while let Some(token) = tokens.next() {
         let value = match token {
-            Token::Operator(operator, range) => {
-                if open.is_empty() && !visit(operator, &operands, range) {
-                    return;
+            Token::Operator(operator, mut range) => {
+                if open.is_empty() {
+                    let mut verified = false;
+                    if let Some(length) = &mut length {
+                        match operator {
+                            b"BI" if !inline => inline = true,
+                            b"ID" if inline => {
+                                verified = tokens.skip_known_inline_image(&operands, length);
+                                if !verified {
+                                    tokens.skip_inline_image();
+                                    range.end = tokens.at; // Match the legacy ID span as well as its EI guess.
+                                }
+                            }
+                            b"EI" if inline => inline = false,
+                            _ if inline => return,
+                            _ => (),
+                        }
+                    }
+                    if !visit(operator, &operands, range, verified) { return; }
                 }
                 operands.clear();
                 open.clear();
@@ -186,13 +223,10 @@ enum Token<'a> {
 struct Tokens<'a> {
     data: &'a [u8],
     at: usize,
+    guess_inline_end: bool,
 }
 
 impl<'a> Tokens<'a> {
-    fn new(data: &'a [u8]) -> Self {
-        Tokens { data, at: 0 }
-    }
-
     fn skip_while(&mut self, keep: impl Fn(u8) -> bool) {
         while self.at < self.data.len() && keep(self.data[self.at]) {
             self.at += 1;
@@ -216,6 +250,22 @@ impl<'a> Tokens<'a> {
             i += 1;
         }
         self.at = data.len();
+    }
+
+    fn skip_known_inline_image(&mut self, operands: &[Operand<'a>],
+        length: &mut impl FnMut(&[Operand<'a>], &'a [u8]) -> Option<usize>,
+    ) -> bool {
+        let data = self.data;
+        if !data.get(self.at).is_some_and(|&b| is_whitespace(b)) { return false; }
+        let start = self.at + 1;
+        let Some(mut end) = length(operands, &data[start..]).and_then(|len| start.checked_add(len)) else { return false };
+        if !data.get(end).is_some_and(|&b| is_whitespace(b)) { return false; }
+        while data.get(end).is_some_and(|&b| is_whitespace(b)) { end += 1; }
+        if data.get(end..end + 2) != Some(b"EI") || !data.get(end + 2).is_none_or(|&b| is_whitespace(b) || is_delimiter(b)) {
+            return false;
+        }
+        self.at = end;
+        true
     }
 }
 
@@ -304,7 +354,7 @@ impl<'a> Iterator for Tokens<'a> {
                             Token::Operand(Operand::Number(word))
                         }
                         _ => {
-                            if word == b"ID" {
+                            if word == b"ID" && self.guess_inline_end {
                                 self.skip_inline_image();
                             }
                             Token::Operator(word, start..self.at)
@@ -373,6 +423,31 @@ mod tests {
     fn inline_image_data_is_skipped_whole() {
         let names: Vec<String> = operations("BI /W 2 ID aEIb EI 0 g").into_iter().map(|(operator, _)| operator).collect();
         assert_eq!(names, ["BI", "ID", "EI", "g"], "the EI inside the data doesn't end it");
+    }
+
+    #[test]
+    fn the_rewrite_walker_marks_verified_inline_endpoints_and_otherwise_guesses() {
+        let content = b"BI /W 5 /H 1 /BPC 8 /CS /G ID  EI x\nEI 0 g";
+        let mut found = Vec::new();
+        each_operation_with_inline_length(content, |_, bytes| {
+            assert!(bytes.starts_with(b" EI x"));
+            Some(5)
+        }, |op, _, span, verified| { found.push((op, span, verified)); true });
+        assert_eq!((found[1].0, found[1].2), (&b"ID"[..], true));
+        assert_eq!(found[2], (&b"EI"[..], content.len() - 6..content.len() - 4, false));
+        assert_eq!(found[3].0, b"g");
+
+        let mut legacy = Vec::new();
+        each_operation(content, |op, _, span| legacy.push((op, span, false)));
+        assert_ne!(legacy[2].1, found[2].1, "the legacy walker guesses the EI inside the samples");
+        for length in [None, Some(4)] {
+            found.clear();
+            each_operation_with_inline_length(content, |_, _| length, |op, _, span, verified| {
+                found.push((op, span, verified));
+                true
+            });
+            assert_eq!(found, legacy);
+        }
     }
 
     #[test]

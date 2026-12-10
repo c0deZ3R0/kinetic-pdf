@@ -6,9 +6,9 @@
 //! indexed, Separation and DeviceN spaces, alpha and Multiply blending from
 //! graphics states, every path and painting operator, text in embedded
 //! fonts (filled, stroked or clipping), image XObjects
-//! (packed into the atlas once however often they're drawn), forms inside
-//! forms, and marked content on layers, which is left out while its layer is
-//! off. Everything else is counted in `Shapes::not_drawn`.
+//! (including Kinetic Compare's tinted-image forms, packed into the atlas
+//! once per colour), nested forms and marked content on layers, which is left
+//! out while its layer is off. Other features are counted in `Shapes::not_drawn`.
 //!
 //! In recording mode (`record_paths`) painted paths are kept as outlines
 //! (`paths`) instead of being drawn, and text and images are skipped.
@@ -877,22 +877,51 @@ impl<'d> Interpreter<'d> {
         }
         let Some(Ok((_, Object::Stream(xobject)))) = self.resource(frame.resources, b"XObject", name).map(|x| self.doc.dereference(x)) else { return };
         match xobject.dict.get(b"Subtype").and_then(Object::as_name) {
-            Ok(b"Form") => self.form(xobject, frame.resources, frame.state.clone(), frame.depth + 1),
-            Ok(b"Image") => self.draw_image(&frame.state, xobject),
+            Ok(b"Form") => {
+                if frame.state.blend == Blend::Multiply {
+                    if let Some((image, tint)) = self.compare_image(xobject) {
+                        self.draw_image(&frame.state, image, Some(tint));
+                        return;
+                    }
+                }
+                self.form(xobject, frame.resources, frame.state.clone(), frame.depth + 1);
+            }
+            Ok(b"Image") => self.draw_image(&frame.state, xobject, None),
             _ => {}
         }
+    }
+
+    /// Compare export's unit-square Luminosity/Screen wrapper can use the same
+    /// atlas and layer-fade path as an ordinary image. Leave general blending,
+    /// inline images, and special source colour-space resources to PDFium.
+    fn compare_image(&self, form: &'d Stream) -> Option<(&'d Stream, [f32; 3])> {
+        let tint = form.dict.get(b"KPDFImageTint").ok()?;
+        if !self.doc.catalog().ok()?.has(b"KPDFCompare") || form.dict.has(b"Matrix") || form.dict.has(b"OC")
+            || rectangle(self.doc, form.dict.get(b"BBox").ok()?)? != [0.0, 0.0, 1.0, 1.0] {
+            return None;
+        }
+        let [r, g, b] = crate::pdf::numbers(self.doc, tint)?.try_into().ok()?;
+        if ![r, g, b].into_iter().all(|c| (0.0..=1.0).contains(&c)) { return None; }
+        let resources = dict(self.doc, form.dict.get(b"Resources").ok()?)?;
+        let images = dict(self.doc, resources.get(b"XObject").ok()?)?;
+        let image = self.doc.dereference(images.get(b"Paint").ok()?).ok()?.1.as_stream().ok()?;
+        if image.dict.get(b"Subtype").and_then(Object::as_name).ok()? != b"Image" || image.dict.has(b"OC")
+            || image.dict.get(b"ImageMask").and_then(Object::as_bool).ok() == Some(true) {
+            return None;
+        }
+        Some((image, [r, g, b]))
     }
 
     /// Draws image XObject `image` over the unit square of the current
     /// transform, its top row at the top, putting it in the atlas the first
     /// time: in parts, if it's too big for an atlas page.
-    fn draw_image(&mut self, state: &State, image: &'d Stream) {
+    fn draw_image(&mut self, state: &State, image: &'d Stream, tint: Option<[f32; 3]>) {
         if self.paths.is_some() {
             return;
         }
         let is_mask = image.dict.get(b"ImageMask").and_then(Object::as_bool).unwrap_or(false);
         let fill = state.fill.filter(|_| is_mask);
-        let key = (image as *const Stream as usize, fill.map(|colour| colour.map(f32::to_bits)));
+        let key = (image as *const Stream as usize, fill.or(tint).map(|colour| colour.map(f32::to_bits)));
         let Interpreter { doc, images, decoded, shapes, image_density, .. } = self;
         let image_density = *image_density;
         let parts = images.entry(key).or_insert_with(|| {
@@ -910,7 +939,16 @@ impl<'d> Interpreter<'d> {
             // `decode_ahead`.
             let ready = decoded.remove(&(image as *const Stream as usize)).transpose();
             match ready {
-                Ok(ready) => image::decode(doc, image, fill, Some(target), ready).map(|bitmap| {
+                Ok(ready) => image::decode(doc, image, fill, Some(target), ready).map(|mut bitmap| {
+                    if let Some(tint) = tint {
+                        for pixel in bitmap.pixels.chunks_exact_mut(4) {
+                            let [r, g, b, alpha] = [pixel[0], pixel[1], pixel[2], pixel[3]].map(f32::from);
+                            let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                            for (channel, c) in pixel[..3].iter_mut().zip(tint) {
+                                *channel = (lum + (alpha - lum) * c).round() as u8;
+                            }
+                        }
+                    }
                     let own = |key: &[u8]| image.dict.get(key).ok().and_then(|v| number(doc, v)).unwrap_or(1.0) as f32;
                     shapes.image_sizes.push([own(b"Width"), own(b"Height"), points([1.0, 0.0]), points([0.0, 1.0])]);
                     shapes.atlas.add(&bitmap)
