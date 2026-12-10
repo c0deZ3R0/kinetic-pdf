@@ -2,7 +2,8 @@
 //! an estimator attaches to it.
 //!
 //! Style and metadata are plain serialisable data kept apart from any tool
-//! logic. Structural groups are separate from descriptive metadata.
+//! logic. Structural groups carry a name and orientation separate from each
+//! member's own descriptive metadata and geometry.
 //!
 //! PATH: crates/markup-model/src/markup.rs
 //! CONSUMED BY: markup-model, the app's session and tools, and pdf-io
@@ -33,8 +34,18 @@ pub struct Markup {
     /// Structural membership, scoped to this page. Not the legacy group label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<MarkupGroupId>,
+    /// The group's display name; empty means unnamed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub group_name: String,
+    /// The orientation of the group's axes, in radians in PDF user space.
+    #[serde(default, skip_serializing_if = "zero_angle")]
+    pub group_angle: f64,
     pub scale_ref: ScaleRef,
     pub extras: Extras,
+}
+
+fn zero_angle(angle: &f64) -> bool {
+    *angle == 0.0
 }
 
 impl Markup {
@@ -49,6 +60,8 @@ impl Markup {
             meta: MarkupMeta::default(),
             layer: LayerId::DEFAULT,
             group_id: None,
+            group_name: String::new(),
+            group_angle: 0.0,
             scale_ref: ScaleRef::Page,
             extras: Extras::default(),
         }

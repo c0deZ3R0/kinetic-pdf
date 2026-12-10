@@ -8,7 +8,8 @@
 //! it was -- the same place on a sheet the same size, and the same place
 //! relative to the sheet on one that isn't. Either way it keeps the size it
 //! had on paper, and what it measures comes from the sheet it lands on. Pasted
-//! groups get fresh identities, so they move independently of their originals.
+//! groups get fresh identities, retaining their names and visual orientation
+//! without remaining linked to their originals. Lone members are detached.
 //!
 //! The Clip tool makes one of these too: a clip, placed where it was lifted.
 //! Automation copies markups by id (`copied_rows`) and puts what's copied down
@@ -78,6 +79,12 @@ impl SheetSpace {
 
     fn user(&self, [x, y]: [f32; 2]) -> (f32, f32) {
         self.g.from_view(x / self.across.max(f32::EPSILON), y / self.down.max(f32::EPSILON))
+    }
+
+    /// `/Rotate` is clockwise. Clipboard angles are counterclockwise from
+    /// the displayed sheet's right, unlike its downwards point coordinates.
+    fn clockwise_turn(&self) -> f64 {
+        f64::from(self.g.rotation % 4) * std::f64::consts::FRAC_PI_2
     }
 }
 
@@ -263,11 +270,16 @@ impl App {
         let page = picked.iter().find_map(page_of)?;
         let space = doc.first_sheet_showing(page).and_then(|sheet| SheetSpace::of(doc, sheet))?;
         let mut items = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for row in picked {
             match *row {
                 RowId::Measure(id) => {
+                    if !seen.insert(id) { continue; }
                     let Some(markup) = doc.session.measures().get(id).filter(|m| m.page as usize == page) else { continue };
                     let mut copied = markup.clone();
+                    if copied.group_id.is_some() {
+                        copied.group_angle -= space.clockwise_turn();
+                    }
                     copied.for_each_place_mut(|p| {
                         let [x, y] = space.seen((p.x as f32, p.y as f32));
                         *p = Pt::new(f64::from(x), f64::from(y));
@@ -363,6 +375,12 @@ impl App {
                     // scale.
                     markup.id = MarkupId::new();
                     markup.group_id = markup.group_id.and_then(|id| groups[&(markup.page, id)]);
+                    if markup.group_id.is_some() {
+                        markup.group_angle += space.clockwise_turn();
+                    } else {
+                        markup.group_name.clear();
+                        markup.group_angle = 0.0;
+                    }
                     markup.page = page as u32;
                     markup.scale_ref = ScaleRef::Page;
                     markup.extras.foreign_nm = None;
@@ -575,31 +593,65 @@ mod tests {
     }
 
     #[test]
+    fn legacy_clipboard_markup_defaults_to_an_unnamed_unrotated_group() {
+        let mut m = MeasureMarkup::new(0, MeasureKind::Line, Geometry::Line { a: Pt::new(0.0, 0.0), b: Pt::new(50.0, 0.0) });
+        m.group_id = Some(markup_model::MarkupGroupId::new());
+        let ids = (m.id, m.group_id);
+        let copied = Copied { sheet: [612.0, 792.0], items: vec![Item::Measure(Box::new(m))] };
+        let bytes = copied.to_bytes();
+        // This payload has no PDF blobs. Inspect the JSON without going through
+        // serde_json::Value, which can't represent these u128 IDs.
+        let json = std::str::from_utf8(&bytes[MAGIC.len() + 8..]).unwrap();
+        assert!(json.contains("\"group_id\""));
+        assert!(!json.contains("\"group_name\"") && !json.contains("\"group_angle\""));
+        let back = Copied::from_bytes(&bytes).unwrap();
+        let [Item::Measure(back)] = back.items.as_slice() else { panic!("one copied markup") };
+        assert_eq!((back.id, back.group_id), ids);
+        assert!(back.group_name.is_empty());
+        assert_eq!(back.group_angle, 0.0);
+    }
+
+    #[test]
     fn pasted_group_is_independent_of_its_source_and_other_pastes() {
         let (mut app, _) = super::super::tests::app_with_a_document();
         let doc = app.doc.as_mut().unwrap();
-        doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+        let bounds = PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 };
+        doc.geometry[0] = Some(PageGeometry { rotation: 1, bounds });
         let source = markup_model::MarkupGroupId::new();
         let rows = [20.0, 40.0].map(|y| {
             let mut m = MeasureMarkup::new(0, MeasureKind::Line, Geometry::Line { a: Pt::new(0.0, y), b: Pt::new(60.0, y) });
             let id = m.id;
             m.group_id = Some(source);
+            m.group_name = "Rails".into();
+            m.group_angle = 0.25;
             doc.session.apply(Command::AddMeasure(Box::new(m)));
             RowId::Measure(id)
         });
         let copied = app.copied_rows(&rows).unwrap();
+        let copied = Copied::from_bytes(&copied.to_bytes()).unwrap();
+        app.doc.as_mut().unwrap().geometry[0] = Some(PageGeometry { rotation: 2, bounds });
+        let expected_angle = 0.25 + std::f64::consts::FRAC_PI_2;
         for _ in 0..2 {
             let pasted = app.put_down(copied.clone(), 0, None);
             let [RowId::Measure(a), RowId::Measure(b)] = pasted[..] else { panic!("expected two pasted lines") };
             let session = &app.doc.as_ref().unwrap().session;
             assert_ne!(session.measures().get(a).unwrap().group_id, Some(source));
+            for id in [a, b] {
+                let m = session.measures().get(id).unwrap();
+                assert_eq!(m.group_name, "Rails");
+                assert!((m.group_angle - expected_angle).abs() < 1e-12);
+            }
             let members = session.group_members(a);
             assert!(members.len() == 2 && members.contains(&a) && members.contains(&b));
         }
-        let one = app.copied_rows(&rows[..1]).unwrap();
+        let one = app.copied_rows(&[rows[0], rows[0]]).unwrap();
         let pasted = app.put_down(one, 0, None);
         let [RowId::Measure(id)] = pasted[..] else { panic!("expected one pasted line") };
-        assert!(app.doc.as_ref().unwrap().session.group_members(id).is_empty());
+        let session = &app.doc.as_ref().unwrap().session;
+        assert!(session.group_members(id).is_empty());
+        let m = session.measures().get(id).unwrap();
+        assert!(m.group_name.is_empty());
+        assert_eq!(m.group_angle, 0.0);
     }
 
     #[test]

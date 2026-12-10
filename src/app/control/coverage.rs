@@ -112,6 +112,7 @@ const SESSION_COMMANDS: &[(&str, Exposure)] = &[
     ("RemoveMeasure", Mapped("markups delete")),
     ("GroupMarkups", Planned("§3.1 Markups: group editable same-page IDs")),
     ("UngroupMarkups", Planned("§3.1 Markups: dissolve groups by member ID")),
+    ("RenameGroup", Planned("§3.1 Markups: rename a group by member ID")),
     ("Batch", Mapped("every bulk write, as one undo step")),
     ("MoveMarkup", Mapped("markups reshape move on a drawing this session made")),
     ("Reshape", Mapped("markups reshape replace on a drawing this session made")),

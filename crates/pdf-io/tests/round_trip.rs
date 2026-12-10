@@ -1,5 +1,5 @@
-//! Checks that drawing and measurement markups, including structural group
-//! membership, survive PDF saves and reopens without losing existing metadata.
+//! Checks that drawing and measurement markups, including group membership,
+//! names and orientation, survive PDF saves and reopens.
 //!
 //! PATH: crates/pdf-io/tests/round_trip.rs
 //! CONSUMED BY: pdf-io integration test runner
@@ -472,11 +472,14 @@ fn structural_group_membership_can_be_saved_and_cleared_without_touching_other_m
     let mut changed = before.markups[..2].to_vec();
     let removals: Vec<_> = changed.iter().map(|m| pdf_io::write::Removal { page: m.page, nm: m.id.to_nm() }).collect();
     let group = MarkupGroupId::new();
-    assert!(before.markups.iter().all(|m| m.group_id.is_none()), "legacy labels aren't memberships");
+    assert!(before.markups.iter().all(|m| m.group_id.is_none() && m.group_name.is_empty() && m.group_angle == 0.0),
+        "legacy labels aren't memberships, and missing group metadata defaults");
 
-    for membership in [Some(group), None] {
+    for (membership, name, angle) in [(Some(group), "Canopy – north", 0.75), (Some(group), "", 0.75), (None, "", 0.0)] {
         for m in &mut changed {
             m.group_id = membership;
+            m.group_name = name.into();
+            m.group_angle = angle;
         }
         let refs: Vec<_> = changed.iter().collect();
         bytes = pdf_io::append(bytes, &before.scales, &pdf_io::write::Changes { markups: &refs, removed: &removals, ..Default::default() }, NOW).unwrap();
@@ -487,10 +490,33 @@ fn structural_group_membership_can_be_saved_and_cleared_without_touching_other_m
             let mut expected = original.clone();
             if changed.iter().any(|m| m.id == original.id) {
                 expected.group_id = membership;
+                expected.group_name = name.into();
+                expected.group_angle = angle;
             }
             assert_eq!(reopened.markups.iter().find(|m| m.id == original.id), Some(&expected));
         }
     }
+}
+
+#[test]
+fn pdf_group_metadata_requires_a_valid_group_id() {
+    let mut m = drawn_shapes().remove(0);
+    m.group_name = "Detached".into();
+    m.group_angle = 0.75;
+    let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&m], ..Default::default() }, NOW).unwrap();
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let annot_id = page.get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+    let annot = doc.get_dictionary_mut(annot_id).unwrap();
+    let Object::Dictionary(kpdf) = annot.get_mut(b"KPDF").unwrap() else { panic!("private markup dictionary") };
+    assert!(!kpdf.has(b"GroupId") && !kpdf.has(b"GroupName") && !kpdf.has(b"GroupAngle"));
+    kpdf.set("GroupId", Object::string_literal("malformed ID"));
+    kpdf.set("GroupName", Object::string_literal("Orphaned"));
+    kpdf.set("GroupAngle", Object::Real(0.75));
+    let read = pdf_io::read(&doc);
+    let m = &read.markups[0];
+    assert!(m.group_id.is_none() && m.group_name.is_empty());
+    assert_eq!(m.group_angle, 0.0);
 }
 
 /// A text box with an arrow, set in Arial with a bold line.

@@ -170,11 +170,14 @@ impl MarkupStore {
         self.update(id, scales, |m| std::mem::replace(&mut m.geometry, geometry))
     }
 
-    /// Changes only structural membership; geometry and quantities are unchanged.
-    pub fn set_group(&mut self, id: MarkupId, group: Option<MarkupGroupId>) {
+    /// Changes only the group fields; geometry and quantities are unchanged.
+    pub fn set_group(&mut self, id: MarkupId, group: Option<MarkupGroupId>, name: &str, angle: f64) {
         if let Some(entry) = self.entries.get_mut(&id) {
             let old = group_key(&entry.markup);
             entry.markup.group_id = group;
+            entry.markup.group_name.clear();
+            entry.markup.group_name.push_str(name);
+            entry.markup.group_angle = angle;
             let new = group_key(&entry.markup);
             self.file_group(id, old, new);
         }
@@ -345,9 +348,9 @@ mod tests {
         store.insert(m, &scales).unwrap();
         assert!(members(&store, 1).is_empty());
         assert_eq!(members(&store, 0), [id]);
-        store.set_group(id, None);
+        store.set_group(id, None, "", 0.0);
         assert!(members(&store, 0).is_empty());
-        store.set_group(id, Some(group));
+        store.set_group(id, Some(group), "Footings", 0.75);
         assert_eq!(members(&store, 0), [id]);
         store.remove(id).unwrap();
         assert!(members(&store, 0).is_empty());
