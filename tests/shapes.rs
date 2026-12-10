@@ -1,6 +1,6 @@
 //! Shapes from the drawing tools through the worker: saved as the annotations
 //! other programs write for them, read back as the same shapes on their
-//! layers and in their groups, and not listed a second time as legacy drawings.
+//! layers and in their named groups, and not listed a second time as legacy drawings.
 //!
 //! PATH: tests/shapes.rs
 //! CONSUMED BY: Cargo integration tests for the PDF worker.
@@ -88,6 +88,7 @@ fn shapes_are_saved_read_back_on_their_layers_and_not_listed_twice() {
         session.apply(Command::AddMeasure(Box::new(shape)));
     }
     session.apply(session.group_command(&ids[..2]).expect("box and ellipse can form a group"));
+    session.apply(session.rename_group_command(ids[1], "Plant room").unwrap());
     let older = save(&tx, &rx, 1, &mut session);
     assert_eq!(older, 0, "none of ours read back as a shape of the older kind");
     assert!(!session.is_dirty());
@@ -108,14 +109,17 @@ fn shapes_are_saved_read_back_on_their_layers_and_not_listed_twice() {
     reopened.load_measures(back.markups);
     let mut expected = ids[..2].to_vec();
     expected.sort_unstable();
-    for &id in &ids[..2] { assert_eq!(reopened.group_members(id), expected); }
+    for &id in &ids[..2] {
+        assert_eq!(reopened.group_members(id), expected);
+        assert_eq!(reopened.measures().get(id).unwrap().group_name, "Plant room");
+    }
     assert!(reopened.group_members(ids[2]).is_empty());
     reopened.apply(reopened.ungroup_command(&ids[..2]).expect("saved group is editable"));
     assert_eq!(save(&tx, &rx, 2, &mut reopened), 0);
     open(&tx, &rx, 3, &path);
     let back = read(&tx, &rx, 3);
     assert_eq!(back.markups.len(), ids.len());
-    assert!(back.markups.iter().all(|m| m.group_id.is_none()));
+    assert!(back.markups.iter().all(|m| m.group_id.is_none() && m.group_name.is_empty()));
     drop(tx);
     let _ = std::fs::remove_dir_all(dir);
 }
