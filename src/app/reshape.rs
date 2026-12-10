@@ -6,6 +6,7 @@
 //! the sheet transform puts it on screen. Mixed selections containing a
 //! group can move but have no reshape handles. Gestures map the starting
 //! geometry and save a group turn's shared angle in the same merged undo step.
+//! An intervening document edit ends the gesture before its snapshot goes stale.
 //!
 //! Shift stretches about the middle; Ctrl keeps the proportions or snaps a
 //! turn to 15 degrees. Highlights and legacy drawings saved into the file
@@ -124,6 +125,7 @@ pub(super) struct Reshape {
     start: Pt,
     frame: Frame,
     page: usize,
+    revision: u64,
     group_angle: Option<f64>,
     was: Vec<Was>,
 }
@@ -139,7 +141,9 @@ impl Reshape {
     fn can_continue(&self, doc: &Doc) -> bool {
         if doc.sheet_page(self.sheet) != Some(self.page) { return false; }
         let session = &doc.session;
-        if !session.can_edit() { return false; }
+        // Intervening commands also end Session's merge run. Cancel rather
+        // than overwrite their changes or start a second reshape undo step.
+        if !session.can_edit() || session.revision() != self.revision { return false; }
         if self.group_angle.is_some() {
             let Some(Was::Measure(first)) = self.was.first() else { return false };
             if session.group_members(first.id).len() != self.was.len() { return false; }
@@ -361,7 +365,7 @@ impl App {
         let cursor = if selection.turning { CursorIcon::Grabbing } else { stretch_cursor(out) };
         self.drag = Some(Drag::Reshape(Box::new(Reshape {
             sheet, handle, turning: selection.turning, cursor, start, frame: selection.frame,
-            page: selection.page, group_angle: selection.group_angle, was,
+            page: selection.page, revision: doc.session.revision(), group_angle: selection.group_angle, was,
         })));
         self.popup = None;
     }
@@ -444,6 +448,9 @@ impl App {
             .collect();
         if let Some(doc) = self.doc.as_mut() {
             doc.session.apply_merged(Command::Batch(commands));
+            if let Some(Drag::Reshape(r)) = self.drag.as_mut() {
+                r.revision = doc.session.revision();
+            }
         }
     }
 

@@ -6,6 +6,7 @@
 //! and PageGeometry exclusively; it never reaches annotation tools or session edits.
 
 use super::gpu::{self, annotations_drawn};
+use super::picked::SelectHit;
 use super::*;
 
 /// Scroll physics uses last frame's bounds. An anchored zoom can move the view
@@ -1412,8 +1413,9 @@ impl App {
             }
             if !busy && !signature_placing && !signature_modal && !signature_signing {
                 let response = ui.interact(rect, Id::new(("page", sheet)), Sense::click_and_drag());
-                if let (Some(pos), Some(g)) = (response.hover_pos(), geometry) {
-                    let (px, py) = to_pdf(rect, &g, pos);
+                let hovered = response.hover_pos().zip(geometry).map(|(pos, g)| (pos, g, to_pdf(rect, &g, pos)));
+                let hit = hovered.and_then(|(_, _, point)| picked::select_hit(doc, page, rect, point, sizes[sheet].x / rect.width(), selection.as_ref()));
+                if let Some((pos, g, (px, py))) = hovered {
                     let over_highlight =
                         doc.session.highlights().iter().any(|e| e.hl.page == page && e.hl.quads.iter().any(|q| q.contains(px, py)));
                     let over_text = doc.selectable_text(page)
@@ -1436,24 +1438,25 @@ impl App {
                             && pins::marker_rect(rect.min + vec2(x * rect.width(), y * rect.height())).contains(pos)
                     }) {
                         ctx.set_cursor_icon(CursorIcon::Grab);
-                    } else if selection.as_ref().filter(|s| s.page == page).and_then(|s| s.group_body_at((px, py), PICK_SLACK * sizes[sheet].x / rect.width())).is_some() {
-                        ctx.set_cursor_icon(CursorIcon::Move);
-                    } else if let Some((id, hit)) = measure::measurement_at_in(doc, page, (px, py), PICK_SLACK * sizes[sheet].x / rect.width()) {
-                        // What a press would take hold of. A clip is taken
-                        // by its corners to resize it, and anywhere else to
-                        // move it: it has no points to add.
-                        let markup = doc.session.measures().get(id);
-                        let clip = markup.is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
-                        ctx.set_cursor_icon(match hit {
-                            _ if markup.is_some_and(|m| m.group_id.is_some()) => {
-                                if picked::editable_group(&doc.session, id).is_some() { CursorIcon::Move } else { CursorIcon::Default }
-                            },
-                            markup_model::Hit::Vertex { .. } if clip => CursorIcon::ResizeNwSe,
-                            markup_model::Hit::Vertex { .. } | markup_model::Hit::Midpoint { .. } if !clip => CursorIcon::Grab,
-                            _ => CursorIcon::Move,
-                        });
-                    } else if over_highlight || markup_at(doc, page, rect, (px, py)).is_some() {
-                        ctx.set_cursor_icon(CursorIcon::PointingHand);
+                    } else if let Some(hit) = hit {
+                        let cursor = match hit {
+                            SelectHit::Tip(id) | SelectHit::Measure(id, _)
+                                if doc.session.measures().get(id).is_some_and(|m| m.group_id.is_some()) => {
+                                    if picked::editable_group(&doc.session, id).is_some() { CursorIcon::Move } else { CursorIcon::Default }
+                                }
+                            SelectHit::Tip(_) => CursorIcon::Grab,
+                            SelectHit::Measure(id, hit) => {
+                                let clip = doc.session.measures().get(id).is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
+                                match hit {
+                                    markup_model::Hit::Vertex { .. } if clip => CursorIcon::ResizeNwSe,
+                                    markup_model::Hit::Vertex { .. } | markup_model::Hit::Midpoint { .. } if !clip => CursorIcon::Grab,
+                                    _ => CursorIcon::Move,
+                                }
+                            }
+                            SelectHit::GroupBody(_) => CursorIcon::Move,
+                            SelectHit::Drawing(_) | SelectHit::Note(_) => CursorIcon::PointingHand,
+                        };
+                        ctx.set_cursor_icon(cursor);
                     }
                 }
                 // Only the left button selects text or opens a highlight; the
@@ -1482,22 +1485,14 @@ impl App {
                         self.picked_page = Some(sheet);
                     }
                 }
-                // What a right-click offers comes from whatever it landed on.
-                // Nothing under it means no menu at all, rather than one with
-                // nothing in it. See `context.rs`.
-                let at = response.hover_pos().zip(geometry).map(|(pos, g)| to_pdf(rect, &g, pos));
-                let target = at.map_or(context::Target::Page, |(px, py)| {
-                    let slack = PICK_SLACK * sizes[sheet].x / rect.width();
-                    if selection.as_ref().filter(|s| s.page == page).and_then(|s| s.group_body_at((px, py), slack)).is_some() {
-                        context::Target::Picked
-                    } else if let Some((id, _)) = measure::measurement_at_in(doc, page, (px, py), slack) {
-                        context::Target::Measurement(id)
-                    } else if let Some(uid) = markup_at(doc, page, rect, (px, py)) {
-                        context::Target::Drawing(uid)
-                    } else {
-                        context::Target::Page
-                    }
-                });
+                // Use the same hit as hover and drag, including the group
+                // fallback only when no real markup occupies that spot.
+                let target = match hit {
+                    Some(SelectHit::Tip(id) | SelectHit::Measure(id, _)) => context::Target::Measurement(id),
+                    Some(SelectHit::Drawing(uid)) => context::Target::Drawing(uid),
+                    Some(SelectHit::GroupBody(_)) => context::Target::Picked,
+                    Some(SelectHit::Note(_)) | None => context::Target::Page,
+                };
                 // One of several picked out speaks for them all.
                 let target = match target {
                     context::Target::Measurement(id) if picked.len() > 1 && picked.contains(&RowId::Measure(id)) => context::Target::Picked,
@@ -1716,7 +1711,8 @@ impl App {
             } else if self.selecting() {
                 // A double click on a text box opens it to be typed into.
                 match self.text_box_at(sheet, pos).filter(|id| {
-                    double_clicked && !ctrl && !self.is_grouped_markup(*id) && self.picked_group_body_at(sheet, pos).is_none()
+                    double_clicked && !ctrl && !self.is_grouped_markup(*id) && self.handle_at(sheet, pos).is_none()
+                        && matches!(self.select_at(sheet, pos), Some(SelectHit::Measure(hit, _)) if hit == *id)
                 }) {
                     Some(id) => self.edit_text(id),
                     None => self.click_to_pick(sheet, pos, ctrl),
