@@ -283,6 +283,24 @@ mod tests {
     use super::*;
     use crate::control::{Operation, OperationStatus, Response, State};
 
+    /// Measure the same serialized discovery result as the broker, without a live endpoint.
+    #[cfg(windows)]
+    #[test]
+    fn window_discovery_contract_and_payload() {
+        let tools = all_tools();
+        let result = ListToolsResult { tools: tools.to_vec(), ..Default::default() };
+        let bytes = serde_json::to_vec(&result).unwrap().len();
+        let mut sizes = Vec::new();
+        for tool in tools {
+            let id = tool.input_schema.get("properties").and_then(|p| p.get("window_id"));
+            if tool.name == "kinetic_list_windows" { assert!(id.is_none()); }
+            else { assert_eq!(id.and_then(|v| v.get("minLength")).and_then(|v| v.as_u64()),Some(1),"{}",tool.name); }
+            sizes.push((serde_json::to_vec(tool).unwrap().len(),tool.name.as_ref()));
+        }
+        sizes.sort_unstable_by(|a,b| b.cmp(a));
+        println!("Discovery: {} tools, {bytes} JSON bytes; largest: {:?}",tools.len(),&sizes[..3]);
+    }
+
     fn pending() -> Response {
         Response {
             state: State {

@@ -15,7 +15,7 @@ pub(in crate::mcp) fn add_window_tools(tools: &mut Vec<Tool>) {
     for tool in tools.iter_mut() {
         let schema = Arc::make_mut(&mut tool.input_schema);
         let properties = schema.entry("properties").or_insert_with(|| json!({}));
-        properties["window_id"] = json!({"type":"string","maxLength":128,"description":"Enabled window ID. Required when several windows are enabled; never inferred from focus."});
+        properties["window_id"] = json!({"type":"string","minLength":1,"maxLength":128,"description":"Enabled window ID. Required when several windows are enabled; never inferred from focus."});
     }
     let schema = json!({"type":"object","additionalProperties":false,"properties":{
         "offset":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}}});
