@@ -15,6 +15,9 @@
 //! other clip set splits the run, and is drawn into the stencil buffer first
 //! -- each of its shapes counting up where the ones before it all covered --
 //! so the run shows only where every shape overlaps.
+//!
+//! PATH: crates/gpu-lines/src/render.rs
+//! CONSUMED BY: the app's GPU page view and Kinetic Compare, the crate's examples
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -239,12 +242,16 @@ void main() {
 const BLIT_VERTEX: &str = r#"
 uniform vec4 u_box;
 uniform vec2 u_screen;
+// Cosine and sine of a clockwise turn about the middle of the box.
+uniform vec2 u_turn;
 out vec2 v_uv;
 
 void main() {
     vec2 corners[6] = vec2[6](vec2(0.0, 0.0), vec2(1.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 0.0), vec2(1.0, 1.0), vec2(0.0, 1.0));
     vec2 corner = corners[gl_VertexID];
-    vec2 pixel = u_box.xy + corner * u_box.zw;
+    vec2 from_middle = (corner - 0.5) * u_box.zw;
+    vec2 pixel = u_box.xy + 0.5 * u_box.zw
+        + vec2(u_turn.x * from_middle.x - u_turn.y * from_middle.y, u_turn.y * from_middle.x + u_turn.x * from_middle.y);
     gl_Position = vec4(pixel.x / u_screen.x * 2.0 - 1.0, 1.0 - pixel.y / u_screen.y * 2.0, 0.0, 1.0);
     // A canvas's rows run from the bottom, as OpenGL draws them.
     v_uv = vec2(corner.x, 1.0 - corner.y);
@@ -417,6 +424,7 @@ pub struct Renderer {
     blit_program: glow::Program,
     blit_box: Option<glow::UniformLocation>,
     blit_screen: Option<glow::UniformLocation>,
+    blit_turn: Option<glow::UniformLocation>,
     blit_sampler: Option<glow::UniformLocation>,
     blit_vertex_array: glow::VertexArray,
 }
@@ -1191,6 +1199,7 @@ impl Renderer {
             Ok(Renderer {
                 blit_box: gl.get_uniform_location(blit_program, "u_box"),
                 blit_screen: gl.get_uniform_location(blit_program, "u_screen"),
+                blit_turn: gl.get_uniform_location(blit_program, "u_turn"),
                 blit_sampler: gl.get_uniform_location(blit_program, "u_texture"),
                 blit_program,
                 blit_vertex_array: gl.create_vertex_array()?,
@@ -1653,19 +1662,22 @@ impl Renderer {
     /// pixels from the top left of a view `screen` pixels in size, opaque,
     /// picking the nearest texel when `nearest` or blending between them.
     pub fn blit(&self, gl: &glow::Context, texture: glow::Texture, to: [f32; 4], screen: [f32; 2], nearest: bool) {
-        self.blit_by(gl, texture, to, screen, nearest, false);
+        self.blit_by(gl, texture, to, screen, nearest, false, 0.0);
     }
 
     /// Multiplies an image on white paper over the view, leaving the paper
-    /// transparent. Used for moving a cached green sheet during alignment.
-    pub fn blit_multiply(&self, gl: &glow::Context, texture: glow::Texture, to: [f32; 4], screen: [f32; 2]) {
-        self.blit_by(gl, texture, to, screen, false, true);
+    /// transparent, turned `turn` radians clockwise about the middle of `to`.
+    /// Used for moving a cached green sheet during alignment.
+    pub fn blit_multiply(&self, gl: &glow::Context, texture: glow::Texture, to: [f32; 4], screen: [f32; 2], turn: f32) {
+        self.blit_by(gl, texture, to, screen, false, true, turn);
     }
 
-    fn blit_by(&self, gl: &glow::Context, texture: glow::Texture, to: [f32; 4], screen: [f32; 2], nearest: bool, multiply: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn blit_by(&self, gl: &glow::Context, texture: glow::Texture, to: [f32; 4], screen: [f32; 2], nearest: bool, multiply: bool, turn: f32) {
         unsafe {
             gl.use_program(Some(self.blit_program));
             gl.uniform_4_f32(self.blit_box.as_ref(), to[0], to[1], to[2], to[3]);
+            gl.uniform_2_f32(self.blit_turn.as_ref(), turn.cos(), turn.sin());
             gl.uniform_2_f32(self.blit_screen.as_ref(), screen[0], screen[1]);
             gl.uniform_1_i32(self.blit_sampler.as_ref(), 0);
             gl.active_texture(glow::TEXTURE0);
