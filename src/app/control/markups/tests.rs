@@ -1,7 +1,10 @@
-//! Tests for the markups area: every operation, its guards, and undo.
+//! Tests for the markups area: operation guards, properties and undo.
 //!
 //! PATH: src/app/control/markups/tests.rs
 //! CONSUMED BY: cargo test (unit tests of src/app/control/markups.rs and submodules)
+#[path = "tests/property_cases.rs"]
+mod property_cases;
+
 use super::*;
 use crate::app::tests::app_with_a_document;
 use crate::app::tools::{ToolKey, Tools};

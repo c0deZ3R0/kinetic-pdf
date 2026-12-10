@@ -9,7 +9,7 @@
 //! any is applied; the batch is one undo step.
 //!
 //! PATH: src/app/control/markups/edit.rs
-//! CONSUMED BY: src/app/control/markups.rs (edit, reshape)
+//! CONSUMED BY: the markups area (edit, reshape, copy_properties)
 use super::place::{self, check_shape, MOST_LABEL};
 use super::*;
 use crate::app::tools::{ToolKey, ToolSettings};
@@ -20,9 +20,11 @@ use markup_model::{Geometry, LayerId, Markup, MarkupKind as Kind, Pt, Slope};
 const STEEPEST: f64 = 89.0;
 
 /// Kinds whose plan lengths or areas a slope corrects.
-fn takes_slope(kind: Kind) -> bool {
+pub(super) fn takes_slope(kind: Kind) -> bool {
     matches!(kind, Kind::Length | Kind::Polylength | Kind::Area | Kind::Perimeter | Kind::Volume)
 }
+
+pub(super) fn takes_depth(kind: Kind) -> bool { matches!(kind, Kind::Area | Kind::Volume) }
 
 /// Settings an existing item takes through its own fields, not a settings patch:
 /// depth and slope keep their kind rules, and an item's layer is moved with `layer`.
@@ -36,7 +38,7 @@ const PATCH_ELSEWHERE: [(&str, &str); 4] = [
 /// A depth for an area or volume, by the Quantities table's rule (see
 /// `quantities::with_depth`); 0 clears it.
 fn deepened(m: &Markup, depth_m: f64) -> Result<Markup, Error> {
-    if !matches!(m.kind, Kind::Area | Kind::Volume) {
+    if !takes_depth(m.kind) {
         return Err(invalid("Only areas and volumes take a depth"));
     }
     if !depth_m.is_finite() || !(0.0..=100_000.0).contains(&depth_m) {
@@ -104,30 +106,36 @@ impl App {
     pub(super) fn edit_markups(&mut self, items: Vec<Edit>, validate_only: bool) -> Result<Reply, Error> {
         check_batch(items.len(), MAX_BATCH)?;
         self.control_measurements()?;
+        self.apply_markup_edits(items.into_iter().map(Ok).collect(), validate_only)
+    }
+
+    /// Common validation and commit for edits and selective copies. A copy can
+    /// supply a property-specific failure at a destination's original index.
+    /// Callers check the batch size and document editability before this step.
+    pub(super) fn apply_markup_edits(&mut self, items: Vec<Result<Edit, Error>>, validate_only: bool) -> Result<Reply, Error> {
+        let count = items.len();
         let mut failures = Vec::new();
         let mut edited = Vec::new();
         let mut older = Vec::new();
-        for (index, item) in items.iter().enumerate() {
-            if items[..index].iter().any(|earlier| earlier.id == item.id) {
-                failures.push((index, invalid("This id is already edited earlier in the batch; merge the changes")));
-                continue;
-            }
-            let result = match self.row_of(&item.id) {
-                Ok(RowId::Measure(_)) => self.edited(item).map(|change| edited.push(change)),
-                Ok(row) => self.edited_older(row, item).map(|commands| older.extend(commands)),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = result {
-                failures.push((index, error));
-            }
+        let mut ids = Vec::with_capacity(count);
+        for (index, item) in items.into_iter().enumerate() {
+            let result = item.and_then(|item| {
+                if ids.contains(&item.id) {
+                    return Err(invalid("This id is already edited earlier in the batch; merge the changes"));
+                }
+                let row = self.row_of(&item.id);
+                let result = match row {
+                    Ok(RowId::Measure(_)) => self.edited(&item).map(|change| edited.push(change)),
+                    Ok(row) => self.edited_older(row, &item).map(|commands| older.extend(commands)),
+                    Err(error) => Err(error),
+                };
+                ids.push(item.id);
+                result
+            });
+            if let Err(error) = result { failures.push((index, error)); }
         }
-        if validate_only {
-            return Ok(checks(items.len(), &failures));
-        }
-        if !failures.is_empty() {
-            return Err(batch_failure("edited", items.len(), failures));
-        }
-        let ids = items.into_iter().map(|item| item.id).collect();
+        if validate_only { return Ok(checks(count, &failures)); }
+        if !failures.is_empty() { return Err(batch_failure("edited", count, failures)); }
         let mut commands = self.with_layer_moves(edited);
         commands.extend(older);
         self.doc.as_mut().unwrap().session.apply(Command::Batch(commands));

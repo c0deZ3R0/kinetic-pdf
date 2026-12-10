@@ -1,88 +1,210 @@
-//! Live, opt-in property inspection and selective copying through normal batch edits.
+//! Live property catalog for inspection and selective copying through ordinary edits.
+//!
+//! Paths describe stored session values, not a reconstruction of PDF appearances.
 //! PATH: src/app/control/markups/properties.rs
-//! CONSUMED BY: markups area properties / copy_properties, not the preset library.
+//! CONSUMED BY: the markups area (`properties` and `copy_properties`)
 use super::*;
-use crate::app::tools::ToolSettings;
 use contract::{Edit, LiveProperties};
+use markup_model::markup::{Style, WidthUnit};
 use markup_model::MarkupKind as Kind;
 use serde_json::{json, Value};
 
-fn put(out: &mut Value, path: &str, value: Value) {
+macro_rules! fields {
+    ($($name:ident = $path:literal),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Field { $($name),+ }
+        impl Field {
+            fn parse(path: &str) -> Result<Self, Error> {
+                match path {
+                    $($path => Ok(Self::$name),)+
+                    _ => Err(invalid(format!("Unknown live property path {path}"))),
+                }
+            }
+            fn path(self) -> &'static str { match self { $(Self::$name => $path),+ } }
+        }
+    };
+}
+fields! {
+    Depth = "depth_m", Slope = "slope_degrees",
+    Align = "settings.text.align", Valign = "settings.text.valign",
+    Padding = "settings.text.padding", Fit = "settings.text.fit",
+    Stroke = "settings.style.stroke", Opacity = "settings.style.opacity",
+    Width = "settings.style.width", WidthUnit = "settings.style.width_unit", Dash = "settings.style.dash",
+    Fill = "settings.style.fill", FillOpacity = "settings.style.fill_opacity", Pattern = "settings.style.pattern",
+    PatternColour = "settings.style.pattern_colour", PatternOpacity = "settings.style.pattern_opacity",
+    PatternSize = "settings.style.pattern_size",
+}
+
+fn put(out: &mut Value, field: Field, value: Value) {
     let mut slot = out;
-    for key in path.split('.') { slot = &mut slot[key]; }
+    for key in field.path().split('.') { slot = &mut slot[key]; }
     *slot = value;
 }
 
+/// No entry means absent. An entry with no single value is mixed; JSON null is
+/// a real value (for example, deliberately no fill).
+struct Property {
+    field: Field,
+    value: Option<Value>,
+    editable: bool,
+}
+
+struct Properties {
+    id: String,
+    read_only: Option<String>,
+    entries: Vec<Property>,
+}
+
+impl Properties {
+    fn add(&mut self, field: Field, value: Value) {
+        self.entries.push(Property { field, value: Some(value), editable: true });
+    }
+
+    fn add_style(&mut self, s: &Style, fills: bool, change_units: bool) {
+        use Field::*;
+        self.add(Stroke, json!(s.stroke));
+        self.add(Opacity, json!(s.opacity));
+        self.add(Width, json!(s.width));
+        self.entries.push(Property { field: WidthUnit, value: Some(json!(s.width_unit)), editable: change_units });
+        self.add(Dash, json!(s.dash));
+        if fills {
+            self.add(Fill, json!(s.fill));
+            self.add(FillOpacity, json!(s.fill_opacity));
+            self.add(Pattern, json!(s.pattern));
+            self.add(PatternColour, json!(s.pattern_colour));
+            self.add(PatternOpacity, json!(s.pattern_opacity));
+            self.add(PatternSize, json!(s.pattern_size));
+        }
+    }
+
+    fn get(&self, field: Field) -> Option<&Property> { self.entries.iter().find(|p| p.field == field) }
+
+    fn read(self, fields: &[Field]) -> LiveProperties {
+        let absent_fields = fields.iter().filter(|&&f| self.get(f).is_none()).map(|f| f.path().to_owned()).collect();
+        let writable = self.read_only.is_none();
+        let mut reply = LiveProperties { id: self.id, values: json!({}), supported_fields: vec![], writable,
+            writable_fields: vec![], mixed_fields: vec![], absent_fields };
+        for Property { field, value, editable } in self.entries {
+            reply.supported_fields.push(field.path().into());
+            if writable && editable { reply.writable_fields.push(field.path().into()); }
+            if let Some(value) = value {
+                if fields.is_empty() || fields.contains(&field) { put(&mut reply.values, field, value); }
+            } else {
+                reply.mixed_fields.push(field.path().into());
+            }
+        }
+        reply
+    }
+
+    fn require(&self, field: Field) -> Result<&Property, Error> {
+        self.get(field).ok_or_else(|| invalid(format!("{} has no live property {}", self.id, field.path())))
+    }
+
+    fn source_patch(&self, fields: &[Field]) -> Result<Value, Error> {
+        let mut patch = json!({});
+        for &field in fields {
+            let value = self.require(field)?.value.as_ref()
+                .ok_or_else(|| invalid(format!("Source {} has mixed values for {}; set a uniform value first", self.id, field.path())))?;
+            put(&mut patch, field, value.clone());
+        }
+        Ok(patch)
+    }
+
+    fn width_unit(&self) -> Option<WidthUnit> {
+        serde_json::from_value(self.get(Field::WidthUnit)?.value.clone()?).ok()
+    }
+
+    fn accept_copy(&self, source: &Self, fields: &[Field]) -> Result<(), Error> {
+        if let Some(reason) = &self.read_only {
+            return Err(Error::new(ErrorCode::Unavailable, format!("Properties are read-only on {}: {reason}", self.id)));
+        }
+        for &field in fields {
+            if !self.require(field)?.editable {
+                return Err(invalid(format!("{} has fixed ScreenPixels width; omit {} when units already match", self.id, field.path())));
+            }
+        }
+        if fields.contains(&Field::Width) && !fields.contains(&Field::WidthUnit) {
+            // Any item reporting a width also reports its unit. Never transfer
+            // a number between page points and screen pixels implicitly.
+            match (source.width_unit(), self.width_unit()) {
+                (Some(from), Some(to)) if from == to => (),
+                (Some(from), Some(to)) => return Err(invalid(format!(
+                    "Cannot copy width from {from:?} to {to:?} on {}; include settings.style.width_unit only if the destination can change units, or omit width", self.id
+                ))),
+                _ => return Err(invalid("Cannot copy width without known units")),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn parse_fields(fields: &[String]) -> Result<Vec<Field>, Error> {
+    if fields.len() > 24 { return Err(invalid("At most 24 property paths per request")); }
+    let mut parsed = Vec::with_capacity(fields.len());
+    for path in fields {
+        let field = Field::parse(path)?;
+        if !parsed.contains(&field) { parsed.push(field); }
+    }
+    Ok(parsed)
+}
+
 impl App {
-    fn live_properties(&self, row: RowId, fields: &[String]) -> Result<LiveProperties, Error> {
+    fn live_properties(&self, row: RowId) -> Result<Properties, Error> {
+        use Field::*;
         let session = &self.control_document()?.session;
-        let mut props = LiveProperties { id: row_name(row), values: json!({}), supported_fields: vec![], mixed_fields: vec![], writable: true };
-        let mut add = |field: &str, value: Value| {
-            props.supported_fields.push(field.to_owned());
-            if fields.is_empty() || fields.iter().any(|f| f == field) { put(&mut props.values, field, value); }
-        };
-        let style = match row {
+        let mut props = Properties { id: row_name(row), read_only: None, entries: vec![] };
+        let file_appearance = || Some("the file draws the appearance".into());
+        match row {
             RowId::Note(uid) => {
                 let entry = session.highlight(uid).unwrap();
-                add("settings.style.stroke", json!(entry.hl.color));
-                props.writable = entry.is_new();
-                None
+                props.add(Stroke, json!(entry.hl.color));
+                if !entry.is_new() { props.read_only = file_appearance(); }
             }
             RowId::Drawing(uid) => {
                 let m = &session.markup(uid).unwrap().markup;
-                props.writable = m.key.is_none();
-                Some((ToolSettings::of_drawing(m).style, m.kind.fills(), false))
+                if m.key.is_some() {
+                    // The PDF reader records a colour but does not extract width,
+                    // fill, opacity or pattern from the file's appearance stream.
+                    props.add(Stroke, json!(m.color));
+                    props.read_only = file_appearance();
+                } else {
+                    props.add_style(&crate::app::tools::ToolSettings::of_drawing(m).style, m.kind.fills(), false);
+                }
             }
             RowId::Measure(id) => {
                 let m = session.measures().get(id).unwrap();
-                props.writable = session.layers().is_editable(m);
-                if matches!(m.kind, Kind::Area | Kind::Volume) { add("depth_m", json!(m.extras.depth_m.unwrap_or(0.))); }
-                if matches!(m.kind, Kind::Length | Kind::Polylength | Kind::Area | Kind::Volume | Kind::Perimeter) {
-                    add("slope_degrees", json!(m.extras.slope.map_or(0., |s| s.degrees())));
+                if !session.layers().is_editable(m) {
+                    props.read_only = Some(format!("layer {} is hidden or locked", session.layers().path(m.layer)));
                 }
+                if super::edit::takes_depth(m.kind) { props.add(Depth, json!(m.extras.depth_m.unwrap_or(0.))); }
+                if super::edit::takes_slope(m.kind) { props.add(Slope, json!(m.extras.slope.map_or(0., |s| s.degrees()))); }
                 if let Some(t) = &m.extras.text {
-                    add("settings.text.align", json!(t.align()));
-                    if !t.paragraphs.iter().all(|p| p.align == t.align()) { props.mixed_fields.push("settings.text.align".into()); }
-                    add("settings.text.valign", json!(t.valign));
-                    add("settings.text.padding", json!(t.padding));
-                    add("settings.text.fit", json!(t.fit));
+                    if let Some(first) = t.paragraphs.first() {
+                        let value = t.paragraphs.iter().all(|p| p.align == first.align).then(|| json!(first.align));
+                        props.entries.push(Property { field: Align, value, editable: true });
+                    }
+                    props.add(Valign, json!(t.valign));
+                    props.add(Padding, json!(t.padding));
+                    props.add(Fit, json!(t.fit));
                 }
-                (m.kind != Kind::Clip).then(|| (m.style.clone(), matches!(m.kind, Kind::Area | Kind::Volume | Kind::Box | Kind::Ellipse | Kind::Text | Kind::Cloud), true))
+                if m.kind != Kind::Clip {
+                    let fills = matches!(m.kind, Kind::Area | Kind::Volume | Kind::Box | Kind::Ellipse | Kind::Text | Kind::Cloud);
+                    props.add_style(&m.style, fills, true);
+                }
             }
-        };
-        if let Some((s, fills, width_unit)) = style {
-            add("settings.style.stroke", json!(s.stroke));
-            add("settings.style.opacity", json!(s.opacity));
-            add("settings.style.width", json!(s.width));
-            if width_unit { add("settings.style.width_unit", json!(s.width_unit)); }
-            add("settings.style.dash", json!(s.dash));
-            if fills {
-                add("settings.style.fill", json!(s.fill));
-                add("settings.style.fill_opacity", json!(s.fill_opacity));
-                add("settings.style.pattern", json!(s.pattern));
-                add("settings.style.pattern_colour", json!(s.pattern_colour));
-                add("settings.style.pattern_opacity", json!(s.pattern_opacity));
-                add("settings.style.pattern_size", json!(s.pattern_size));
-            }
-        }
-        if !props.mixed_fields.is_empty() {
-            if let Some(text) = props.values.pointer_mut("/settings/text").and_then(Value::as_object_mut) { text.remove("align"); }
-        }
-        if let Some(field) = fields.iter().find(|f| !props.supported_fields.contains(f)) {
-            return Err(invalid(format!("{} has no single supported value for {field}", props.id)));
         }
         Ok(props)
     }
 
     pub(super) fn markup_properties(&mut self, ids: Option<Vec<String>>, fields: &[String]) -> Result<Reply, Error> {
         self.control_measurements_ready()?;
-        if fields.len() > 24 { return Err(invalid("At most 24 property paths per read")); }
+        let fields = parse_fields(fields)?;
         let rows = match ids {
             Some(ids) => { check_batch(ids.len(), 16)?; self.rows_of(&ids)? }
             None => self.picked_rows(),
         };
         if rows.len() > 16 { return Err(invalid("Read at most 16 selected items; pass explicit ids in groups")); }
-        let items = rows.into_iter().map(|r| self.live_properties(r, fields)).collect::<Result<Vec<_>, _>>()?;
+        let items = rows.into_iter().map(|r| self.live_properties(r).map(|p| p.read(&fields))).collect::<Result<Vec<_>, _>>()?;
         if serde_json::to_vec(&items).map_err(|e| invalid(e.to_string()))?.len() > 60 * 1024 { return Err(invalid("Property result too large; request fewer ids or fields")); }
         Ok(Reply::Properties { items })
     }
@@ -91,20 +213,20 @@ impl App {
         self.control_measurements()?;
         check_batch(ids.len(), contract::MAX_BATCH)?;
         check_batch(fields.len(), 24)?;
+        let fields = parse_fields(fields)?;
         let src = self.row_of(source)?;
-        let source_props = self.live_properties(src,fields)?;
-        if fields.iter().any(|f| source_props.mixed_fields.contains(f)) { return Err(invalid("The source has mixed values for a requested field")); }
-        let values = source_props.values;
-        let mut items = Vec::with_capacity(ids.len());
-        let mut seen = Vec::new();
-        for id in ids {
+        let source = self.live_properties(src)?;
+        let patch = source.source_patch(&fields)?;
+        let mut seen = Vec::with_capacity(ids.len());
+        let items = ids.into_iter().map(|id| {
             let row = self.row_of(&id)?;
             if row == src || seen.contains(&row) { return Err(invalid("Destinations must be distinct and exclude the source")); }
             seen.push(row);
-            if !self.live_properties(row,fields)?.writable { return Err(invalid(format!("Properties are read-only on {id}"))); }
-            let mut patch = values.clone(); patch["id"] = json!(id);
-            items.push(serde_json::from_value::<Edit>(patch).map_err(|e| invalid(e.to_string()))?);
-        }
-        self.edit_markups(items, validate_only)
+            self.live_properties(row)?.accept_copy(&source, &fields)?;
+            let mut patch = patch.clone();
+            patch["id"] = json!(id);
+            serde_json::from_value::<Edit>(patch).map_err(|e| invalid(e.to_string()))
+        }).collect();
+        self.apply_markup_edits(items, validate_only)
     }
 }

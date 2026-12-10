@@ -1,6 +1,7 @@
 //! Markup contract - read, place, edit, reshape and delete markups and measurements.
 //!
-//! Plain request and reply data for one area: everything drawn over a page (measurements,
+//! Plain request and reply data for one area: live property reads and selective copies,
+//! and everything drawn over a page (measurements,
 //! shapes, text boxes, highlights and drawings held the older way). Listing with quantities and totals,
 //! bulk placement and replacement (one undo step, with `validate_only`), bulk edits and geometry
 //! changes, deletion, selection and copying for the user, the Quantities table and its CSV
@@ -73,9 +74,11 @@ pub enum Request {
     },
     /// Read live edit-shaped properties for 1–16 ids, or the current selection if ids is omitted.
     /// Optional fields are edit paths, e.g. settings.style.fill, settings.style.fill_opacity,
-    /// settings.text.align, depth_m, slope_degrees. Unsupported explicit fields are rejected.
+    /// settings.text.align, depth_m, slope_degrees. Unknown paths are refused; known
+    /// but inapplicable paths are reported as absent on each item.
     Properties { ids: Option<Vec<String>>, #[serde(default)] fields: Vec<String> },
     /// Apply only the named live properties from one source to 1–200 other ids as one undo step.
+    /// Width alone needs matching units; to change units, name width_unit too and use a destination that accepts it.
     CopyProperties { source: String, ids: Vec<String>, fields: Vec<String>, #[serde(default)] validate_only: bool },
     /// Place up to 200 items (20,000 vertices in all) as one undoable edit. Every
     /// item is checked first; if any fails, nothing is placed and the error lists
@@ -174,11 +177,22 @@ impl Request {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LiveProperties {
     pub id: String,
+    /// Requested single values only. JSON null is a value, not an absent path.
     pub values: serde_json::Value,
+    /// All readable paths for this item, including mixed fields.
     pub supported_fields: Vec<String>,
+    /// Legacy item-level appearance editability, before document-wide guards.
+    /// Use writable_fields to check individual paths.
     pub writable: bool,
-    #[serde(default, skip_serializing_if="Vec::is_empty")]
+    /// All paths this item can take as an edit/copy destination. Document-wide
+    /// edit guards still apply; a mixed path may accept one explicit value.
+    #[serde(default)]
+    pub writable_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mixed_fields: Vec<String>,
+    /// Paths explicitly requested that are not readable on this item.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub absent_fields: Vec<String>,
 }
 
 /// A saved preset, by the group and name `list_tools` or `save_preset` gives.

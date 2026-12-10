@@ -6,6 +6,7 @@
 //! made, `Restyle`, `MoveMarkup` and `Reshape`. What the file already draws keeps
 //! its appearance, place and shape, because the file's own appearance would keep
 //! showing them; those changes are refused with that reason rather than skipped.
+//! An editable older drawing stores its line width in screen pixels only.
 //!
 //! PATH: src/app/control/markups/older.rs
 //! CONSUMED BY: src/app/control/markups/edit.rs (edit, reshape)
@@ -103,8 +104,16 @@ impl App {
             saved.settings.apply_to_drawing(&mut markup);
         }
         if let Some(patch) = &item.settings {
-            let settings = crate::app::control::tools::patched_settings(ToolSettings::of_drawing(&markup), patch.clone())?;
+            let initial = ToolSettings::of_drawing(&markup);
+            let settings = crate::app::control::tools::patched_settings(initial.clone(), patch.clone())?;
+            if settings.style.width_unit != initial.style.width_unit {
+                return Err(invalid("An older drawing's width is fixed to ScreenPixels; it cannot use Points"));
+            }
+            let fill = markup.style.fill;
             settings.apply_to_drawing(&mut markup);
+            // The preset adapter clears fill on open shapes. A selective
+            // restyle must not clear a stored fill just because it edited a line.
+            if patch.pointer("/style/fill").is_none() { markup.style.fill = fill; }
         }
         if let Some(name) = &item.name {
             markup.name = name.clone();
