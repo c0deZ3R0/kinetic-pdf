@@ -1,0 +1,7 @@
+New in this version:
+- Group markups and measurements on a sheet to move, resize, or rotate them together. Name groups in Quantities and expand them to see their breakdowns.
+- Hold Ctrl and drag while drawing to add curved segments to markups and measurements.
+- Calibrated measurement labels now keep their values and units when you save or print.
+- In Kinetic Compare, you can rotate a sheet during manual alignment. The overlay slider now fades each set’s own layers, and exported comparisons tint scanned images as well as vector drawings.
+- MCP: Match markup properties. Connected assistants can read a markup’s current properties, see which ones are editable, and copy compatible properties to other markups.
+- MCP: Align and place editable clips. Assistants can align clips to landmarks, preview the result before saving, and place rotated clips in batches. You can undo an entire batch in one step.
