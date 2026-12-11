@@ -1,8 +1,8 @@
-//! Left rail and feature panels for tools, document navigation and signatures.
+//! Dock pane bodies and settings for held tools, selections and saved tools.
 //!
 //! PATH: src/app/tool_panel.rs
-//! CONSUMED BY: app layout, toolbar and palette. Signature identity actions work
-//! without a PDF and on read-only documents; ordinary tool edits remain gated.
+//! CONSUMED BY: dock view, toolbar and palette. The signature pane is usable
+//! without a PDF and on read-only documents; ordinary pane bodies remain gated.
 
 use markup_model::markup::{FillPattern, LabelFont, WidthUnit};
 use markup_model::RunFormat;
@@ -11,28 +11,7 @@ use markup_model::units::{format_length, LengthUnit, Precision};
 use super::tools::{Mixed, TextSettings, ToolKey, ToolSettings, Tools, SAVABLE_MEASURE_TOOLS, TEXT_TOOLS};
 use super::*;
 
-/// How wide the rail of symbols down the left edge is: one button and the
-/// margin either side of it.
-const RAIL_WIDTH: f32 = 40.0;
-
-/// Which side of the panel is showing.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) enum Tab {
-    /// What the tool in hand, or the measurement picked out, is set to.
-    #[default]
-    Details,
-    /// The tools kept by name, in their groups.
-    Tools,
-    /// Finding words in the document, and every match found.
-    Find,
-    /// What the page in view measures at.
-    Scale,
-    /// The document's layers: what's shown, locked, and in front.
-    Layers,
-    Pins,
-    /// Digital identities and real isolated PDF signing/verification jobs.
-    Signatures,
-}
+pub(super) use super::dock::Tab;
 
 /// What the panel is editing. Each is a `ToolSettings`: the one the next
 /// markup will be drawn with, or the one a markup already down has.
@@ -155,113 +134,36 @@ impl App {
         empty_note(ui, "Pick out things of one kind to change them together.");
     }
 
-    /// The rail down the left edge, always there: one symbol per side of the
-    /// panel. The symbol for whichever side is open is lit; clicking it again
-    /// collapses the panel back to the rail.
-    pub(super) fn tool_rail(&mut self, ui: &mut Ui) {
-        let frame = Frame::NONE.fill(SURFACE).inner_margin(Margin::symmetric(4, 6));
-        egui::Panel::left(Id::new("tool-rail")).exact_size(RAIL_WIDTH).resizable(false).frame(frame).show(ui, |ui| {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
-                let kept = self.tools.saved_count();
-                let tabs = [
-                    (Tab::Details, Icon::Details, "Details — what the tool in hand is set to".to_owned()),
-                    (Tab::Tools, Icon::Tools, format!("Tools — the {kept} kept by name")),
-                    (Tab::Find, Icon::Find, "Find — search the document (Ctrl+F)".to_owned()),
-                    (Tab::Scale, Icon::Scale, "Scale — what this page measures at".to_owned()),
-                    (Tab::Layers, Icon::Layers, "Layers — show, lock and order what is drawn".to_owned()),
-                    (Tab::Pins, Icon::Pin, "Pins — shortcuts to places in this document".to_owned()),
-                    (Tab::Signatures, Icon::Signature, "Signatures — create/import a digital ID, sign a copy or verify".to_owned()),
-                ];
-                for (tab, icon, hover) in tabs {
-                    // Lit only while that side is actually showing: a tab
-                    // remembered behind a collapsed panel isn't open.
-                    let showing = self.tool_panel_open && self.tool_tab == tab;
-                    if tool_button(ui, icon, Tone::Secondary, showing).on_hover_text(hover).clicked() {
-                        self.toggle_tool_panel(tab);
+    /// Fill one clipped dock pane. Gate only its body, not the rail or the
+    /// neighboring pane: identity management does not require an editable PDF.
+    pub(super) fn dock_pane_body(&mut self, ui: &mut Ui, tab: Tab) {
+        if tab != Tab::Signatures && !self.doc.as_ref().is_some_and(|d| d.session.can_edit()) {
+            ui.disable();
+        }
+        egui::ScrollArea::vertical().id_salt("tool-settings-body").auto_shrink(false).show(ui, |ui| {
+            Frame::NONE.inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                match tab {
+                    Tab::Find => self.find_body(ui),
+                    Tab::Scale => self.scale_side(ui),
+                    Tab::Layers => self.layers_body(ui),
+                    Tab::Pins => self.pins_body(ui),
+                    Tab::Signatures => self.signatures_body(ui),
+                    Tab::Tools => self.saved_tools_body(ui),
+                    Tab::Details => {
+                        ui.spacing_mut().interact_size.y = 28.0;
+                        ui.spacing_mut().button_padding = vec2(8.0, 5.0);
+                        ui.style_mut().visuals.widgets.inactive.bg_fill = SURFACE;
+                        match self.subject() {
+                            Some(subject) => self.tool_body(ui, subject),
+                            None if self.picked_rows().len() > 1 => self.assorted_body(ui, &self.picked_rows()),
+                            None => empty_note(ui, "Pick something out on the page, or take up a tool, to see what it is set to."),
+                        }
                     }
                 }
             });
         });
-    }
-
-    /// Opens the panel on `tab`, or collapses it if that side is already
-    /// showing.
-    pub(super) fn toggle_tool_panel(&mut self, tab: Tab) {
-        if self.tool_panel_open && self.tool_tab == tab {
-            if tab == Tab::Signatures { self.clear_signature_forms(); }
-            self.tool_panel_open = false;
-            // Putting the scale side away puts down the tools that belong to
-            // it, and only those: a measurement tool in hand has nothing to
-            // do with this side, and dropping it would be a surprise.
-            if tab == Tab::Scale && matches!(self.measure_tool, Some(MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify)) {
-                self.measure_tool = None;
-            }
-        } else {
-            self.show_tool_panel(tab);
-        }
-    }
-
-    /// Opens the panel on `tab`, and never collapses it. For the ways in that
-    /// say where they are going rather than offering a switch: Ctrl+F, and
-    /// the command palette, where running "Show scale" twice should leave the
-    /// scale showing both times.
-    pub(super) fn show_tool_panel(&mut self, tab: Tab) {
-        if self.tool_tab == Tab::Signatures && tab != Tab::Signatures { self.clear_signature_forms(); }
-        self.tool_panel_open = true;
-        self.tool_tab = tab;
-    }
-
-    /// The settings panel, beside the rail. It opens and closes only when
-    /// asked -- from the rail, from the command palette, or from Ctrl+F for
-    /// the find side. Nothing done on the page opens it: taking up a tool is
-    /// a decision to draw, and drawing a measurement or picking one out is
-    /// not a request to see its settings either. A panel that let itself in
-    /// shifted the page sideways under the pointer between one click and the
-    /// next, which is the worst possible moment while something is being
-    /// measured.
-    pub(super) fn tool_panel(&mut self, ui: &mut Ui) {
-        let subject = self.subject();
-        if !self.tool_panel_open {
-            return;
-        }
-        egui::Panel::left(Id::new("tool-settings"))
-            .frame(Frame::NONE.fill(SURFACE))
-            .default_size(288.0)
-            .min_size(264.0)
-            .show(ui, |ui| {
-                if self.tool_tab != Tab::Signatures && !self.doc.as_ref().is_some_and(|d| d.session.can_edit()) {
-                    ui.disable();
-                }
-                // No heading and nothing to close: the rail beside it says
-                // which side is showing, and puts it away again.
-                egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
-                    egui::ScrollArea::vertical().id_salt("tool-settings-body").auto_shrink(false).show(ui, |ui| {
-                        Frame::NONE.inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                            if self.tool_tab == Tab::Details {
-                                ui.spacing_mut().interact_size.y = 28.0;
-                                ui.spacing_mut().button_padding = vec2(8.0, 5.0);
-                                ui.style_mut().visuals.widgets.inactive.bg_fill = SURFACE;
-                            }
-                            match (self.tool_tab, subject) {
-                                (Tab::Find, _) => self.find_body(ui),
-                                (Tab::Scale, _) => self.scale_side(ui),
-                                (Tab::Layers, _) => self.layers_body(ui),
-                                (Tab::Pins, _) => self.pins_body(ui),
-                                (Tab::Signatures, _) => self.signatures_body(ui),
-                                (Tab::Tools, _) => self.saved_tools_body(ui),
-                                (Tab::Details, Some(subject)) => self.tool_body(ui, subject),
-                                (Tab::Details, None) if self.picked_rows().len() > 1 => self.assorted_body(ui, &self.picked_rows()),
-                                (Tab::Details, None) => {
-                                    empty_note(ui, "Pick something out on the page, or take up a tool, to see what it is set to.")
-                                }
-                            }
-                        });
-                    });
-                });
-            });
     }
 
     pub(super) fn tool_title(&self, key: ToolKey) -> String {
@@ -1906,7 +1808,7 @@ impl App {
         };
         match self.tools.import_json(&text) {
             Ok(count) => {
-                self.tool_tab = Tab::Tools;
+                self.show_tool_panel(Tab::Tools);
                 self.toast(format!("{count} tools taken in"));
             }
             Err(why) => self.toast(format!("Nothing taken in: {why}")),
@@ -2164,13 +2066,12 @@ mod tests {
     impl Table {
         /// One frame of the details panel alone, open on its Details side.
         fn details(&mut self) {
-            self.app.tool_panel_open = true;
-            self.app.tool_tab = Tab::Details;
+            self.app.prefs.dock.reveal(Tab::Details);
             let raw = egui::RawInput { time: Some(self.time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 900.0))), ..Default::default() };
             let app = &mut self.app;
             let mut output = self.ctx.run_ui(raw, |ui| {
                 app.settle_picked();
-                app.tool_panel(ui);
+                app.dock_ui(ui, false);
             });
             output.textures_delta.clear();
         }

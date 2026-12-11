@@ -64,7 +64,7 @@ impl App {
             self.menu_action(ui, Action::Save, false);
             self.menu_action(ui, Action::SaveAs, false);
             self.menu_action(ui, Action::Print, false);
-            self.menu_action(ui, Action::Signatures, self.tool_panel_open && self.tool_tab == tool_panel::Tab::Signatures);
+            self.menu_action(ui, Action::Signatures, self.prefs.dock.is_visible(dock::Tab::Signatures));
             ui.separator();
             // The table itself carries no buttons any more, so the way to a
             // spreadsheet is here, beside the other things done to the file.
@@ -94,7 +94,7 @@ impl App {
     /// What's done with the document as a whole: comparing it with another.
     fn tools_menu(&mut self, ui: &mut Ui) {
         menu(ui, "Tools", 200.0, |ui| {
-            self.menu_action(ui, Action::Signatures, self.tool_panel_open && self.tool_tab == tool_panel::Tab::Signatures);
+            self.menu_action(ui, Action::Signatures, self.prefs.dock.is_visible(dock::Tab::Signatures));
             ui.separator();
             let comparing = self.compare.is_some();
             let label = if comparing {

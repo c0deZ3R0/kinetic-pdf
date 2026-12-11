@@ -1,5 +1,5 @@
 //! The window: the menu bar, the tool strip, the page viewer, the panel down
-//! the left and the quantities along the bottom, and the highlight popup.
+//! each side and the quantities along the bottom, and the highlight popup.
 //!
 //! This thread never touches pdfium. It lays out every page from sizes the
 //! worker reports up front, asks for pixels and text only for the pages in
@@ -47,6 +47,8 @@ mod context;
 mod control;
 mod copying;
 mod discard;
+mod dock;
+mod dock_view;
 mod drag;
 mod gpu;
 #[cfg(test)]
@@ -117,6 +119,35 @@ use widgets::*;
 /* ------------------------------------------------------------------ *
  * State
  * ------------------------------------------------------------------ */
+
+impl App {
+    fn change_dock(&mut self, change: impl FnOnce(&mut dock::DockLayout)) {
+        let before = self.prefs.dock.clone();
+        change(&mut self.prefs.dock);
+        if self.prefs.dock == before { return; }
+        if before.is_visible(dock::Tab::Signatures) && !self.prefs.dock.is_visible(dock::Tab::Signatures) {
+            self.clear_signature_forms();
+        }
+        self.save_dock();
+    }
+
+    fn save_dock(&self) {
+        #[cfg(not(test))]
+        prefs::Prefs { dock: self.prefs.dock.clone(), ..prefs::Prefs::load() }.save();
+    }
+
+    fn show_tool_panel(&mut self, tab: dock::Tab) {
+        self.change_dock(|d| { d.reveal(tab); });
+    }
+
+    fn toggle_tool_panel(&mut self, tab: dock::Tab) {
+        if tab == dock::Tab::Scale && self.prefs.dock.is_visible(tab)
+            && matches!(self.measure_tool, Some(MeasureTool::Calibrate | MeasureTool::CalibrateVertical | MeasureTool::Verify)) {
+            self.measure_tool = None;
+        }
+        self.change_dock(|d| { d.toggle(tab); });
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SignatureAnalysisSchedule { Pending, Released, Final }
@@ -439,6 +470,7 @@ pub struct App {
     /// between runs, with `zoom_speed`: see `prefs.rs`.
     scroll_speed: f32,
     units: prefs::UnitSystem,
+    prefs: prefs::Prefs,
     recent_files: Vec<PathBuf>,
     /// Multiplier for Ctrl-wheel and pinch zoom steps in logarithmic space.
     zoom_speed: f32,
@@ -528,8 +560,6 @@ pub struct App {
     /// What the last right-click landed on, kept while its menu is open: the
     /// pointer leaves whatever was clicked as it moves onto the menu.
     context_target: Option<(usize, context::Target)>,
-    /// Which tab of the details panel is showing.
-    tool_tab: tool_panel::Tab,
     /// The layer being renamed in the layers panel, and what it is being
     /// renamed to so far.
     layer_rename: Option<(markup_model::LayerId, String)>,
@@ -537,12 +567,6 @@ pub struct App {
     layers_folded: HashSet<markup_model::LayerId>,
     /// Keeps frames in step with the display; see `pacing.rs`.
     pacer: pacing::Pacer,
-    /// The name and group being typed when keeping a tool.
-    /// Whether the details panel is open. It stays open once something has
-    /// been in it, blank between one thing and the next: a panel that came
-    /// and went as measurements were picked and let go moved everything else
-    /// on screen each time.
-    tool_panel_open: bool,
     /// What the toolbar's page box holds: the page in view, unless it is being
     /// typed in.
     page_box: String,
@@ -678,6 +702,7 @@ impl App {
             side_by_side: false,
             scroll_speed: prefs.scroll_speed,
             units: prefs.units,
+            prefs: prefs.clone(),
             recent_files: prefs.recent_files.clone(),
             zoom_speed: prefs.zoom_speed,
             insert_sheet: None,
@@ -725,9 +750,7 @@ impl App {
             picked_page: None,
             sheet_drag: None,
             tools: tools::Tools::load(),
-            tool_panel_open: false,
             context_target: None,
-            tool_tab: tool_panel::Tab::default(),
             layer_rename: None,
             layers_folded: HashSet::new(),
             pacer: Default::default(),
@@ -1494,14 +1517,11 @@ impl eframe::App for App {
             // The thin bar of zoom and page controls rides on top of the
             // quantities, and along the bottom of the window without them.
             self.status_bar(ui);
-            // Down the left, beside whatever is open on the right.
-            self.tool_rail(ui);
-            self.tool_panel(ui);
-        } else if self.tool_panel_open && self.tool_tab == tool_panel::Tab::Signatures {
+            self.dock_ui(ui, false);
+        } else if self.prefs.dock.is_visible(dock::Tab::Signatures) {
             // Identity management does not depend on a usable document worker
             // and remains reachable from the menu while Compare is open.
-            self.tool_rail(ui);
-            self.tool_panel(ui);
+            self.dock_ui(ui, true);
         }
         #[cfg(feature = "mcp")]
         if (comparing || self.fatal.is_some()) && self.assistant_view().reachable {
@@ -1900,7 +1920,8 @@ mod tests {
         let (mut app, ctx) = app_with_a_document();
         for open in [false, true] {
             for quantities in [false, true] {
-                app.tool_panel_open = open;
+                app.prefs.dock = Default::default();
+                if open { app.prefs.dock.reveal(dock::Tab::Details); }
                 let raw = egui::RawInput {
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1400.0, 900.0))),
                     ..Default::default()
@@ -1913,8 +1934,7 @@ mod tests {
                         app.quantities_dock(ui);
                     }
                     app.status_bar(ui);
-                    app.tool_rail(ui);
-                    app.tool_panel(ui);
+                    app.dock_ui(ui, false);
                     egui::CentralPanel::default().frame(Frame::NONE.fill(BG)).show(ui, |ui| {
                         assert_eq!(ui.max_rect().top(), top,
                             "settings open={open}, quantities open={quantities}");

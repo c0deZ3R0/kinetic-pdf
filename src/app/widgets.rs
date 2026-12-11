@@ -1,4 +1,7 @@
-//! Buttons, swatches, quote cards and the other small pieces the panels are made of.
+//! Shared buttons, swatches, quote cards and other small UI pieces.
+//!
+//! PATH: src/app/widgets.rs
+//! CONSUMED BY: toolbar, dock, status bar and feature panels.
 
 use super::*;
 
@@ -105,7 +108,18 @@ pub(super) fn slim_tool_button(ui: &mut Ui, icon: icons::Icon, tone: Tone, selec
 }
 
 pub(super) fn tool_button_sized(ui: &mut Ui, icon: icons::Icon, tone: Tone, selected: bool, size: Vec2) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    tool_button_with_sense(ui, icon, tone, selected, size, Sense::click())
+}
+
+/// A rail tab is both a button and a drag source, with the same appearance
+/// and keyboard click behavior as a toolbar button.
+pub(super) fn rail_button(ui: &mut Ui, icon: icons::Icon, selected: bool, draggable: bool) -> egui::Response {
+    let sense = if draggable { Sense::click_and_drag() } else { Sense::click() };
+    tool_button_with_sense(ui, icon, Tone::Secondary, selected, vec2(32.0, 30.0), sense)
+}
+
+fn tool_button_with_sense(ui: &mut Ui, icon: icons::Icon, tone: Tone, selected: bool, size: Vec2, sense: Sense) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     if !ui.is_rect_visible(rect) {
         return response;
     }

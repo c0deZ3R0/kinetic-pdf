@@ -1222,9 +1222,9 @@ mod tests {
         let (mut app, ctx) = super::super::tests::app_with_a_document(); app.doc = None;
         assert!(app.action_enabled(palette::Action::Signatures));
         app.run_action(palette::Action::Signatures);
-        assert!(app.tool_tab == tool_panel::Tab::Signatures && app.tool_panel_open);
+        assert!(app.prefs.dock.is_visible(dock::Tab::Signatures));
         let input = || egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))), ..Default::default() };
-        let mut output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.tool_panel(ui); }));
+        let mut output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.dock_ui(ui, false); }));
         output.textures_delta.clear(); // Also prevent a double panic from hiding an assertion failure.
         let labels: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
             Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None,
@@ -1234,7 +1234,7 @@ mod tests {
         for label in ["Choose digital ID…", "Create new…"] {
             for _ in 0..4 {
                 if output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label)) { break; }
-                output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.tool_panel(ui); })); output.textures_delta.clear();
+                output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.dock_ui(ui, false); })); output.textures_delta.clear();
             }
             let target = output.shapes.iter().find_map(|s| match &s.shape {
                 Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
@@ -1246,11 +1246,11 @@ mod tests {
                 raw.events = vec![egui::Event::PointerMoved(target), egui::Event::PointerButton {
                     pos: target, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
                 }];
-                output = HeadlessOutput(ctx.run_ui(raw, |ui| { app.tool_panel(ui); }));
+                output = HeadlessOutput(ctx.run_ui(raw, |ui| { app.dock_ui(ui, false); }));
                 output.textures_delta.clear();
             }
             // Popup contents get a sizing pass before they become paintable.
-            output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.tool_panel(ui); }));
+            output = HeadlessOutput(ctx.run_ui(input(), |ui| { app.dock_ui(ui, false); }));
             output.textures_delta.clear();
         }
         assert!(app.signatures.create.is_some(), "the no-PDF dropdown's Create action must actually open its form");
@@ -1270,7 +1270,7 @@ mod tests {
         app.show_tool_panel(tool_panel::Tab::Signatures);
         app.signatures.password = Secret::new("synthetic password".into());
         app.toggle_tool_panel(tool_panel::Tab::Signatures);
-        assert!(!app.tool_panel_open && app.signatures.password.expose().is_empty());
+        assert!(!app.prefs.dock.is_visible(dock::Tab::Signatures) && app.signatures.password.expose().is_empty());
     }
     fn synthetic_trust() -> TrustReport {
         use crate::signing::trust::{TrustTimeBasis, TrustAnchorSource, RevocationMode, SigningTimeStatus};
