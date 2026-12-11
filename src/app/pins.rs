@@ -301,10 +301,10 @@ mod tests {
         table.app.take_up_pin();
         table.app.place_pin(0, pos2(175.0, 200.0));
         table.app.take_up_select();
-        table.app.tool_panel_open = false;
+        table.app.prefs.dock = Default::default();
         table.app.start_pin_drag(0, pos2(175.0, 188.0));
         assert!(matches!(table.app.drag, Some(Drag::Pin { .. })));
-        assert!(!table.app.tool_panel_open, "selecting must not move the page under the pointer");
+        assert_eq!(table.app.prefs.dock, dock::DockLayout::default(), "selecting must not move the page under the pointer");
         table.app.drag_pin(pos2(175.0, 188.0));
         assert_eq!(table.app.doc.as_ref().unwrap().session.pins()[0].position, [150.0, 600.0]);
         table.app.drag_pin(pos2(185.0, 198.0));

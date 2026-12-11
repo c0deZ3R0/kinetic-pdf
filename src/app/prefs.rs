@@ -1,6 +1,5 @@
-//! How the user likes the app to behave, remembered between runs: how fast
-//! the mouse wheel scrolls and zooms the document, and which version last
-//! ran, so the first start of a new one can say what changed (whats_new.rs).
+//! User preferences remembered between runs, including document-view speeds,
+//! sidebar docking, and which version last ran (for whats_new.rs).
 //!
 //! Kept in a small JSON file beside the author name, in the folder the OS
 //! gives the app for itself. Every field has a default, so a file written by
@@ -16,6 +15,8 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+
+use super::dock::DockLayout;
 
 /// The slowest and fastest the scroll and zoom sliders go.
 pub(super) const SPEEDS: std::ops::RangeInclusive<f32> = 0.25..=10.0;
@@ -85,6 +86,7 @@ pub(super) struct Prefs {
     pub hide_calibration_help: bool,
     pub units: UnitSystem,
     pub recent_files: Vec<PathBuf>,
+    pub dock: DockLayout,
     /// Multiplier for wheel scrolling in the document view.
     pub scroll_speed: f32,
     /// Multiplier for Ctrl-wheel and pinch zoom steps.
@@ -103,6 +105,7 @@ impl Default for Prefs {
             hide_calibration_help: false,
             units: UnitSystem::Metric,
             recent_files: Vec::new(),
+            dock: DockLayout::default(),
             scroll_speed: 1.0,
             zoom_speed: 1.0,
             seen_version: None,
@@ -151,6 +154,7 @@ impl Prefs {
             hide_calibration_help: read.hide_calibration_help,
             units: read.units,
             recent_files: Vec::new(),
+            dock: read.dock,
             scroll_speed: speed(read.scroll_speed, defaults.scroll_speed),
             zoom_speed: speed(read.zoom_speed, defaults.zoom_speed),
             seen_version: read.seen_version,
@@ -261,13 +265,38 @@ mod tests {
         let prefs = Prefs {
             hide_calibration_help: true,
             units: UnitSystem::Imperial,
-            recent_files: Vec::new(),
             scroll_speed: 2.5,
             zoom_speed: 0.5,
             seen_version: Some("0.10.0".to_owned()),
-            remembered_identity: None,
+            ..Prefs::default()
         };
         assert_eq!(Prefs::read(&serde_json::to_string(&prefs).unwrap()), prefs);
+    }
+
+    #[test]
+    fn dock_preferences_round_trip_with_other_settings() {
+        use super::super::dock::{Side, Slot, Tab};
+        let mut prefs = Prefs { units: UnitSystem::Imperial, scroll_speed: 2.0, ..Prefs::default() };
+        prefs.dock.move_to(Tab::Find, Side::Right, 0);
+        prefs.dock.split(Tab::Pins, Tab::Find, Slot::Lower);
+        prefs.dock.set_width(Side::Right, 340.0);
+        prefs.dock.set_ratio(Side::Right, 0.65);
+        prefs.dock.toggle(Tab::Pins);
+        let mut loaded = Prefs::read(&serde_json::to_string(&prefs).unwrap());
+        assert_eq!(loaded, prefs);
+        loaded.dock.reveal(Tab::Pins);
+        assert_eq!(loaded.dock.visible(Side::Right, Slot::Lower), Some(Tab::Pins));
+    }
+
+    #[test]
+    fn malformed_dock_does_not_reset_other_preferences() {
+        for dock in [r#""broken""#, "null", r#"{"left":{"tabs":false,"width":"wide"},"right":42}"#] {
+            let prefs = Prefs::read(&format!(r#"{{"dock":{dock},"units":"Imperial","zoom_speed":2.0,"seen_version":"0.10.0"}}"#));
+            assert_eq!(prefs.dock, DockLayout::default());
+            assert_eq!(prefs.units, UnitSystem::Imperial);
+            assert_eq!(prefs.zoom_speed, 2.0);
+            assert_eq!(prefs.seen_version.as_deref(), Some("0.10.0"));
+        }
     }
 
     /// A file missing a setting, or with one this version doesn't know, still
