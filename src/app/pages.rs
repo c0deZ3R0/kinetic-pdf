@@ -1,6 +1,6 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
 //! keeping textures within budget, drawing markup overlays, and routing page
-//! gestures including open split paths.
+//! gestures including open split paths and a selected clip's crop draft.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -506,8 +506,10 @@ impl App {
         let held = self.held_tool().map(|key| self.tools.settings(key));
         // Everything picked out, the one the page has and any picked out with
         // it in the table, split into measurements and the rest by uid.
+        self.settle_crop();
+        let crop = self.clipping.crop.as_ref();
         let picked = self.picked_rows();
-        let selection = self.selection();
+        let selection = if crop.is_some() { None } else { self.selection() };
         let group_frame = selection.as_ref().is_some_and(|s| s.group_row().is_some());
         let picked_measures: Vec<MarkupId> = if group_frame { Vec::new() } else {
             picked.iter().filter_map(|id| match id { RowId::Measure(id) => Some(*id), _ => None }).collect()
@@ -559,6 +561,7 @@ impl App {
         let remembered = self.context_target;
         let mut right_clicked = None;
         let mut context_pick = None;
+        let mut context_menus = Vec::new();
         self.page_rects.clear();
 
         let Some(doc) = self.doc.as_mut() else { return };
@@ -1121,6 +1124,7 @@ impl App {
 
         let painter = ui.painter();
         let screen_view = viewport.translate(origin.to_vec2());
+        let crop_backdrop = (crop.is_some() && !signature_paused).then(|| ui.interact(screen_view, Id::unique("crop-backdrop"), Sense::click()));
         let page_shadow = Shadow { offset: [0, 2], blur: 12, spread: 0, color: Color32::from_black_alpha(34) };
         // Pages in view with nothing of their own on screen: paper with their
         // thumbnail stretched over it, standing in until something draws them.
@@ -1315,7 +1319,7 @@ impl App {
                         paint_markups(painter, doc, page, rect, &g, &picked_uids, self.drag.as_ref());
                     }
                     match pass {
-                        measure::Pass::Clips => clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items),
+                        measure::Pass::Clips => clip::paint_clips_with_draft(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet))),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
                         measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, editing, &items),
                     }
@@ -1330,6 +1334,9 @@ impl App {
             }
             if let (Some(g), Some(selection)) = (geometry, selection.as_ref().filter(|s| s.page == page)) {
                 reshape::paint_selection(painter, selection, rect, &g, ctx.pointer_hover_pos());
+            }
+            if let (Some(g), Some(draft)) = (geometry, crop) {
+                draft.paint(painter, sheet, rect, &g);
             }
             if let (Some(g), Some(line)) = (geometry, calibrating.filter(|(on, ..)| *on == sheet)) {
                 let scale = page_scale(doc, page);
@@ -1415,13 +1422,15 @@ impl App {
             if !busy && !signature_placing && !signature_modal && !signature_signing {
                 let response = ui.interact(rect, Id::new(("page", sheet)), Sense::click_and_drag());
                 let hovered = response.hover_pos().zip(geometry).map(|(pos, g)| (pos, g, to_pdf(rect, &g, pos)));
-                let hit = hovered.and_then(|(_, _, point)| picked::select_hit(doc, page, rect, point, sizes[sheet].x / rect.width(), selection.as_ref()));
+                let hit = hovered.filter(|_| crop.is_none()).and_then(|(_, _, point)| picked::select_hit(doc, page, rect, point, sizes[sheet].x / rect.width(), selection.as_ref()));
                 if let Some((pos, g, (px, py))) = hovered {
                     let over_highlight =
                         doc.session.highlights().iter().any(|e| e.hl.page == page && e.hl.quads.iter().any(|q| q.contains(px, py)));
                     let over_text = doc.selectable_text(page)
                         .is_some_and(|chars| chars.iter().any(|c| c.bounds.is_some_and(|b| b.contains(px, py))));
-                    if self.tool.is_some() || self.measure_tool.is_some() || self.clipping.tool.is_some() || self.text_tool.is_some() || self.pins.placing {
+                    if crop.is_some() {
+                        // Crop bars supply their own cursor after the page rects are known.
+                    } else if self.tool.is_some() || self.measure_tool.is_some() || self.clipping.tool.is_some() || self.text_tool.is_some() || self.pins.placing {
                         ctx.set_cursor_icon(CursorIcon::Crosshair);
                     } else if highlighting {
                         // The highlighter reads the page as text: Ctrl held
@@ -1483,7 +1492,7 @@ impl App {
                     if let Some(pos) = response.interact_pointer_pos() {
                         pressed = Some((sheet, pos));
                         // Pressing a sheet is how you say which page you mean.
-                        self.picked_page = Some(sheet);
+                        if crop.is_none() { self.picked_page = Some(sheet); }
                     }
                 }
                 // Use the same hit as hover and drag, including the group
@@ -1525,53 +1534,13 @@ impl App {
                     (true, Some((on, was))) if on == page => was,
                     _ => target,
                 };
-                let items = target.items();
-                if !items.is_empty() {
-                    response.context_menu(|ui| {
-                        ui.set_min_width(190.0);
-                        let grouping = (target == context::Target::Picked).then(|| {
-                            context::picked_group_item(&doc.session, context_pick.as_deref().unwrap_or(&picked))
-                        }).flatten();
-                        for item in grouping.into_iter().chain(items) {
-                            if item.apart {
-                                ui.separator();
-                            }
-                            let button = egui::Button::new(item.label);
-                            let button = match item.action {
-                                context::Action::Group => button.shortcut_text("Ctrl+G"),
-                                context::Action::Ungroup => button.shortcut_text("Ctrl+Shift+G"),
-                                _ => button,
-                            };
-                            if ui.add(button).clicked() {
-                                chose = Some(item.action);
-                                ui.close();
-                            }
-                            // Where a markup can go is the document's layers,
-                            // so it's listed here rather than in `items`. A
-                            // layer for it can be made on the spot.
-                            if item.label == "Send to back" && matches!(target, context::Target::Measurement(_) | context::Target::Picked) {
-                                ui.menu_button("Move to layer", |ui| {
-                                    for (layer, depth) in doc.session.layers().top_first() {
-                                        let label = format!("{}{}", "    ".repeat(depth), layer.name);
-                                        if ui.button(label).clicked() {
-                                            chose = Some(context::Action::MoveTo(target, Some(layer.id)));
-                                            ui.close();
-                                        }
-                                    }
-                                    ui.separator();
-                                    if ui.button("New layer…").clicked() {
-                                        chose = Some(context::Action::MoveTo(target, None));
-                                        ui.close();
-                                    }
-                                });
-                            }
-                        }
-                    });
-                }
                 if response.double_clicked_by(egui::PointerButton::Primary)
                     || (self.measure_tool == Some(MeasureTool::Split) && response.triple_clicked_by(egui::PointerButton::Primary))
                 {
                     double_clicked = true;
+                }
+                if crop.is_none() && !self.clipping.crop_capture {
+                    context_menus.push((response, target));
                 }
             }
 
@@ -1600,6 +1569,52 @@ impl App {
         // A still view whose drawing is under way: its frames aren't held to
         // the display's refreshes (`App::ui`).
         self.filling = !changing && budget.drew();
+        // Resolve dynamic menu items after releasing the mutable document
+        // borrow: image actions depend on both the session and window state.
+        if let Some(doc) = self.doc.as_ref() {
+            for (response, target) in context_menus {
+                let items = target.items_for(self);
+                if items.is_empty() { continue; }
+                response.context_menu(|ui| {
+                    ui.set_min_width(190.0);
+                    let grouping = (target == context::Target::Picked).then(|| {
+                        context::picked_group_item(&doc.session, context_pick.as_deref().unwrap_or(&picked))
+                    }).flatten();
+                    for item in grouping.into_iter().chain(items) {
+                        if item.apart {
+                            ui.separator();
+                        }
+                        let button = egui::Button::new(item.label);
+                        let button = match item.action {
+                            context::Action::Group => button.shortcut_text("Ctrl+G"),
+                            context::Action::Ungroup => button.shortcut_text("Ctrl+Shift+G"),
+                            _ => button,
+                        };
+                        if ui.add(button).clicked() {
+                            chose = Some(item.action);
+                            ui.close();
+                        }
+                        // Layers come from the document, not the static items.
+                        if item.label == "Send to back" && matches!(target, context::Target::Measurement(_) | context::Target::Picked) {
+                            ui.menu_button("Move to layer", |ui| {
+                                for (layer, depth) in doc.session.layers().top_first() {
+                                    let label = format!("{}{}", "    ".repeat(depth), layer.name);
+                                    if ui.button(label).clicked() {
+                                        chose = Some(context::Action::MoveTo(target, Some(layer.id)));
+                                        ui.close();
+                                    }
+                                }
+                                ui.separator();
+                                if ui.button("New layer…").clicked() {
+                                    chose = Some(context::Action::MoveTo(target, None));
+                                    ui.close();
+                                }
+                            });
+                        }
+                    }
+                });
+            }
+        }
         if let Some(rows) = context_pick { self.pick(&rows); }
         if right_clicked.is_some() {
             self.context_target = right_clicked;
@@ -1615,6 +1630,11 @@ impl App {
             self.signatures.placement.finish_frame(ui);
             return; // This drag must never be delivered to annotation tools.
         }
+        let crop_click = clicked.map(|(sheet, pos)| (Some(sheet), pos)).or_else(|| {
+            let response = crop_backdrop.filter(|r| r.clicked_by(egui::PointerButton::Primary))?;
+            response.interact_pointer_pos().map(|pos| (None, pos))
+        });
+        if self.crop_input(&ctx, pressed.filter(|_| focused), crop_click.filter(|_| focused)) { return; }
         // A press on the page away from the box being typed into closes it.
         // With a text tool in hand that's all it does: it doesn't go on to
         // put another box down.
@@ -1724,13 +1744,16 @@ impl App {
             } else if let Some(pin) = self.pin_at(sheet, pos).filter(|_| self.selecting()) {
                 self.pick_pin(pin);
             } else if self.selecting() {
-                // A double click on a text box opens it to be typed into.
-                match self.text_box_at(sheet, pos).filter(|id| {
-                    double_clicked && !ctrl && !self.is_grouped_markup(*id) && self.handle_at(sheet, pos).is_none()
-                        && matches!(self.select_at(sheet, pos), Some(SelectHit::Measure(hit, _)) if hit == *id)
-                }) {
-                    Some(id) => self.edit_text(id),
-                    None => self.click_to_pick(sheet, pos, ctrl),
+                // Double-click only the top hit, never a handle or a member
+                // of a group. Text is opened for typing; pictures for cropping.
+                let edit = (double_clicked && !ctrl && self.handle_at(sheet, pos).is_none()).then(|| self.select_at(sheet, pos)).flatten();
+                match edit {
+                    Some(SelectHit::Measure(id, _)) if !self.is_grouped_markup(id) && self.text_box_at(sheet, pos) == Some(id) => self.edit_text(id),
+                    Some(SelectHit::Measure(id, hit)) if focused && !matches!(hit, markup_model::Hit::Vertex { .. }) && self.can_crop(id) => {
+                        self.current_page = sheet;
+                        self.start_crop(id);
+                    }
+                    _ => self.click_to_pick(sheet, pos, ctrl),
                 }
             } else if self.clipping.tool.is_some() {
                 // Clicks go round a polygon; a drag draws a box instead.

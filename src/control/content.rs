@@ -1,5 +1,5 @@
 //! Page content contract - erase, cut and clip regions of a page, and put
-//! what was cut or clipped down again.
+//! what was cut or clipped down again, or import an image as editable clip art.
 //!
 //! These do what the Erase, Cut and Clip area tools do. Erasing and cutting
 //! take the page's own drawing out of a region as an ordinary undoable edit,
@@ -19,6 +19,20 @@ use serde::{Deserialize, Serialize};
 
 /// Most corners an outline may have.
 pub const MAX_OUTLINE_POINTS: usize = 1_000;
+
+/// Encoded MCP request body limit, including the JSON envelope.
+pub const MAX_IMAGE_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Image contents after transport decoding. The app checks the declared
+/// format against the bytes before starting the importer.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ImagePayload {
+    Png { bytes: Vec<u8> },
+    Jpeg { bytes: Vec<u8> },
+    Svg { bytes: Vec<u8> },
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
@@ -62,6 +76,25 @@ pub enum Request {
         #[cfg_attr(feature = "mcp", schemars(schema_with = "clipboard_position"))]
         place_at: PlaceAt,
     },
+    /// Import an image off the UI thread and place it as one editable clip.
+    /// Poll the operation for the placed markup id. No clipboard or temp file.
+    InsertImage {
+        /// One-based displayed sheet.
+        page: u32,
+        image: ImagePayload,
+        /// Centre in unrotated PDF points (bottom-left origin).
+        at: [f32; 2],
+        /// Displayed image width in points. Omit for natural size, shrunk to fit.
+        #[serde(default)]
+        width: Option<f64>,
+        /// Absolute counterclockwise angle of image +x in unrotated PDF space.
+        /// Omit for an image upright on the displayed sheet.
+        #[serde(default)]
+        rotation: Option<f64>,
+    },
+    /// Swap the source of one editable clip, keeping its visible frame, layer,
+    /// rotation and order. Poll the operation for the clip id. No clipboard.
+    ReplaceImage { id: String, image: ImagePayload },
     /// Capture up to 16 regions and place them as editable clips in one undo step. No clipboard or save. Poll the returned operation for ordered placement receipts.
     PlaceBatch { items: Vec<super::content_batch::Item> },
     /// Cancel a still-pending batch using its operation id. A completed batch cannot be cancelled; use Undo.
@@ -76,7 +109,7 @@ impl Request {
         match self {
             Request::Erase { .. } | Request::Cut { .. } | Request::Paste { .. } => true,
             Request::Clip { place_at, .. } => place_at.is_some(),
-            Request::PlaceBatch { .. } => true,
+            Request::PlaceBatch { .. } | Request::InsertImage { .. } | Request::ReplaceImage { .. } => true,
             Request::Status { .. } | Request::CancelBatch { .. } => false,
         }
     }
@@ -165,7 +198,8 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         render: Option<Operation>,
     },
-    /// Completed batch, in input order; returned by poll_operation.
+    /// Completed placements in input order, returned by poll_operation. An
+    /// image insertion or replacement returns one item, at index zero.
     BatchPlaced { items: Vec<super::content_batch::Placed> },
     BatchCancelled,
     /// What came of a lift: its size in points, the markups it was put down as,

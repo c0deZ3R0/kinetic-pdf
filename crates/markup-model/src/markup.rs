@@ -861,44 +861,130 @@ pub struct Extras {
 /// The drawing a clip carries: a one-page PDF of it, `size` points across and
 /// up, with the origin at its bottom left. Shared rather than copied, since a
 /// markup is cloned for every undo step and a clip can run to megabytes.
+///
+/// `crop` is the part of the drawing that shows, `[left, bottom, right, top]`
+/// in the drawing's own points: the whole of it unless it has been cropped.
+/// A clip's four corners are the corners of that part, so everything that
+/// picks, moves, turns or resizes a clip works on what is seen, and the rest
+/// of the drawing is still carried, to be shown again.
 #[derive(Clone)]
 pub struct ClipArt {
     pub pdf: Arc<Vec<u8>>,
     pub size: [f64; 2],
     /// A fingerprint of the PDF, so what's drawn of it is kept once however
-    /// many markups carry it.
+    /// many markups carry it, cropped or not.
     pub id: u64,
+    pub crop: [f64; 4],
 }
 
 impl ClipArt {
     pub fn new(pdf: Vec<u8>, size: [f64; 2]) -> ClipArt {
         let id = twox_hash::XxHash3_64::oneshot(&pdf);
-        ClipArt { pdf: Arc::new(pdf), size, id }
+        ClipArt { pdf: Arc::new(pdf), size, id, crop: [0.0, 0.0, size[0], size[1]] }
     }
 
-    /// Its corners placed with the bottom left at `origin` and the drawing's
-    /// right and up running along `across` and `up`, unit vectors in user
-    /// space: the drawing's bottom left first and on round anticlockwise, as
-    /// a clip's geometry holds them.
+    /// The same drawing showing only `crop`, kept within the drawing and the
+    /// right way round. One that would show nothing leaves it as it was.
+    pub fn with_crop(mut self, crop: [f64; 4]) -> ClipArt {
+        let [width, height] = self.size;
+        let [left, right] = [crop[0].min(crop[2]).clamp(0.0, width), crop[0].max(crop[2]).clamp(0.0, width)];
+        let [bottom, top] = [crop[1].min(crop[3]).clamp(0.0, height), crop[1].max(crop[3]).clamp(0.0, height)];
+        if crop.iter().all(|side| side.is_finite()) && right > left && top > bottom {
+            self.crop = [left, bottom, right, top];
+        }
+        self
+    }
+
+    /// How much of the drawing shows, across and up, in its own points.
+    pub fn crop_size(&self) -> [f64; 2] {
+        [self.crop[2] - self.crop[0], self.crop[3] - self.crop[1]]
+    }
+
+    pub fn is_cropped(&self) -> bool {
+        self.crop != [0.0, 0.0, self.size[0], self.size[1]]
+    }
+
+    /// `other` taking this one's place in the same corners: cropped about its
+    /// middle to the shape this one shows, so it fills them unstretched.
+    pub fn replaced_by(&self, other: ClipArt) -> ClipArt {
+        let [shown_width, shown_height] = self.crop_size();
+        let [width, height] = other.size;
+        if !(shown_width > 0.0 && shown_height > 0.0 && width > 0.0 && height > 0.0) {
+            return other;
+        }
+        let fit = (width / shown_width).min(height / shown_height);
+        let (w, h) = (shown_width * fit, shown_height * fit);
+        let (left, bottom) = ((width - w) / 2.0, (height - h) / 2.0);
+        other.with_crop([left, bottom, left + w, bottom + h])
+    }
+
+    /// The corners of what shows, placed with its bottom left at `origin` and
+    /// the drawing's right and up running along `across` and `up`, unit
+    /// vectors in user space: the bottom left first and on round
+    /// anticlockwise, as a clip's geometry holds them.
     pub fn corners(&self, origin: Pt, across: Pt, up: Pt, scale: f64) -> Vec<Pt> {
-        let [width, height] = self.size.map(|side| side * scale);
+        let [width, height] = self.crop_size().map(|side| side * scale);
         let right = origin + across * width;
         vec![origin, right, right + up * height, origin + up * height]
     }
 
-    /// The matrix placing the drawing on its page by a clip's `corners`, as
-    /// PDF writes one: `[a b c d e f]`, taking the drawing's (x, y) to
-    /// (a x + c y + e, b x + d y + f) in user space.
+    /// The matrix placing the whole drawing on its page so that what shows
+    /// of it lands in a clip's `corners`, as PDF writes one: `[a b c d e f]`,
+    /// taking the drawing's (x, y) to (a x + c y + e, b x + d y + f) in user
+    /// space.
     pub fn placement(&self, corners: &[Pt]) -> Option<[f64; 6]> {
         let [origin, right, _, top] = corners else { return None };
-        let [width, height] = self.size;
+        let [width, height] = self.crop_size();
         if !(width > 0.0 && height > 0.0) {
             return None;
         }
         let across = (*right - *origin) * (1.0 / width);
         let up = (*top - *origin) * (1.0 / height);
-        Some([across.x, across.y, up.x, up.y, origin.x, origin.y])
+        let start = *origin - across * self.crop[0] - up * self.crop[1];
+        Some([across.x, across.y, up.x, up.y, start.x, start.y])
     }
+
+    /// The corners that `crop` of this drawing would have, the drawing
+    /// staying where `corners` put it: nothing moves or stretches, more or
+    /// less of it shows.
+    pub fn corners_cropped_to(&self, corners: &[Pt], crop: [f64; 4]) -> Option<Vec<Pt>> {
+        let [a, b, c, d, e, f] = self.placement(corners)?;
+        let at = |x: f64, y: f64| Pt::new(a * x + c * y + e, b * x + d * y + f);
+        let [left, bottom, right, top] = crop;
+        Some(vec![at(left, bottom), at(right, bottom), at(right, top), at(left, top)])
+    }
+}
+
+/// A clip's drawing and `corners` with one edge of what shows taken to the
+/// page point `to`: `edge` 0 the drawing's left, 1 its bottom, 2 its right,
+/// 3 its top, however the clip is turned. Inward hides, outward shows again,
+/// as far as the drawing goes; the drawing and the other three edges stay
+/// where they are. Never less than `least` page points showing. `None` if
+/// the corners aren't a clip's four.
+pub fn clip_cropped(art: &ClipArt, corners: &[Pt], edge: usize, to: Pt, least: f64) -> Option<(ClipArt, Vec<Pt>)> {
+    let [a, b, c, d, e, f] = art.placement(corners)?;
+    let det = a * d - b * c;
+    if edge > 3 || !(det.abs() > 0.0) || !(to.x.is_finite() && to.y.is_finite()) {
+        return None;
+    }
+    // The pointer in the drawing's own points.
+    let (dx, dy) = (to.x - e, to.y - f);
+    let (x, y) = ((d * dx - c * dy) / det, (a * dy - b * dx) / det);
+    // `least` there: the drawing may be scaled differently each way.
+    let (least_x, least_y) = (least / a.hypot(b), least / c.hypot(d));
+    let [mut left, mut bottom, mut right, mut top] = art.crop;
+    match edge {
+        0 => left = x.clamp(0.0, (right - least_x).max(0.0)),
+        1 => bottom = y.clamp(0.0, (top - least_y).max(0.0)),
+        2 => right = x.clamp((left + least_x).min(art.size[0]), art.size[0]),
+        _ => top = y.clamp((bottom + least_y).min(art.size[1]), art.size[1]),
+    }
+    let crop = [left, bottom, right, top];
+    if !(right > left && top > bottom) {
+        return None;
+    }
+    let cropped = art.corners_cropped_to(corners, crop)?;
+    Some((ClipArt { crop, ..art.clone() }, cropped))
 }
 
 /// A clip's `corners` with corner `corner` taken to `to` and the one across
@@ -937,7 +1023,7 @@ pub fn clip_resized(corners: &[Pt], corner: usize, to: Pt, least: f64) -> Option
 
 impl PartialEq for ClipArt {
     fn eq(&self, other: &ClipArt) -> bool {
-        self.id == other.id && self.size == other.size && self.pdf.len() == other.pdf.len()
+        self.id == other.id && self.size == other.size && self.crop == other.crop && self.pdf.len() == other.pdf.len()
     }
 }
 
@@ -1038,6 +1124,39 @@ mod tests {
         let least = clip_resized(&corners, 2, Pt::new(300.0, 100.0), 5.0).unwrap();
         assert!((least[1].dist(least[0]) - 10.0).abs() < 1e-9 && (least[3].dist(least[0]) - 5.0).abs() < 1e-9);
         assert_eq!(least[2].x < least[0].x, corners[2].x < corners[0].x, "still the same way round");
+    }
+
+    #[test]
+    fn cropping_a_turned_clip_moves_one_edge_and_shows_it_again() {
+        let art = ClipArt::new(b"drawing".to_vec(), [100.0, 50.0]);
+        // Twice the size, on a page turned a quarter.
+        let corners = art.corners(Pt::new(300.0, 100.0), Pt::new(0.0, 1.0), Pt::new(-1.0, 0.0), 2.0);
+        let whole = art.placement(&corners).unwrap();
+        let near = |a: Pt, b: Pt| a.dist(b) < 1e-9;
+
+        // The drawing's left edge taken a quarter of the way in: 25 of its
+        // points, 50 on the page, along the way its right runs.
+        let (cropped, shown) = clip_cropped(&art, &corners, 0, Pt::new(260.0, 150.0), 1.0).unwrap();
+        assert_eq!(cropped.crop, [25.0, 0.0, 100.0, 50.0]);
+        assert!(near(shown[0], Pt::new(300.0, 150.0)) && near(shown[3], Pt::new(200.0, 150.0)), "{shown:?}");
+        assert!(near(shown[1], corners[1]) && near(shown[2], corners[2]), "the other side stays");
+        let placed = cropped.placement(&shown).unwrap();
+        assert!(placed.iter().zip(whole).all(|(a, b)| (a - b).abs() < 1e-9), "the drawing itself hasn't moved or stretched");
+        assert_ne!(cropped, art, "a crop is a change");
+        assert_eq!(cropped.id, art.id, "of the same drawing");
+
+        // Back out past the drawing's edge shows all of it again, and no more.
+        let (back, shown) = clip_cropped(&cropped, &shown, 0, Pt::new(260.0, -500.0), 1.0).unwrap();
+        assert!(!back.is_cropped() && shown.iter().zip(&corners).all(|(a, b)| near(*a, *b)));
+
+        // The top can't cross the bottom: at least `least` page points show.
+        let (thin, shown) = clip_cropped(&art, &corners, 3, Pt::new(900.0, 100.0), 4.0).unwrap();
+        assert!((thin.crop[3] - 2.0).abs() < 1e-9 && (shown[3].dist(shown[0]) - 4.0).abs() < 1e-9);
+
+        // Another drawing put in its place fills the same corners unstretched.
+        let swapped = cropped.replaced_by(ClipArt::new(b"other".to_vec(), [300.0, 300.0]));
+        assert_eq!(swapped.crop, [0.0, 50.0, 300.0, 250.0]);
+        assert!(swapped.placement(&shown).is_some());
     }
 
     #[test]

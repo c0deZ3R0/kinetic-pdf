@@ -10,6 +10,9 @@
 //! had on paper, and what it measures comes from the sheet it lands on. Pasted
 //! groups get fresh identities, retaining their names and visual orientation
 //! without remaining linked to their originals. Lone members are detached.
+//! Cropped clips carry both the whole drawing and its visible box. UI paste
+//! can also import foreign PNG/DIB images and files copied in Explorer;
+//! control paste stays private.
 //!
 //! The Clip tool makes one of these too: a clip, placed where it was lifted.
 //! Automation copies markups by id (`copied_rows`) and puts what's copied down
@@ -27,6 +30,7 @@ use markup_model::{MarkupId, Pt, ScaleRef};
 
 use super::*;
 use crate::domain::{DrawStyle, MeasureMarkup};
+use crate::image_import::ImageSource;
 
 /// What's on the clipboard: markups, placed on a sheet `sheet` points across
 /// and down as they were on the one they came from.
@@ -134,8 +138,14 @@ struct Wire {
 
 #[derive(Serialize, Deserialize)]
 enum WireItem {
-    /// `art` is which of the PDFs after the JSON a clip carries, and its size.
-    Measure { markup: Box<MeasureMarkup>, art: Option<(usize, [f64; 2])> },
+    /// `art` is the PDF index and source size. Keep that tuple readable by
+    /// older builds, which ignore the separate crop and paste the whole source.
+    Measure {
+        markup: Box<MeasureMarkup>,
+        art: Option<(usize, [f64; 2])>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        crop: Option<[f64; 4]>,
+    },
     Drawing(Drawing),
 }
 
@@ -151,7 +161,8 @@ impl Copied {
                         blobs.push(std::sync::Arc::clone(&art.pdf));
                         (blobs.len() - 1, art.size)
                     });
-                    WireItem::Measure { markup: markup.clone(), art }
+                    let crop = markup.extras.clip.as_ref().filter(|art| art.is_cropped()).map(|art| art.crop);
+                    WireItem::Measure { markup: markup.clone(), art, crop }
                 }
                 Item::Drawing(drawing) => WireItem::Drawing(drawing.clone()),
             })
@@ -186,8 +197,14 @@ impl Copied {
             .items
             .into_iter()
             .map(|item| match item {
-                WireItem::Measure { mut markup, art } => {
-                    markup.extras.clip = art.and_then(|(blob, size)| blobs.get(blob).map(|pdf| ClipArt::new(pdf.clone(), size)));
+                WireItem::Measure { mut markup, art, crop } => {
+                    markup.extras.clip = art.and_then(|(blob, size)| {
+                        if !size.into_iter().all(|side| side.is_finite() && side > 0.0) {
+                            return None;
+                        }
+                        let art = ClipArt::new(blobs.get(blob)?.clone(), size);
+                        Some(if let Some(crop) = crop { art.with_crop(crop) } else { art })
+                    });
                     Item::Measure(markup)
                 }
                 WireItem::Drawing(drawing) => Item::Drawing(drawing),
@@ -201,8 +218,26 @@ impl Copied {
 /// as it last stood.
 #[derive(Default)]
 pub(super) struct Copying {
-    held: Option<Copied>,
+    held: Option<(u32, Copied)>,
     v_down: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PasteSource { Private, Held, Image, Files, Nothing }
+
+enum ClipboardPaste { Markups(Copied), Image(ImageSource), Files(FileDrop) }
+
+struct FileDrop {
+    paths: Vec<std::path::PathBuf>,
+    total: usize,
+}
+
+fn paste_source(private: bool, sequence_changed: bool, image: bool, held: bool, files: bool) -> PasteSource {
+    if private { PasteSource::Private }
+    else if held && !sequence_changed { PasteSource::Held }
+    else if image { PasteSource::Image }
+    else if files { PasteSource::Files }
+    else { PasteSource::Nothing }
 }
 
 /// The virtual key code of V.
@@ -215,7 +250,7 @@ impl App {
         if !clipboard::write(&copied.to_bytes()) {
             crate::worker::trace(format_args!("copy: couldn't put it on the clipboard"));
         }
-        self.copying.held = Some(copied);
+        self.copying.held = Some((clipboard::sequence(), copied));
     }
 
     /// Ctrl+C, Ctrl+V and Ctrl+Shift+V on markups, once a frame, unless
@@ -234,12 +269,15 @@ impl App {
         self.copying.v_down = v_down;
         let typing = ctx.memory(|m| m.focused().is_some());
         let dialog = self.insert_sheet.is_some() || self.tool_creator.is_some() || self.palette.open || self.popup.is_some() || self.discarding.is_some();
-        if typing || dialog || self.doc.is_none() || self.sheet_mode() || self.compare.is_some() {
+        if typing || self.text_editing.is_some() || dialog || self.doc.is_none() || self.sheet_mode() || self.compare.is_some() {
             return;
         }
         let (command, shift) = ctx.input(|i| (i.modifiers.command, i.modifiers.shift));
         if pressed && command {
             self.paste(shift);
+        }
+        if self.image_ui_ready() && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::I)) {
+            self.pick_image_file(None);
         }
         if ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy))) {
             self.copy_picked();
@@ -305,8 +343,10 @@ impl App {
     /// of the sheet in view -- or `in_place`, where it was on the sheet it
     /// came from, as far across and down that sheet as it was.
     pub(super) fn paste(&mut self, in_place: bool) {
-        let Some(copied) = self.clipboard_contents() else {
-            self.toast("Nothing to paste: copy or clip something first.".to_owned());
+        if self.text_editing.is_some() || self.sheet_mode() || self.compare.is_some()
+            || !self.doc.as_ref().is_some_and(|doc| doc.session.can_edit()) { return; }
+        let Some(data) = self.read_clipboard(self.image_ui_ready()) else {
+            self.toast("Nothing to paste: copy markups or an image first.".to_owned());
             return;
         };
         let pointer = self.ctx.pointer_latest_pos().and_then(|pos| self.page_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(&sheet, _)| (sheet, pos)));
@@ -321,13 +361,38 @@ impl App {
                 Some([(seen.x - rect.min.x) / rect.width() * space.across, (seen.y - rect.min.y) / rect.height() * space.down])
             }
         };
-        self.put_down(copied, sheet, to);
+        match data {
+            ClipboardPaste::Markups(copied) => { self.put_down(copied, sheet, to); }
+            ClipboardPaste::Image(image) => self.paste_image(image, sheet, to),
+            ClipboardPaste::Files(files) => self.paste_image_files(files.paths, files.total, sheet, to),
+        }
     }
 
-    /// What a paste would put down: the clipboard's markups, or those copied
-    /// here last if the clipboard can't be read.
+    /// Kinetic markups only (also used by control paste). A held copy falls
+    /// back only as long as the system clipboard hasn't changed since then.
     pub(super) fn clipboard_contents(&self) -> Option<Copied> {
-        clipboard::read().and_then(|bytes| Copied::from_bytes(&bytes)).or_else(|| self.copying.held.clone())
+        match self.read_clipboard(false)? {
+            ClipboardPaste::Markups(copied) => Some(copied),
+            ClipboardPaste::Image(_) | ClipboardPaste::Files(_) => None,
+        }
+    }
+
+    fn read_clipboard(&self, allow_images: bool) -> Option<ClipboardPaste> {
+        let private = clipboard::read().and_then(|bytes| Copied::from_bytes(&bytes));
+        let held = self.copying.held.as_ref();
+        let changed = held.is_some_and(|(sequence, _)| *sequence == 0 || *sequence != clipboard::sequence());
+        // Prefer an explicitly copied image to file references: the latter
+        // require filesystem I/O and may have moved since they were copied.
+        let external = allow_images && private.is_none() && (held.is_none() || changed);
+        let image = external.then(clipboard::read_image).flatten();
+        let files = (external && image.is_none()).then(clipboard::read_files).flatten();
+        match paste_source(private.is_some(), changed, image.is_some(), held.is_some(), files.is_some()) {
+            PasteSource::Private => private.map(ClipboardPaste::Markups),
+            PasteSource::Held => held.map(|(_, copied)| ClipboardPaste::Markups(copied.clone())),
+            PasteSource::Image => image.map(ClipboardPaste::Image),
+            PasteSource::Files => files.map(ClipboardPaste::Files),
+            PasteSource::Nothing => None,
+        }
     }
 
     /// Puts `copied` down on sheet `sheet` as new markups picked out
@@ -426,21 +491,128 @@ impl App {
     }
 }
 
+/// Decode packed Windows BITMAPINFOHEADER or newer DIBs (without a BMP file
+/// header). Bounds are checked before allocating the unpacked straight RGBA.
+#[cfg(any(windows, test))]
+fn decode_dib(bytes: &[u8]) -> Option<ImageSource> {
+    let u16_at = |i: usize| Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?));
+    let u32_at = |i: usize| Some(u32::from_le_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
+    let header = u32_at(0)? as usize;
+    if header < 40 || header > bytes.len() || u16_at(12)? != 1 { return None; }
+    let width = u32::try_from(u32_at(4)? as i32).ok()?;
+    let signed_height = u32_at(8)? as i32;
+    let height = signed_height.unsigned_abs();
+    let count = u64::from(width) * u64::from(height);
+    use crate::image_import::{MAX_PIXELS, MAX_RASTER_SIDE};
+    if count == 0 || count > MAX_PIXELS || width > MAX_RASTER_SIDE || height > MAX_RASTER_SIDE { return None; }
+    let bits = u16_at(14)?;
+    let compression = u32_at(16)?;
+    if !matches!((compression, bits), (0, 24 | 32) | (3 | 6, 16 | 32)) { return None; }
+
+    let (masks, extra) = if compression == 0 {
+        ([0x00ff_0000, 0x0000_ff00, 0x0000_00ff, if bits == 32 { 0xff00_0000 } else { 0 }], 0)
+    } else {
+        // BITMAPINFOHEADER carries masks immediately after the header;
+        // V2/V3/V4/V5 have them in the header itself.
+        let alpha = if header >= 56 || (header == 40 && compression == 6) { u32_at(52)? } else { 0 };
+        if (header != 40 && header < 52) || (compression == 6 && alpha == 0) { return None; }
+        ([u32_at(40)?, u32_at(44)?, u32_at(48)?, alpha], if header == 40 { if compression == 6 { 16 } else { 12 } } else { 0 })
+    };
+    let mut used = 0;
+    for (i, mask) in masks.into_iter().enumerate() {
+        if mask == 0 && i == 3 { continue; }
+        if mask == 0 || mask & used != 0 || mask.leading_zeros() < u32::from(32 - bits) { return None; }
+        let run = mask >> mask.trailing_zeros();
+        if run & run.wrapping_add(1) != 0 { return None; }
+        used |= mask;
+    }
+    let palette = (u32_at(32)? as usize).checked_mul(4)?;
+    let base = header.checked_add(extra)?.checked_add(palette)?;
+    let bytes_per_pixel = usize::from(bits / 8);
+    let row = (width as usize * bytes_per_pixel + 3) & !3;
+    let packed = bytes.get(base..base.checked_add(row * height as usize)?)?;
+    let channels = masks.map(|mask| (mask, mask.trailing_zeros(), mask.checked_shr(mask.trailing_zeros()).unwrap_or(0)));
+    let mut pixels = Vec::with_capacity(count as usize * 4);
+    let mut any_alpha = false;
+    for y in 0..height as usize {
+        let src_y = if signed_height < 0 { y } else { height as usize - 1 - y };
+        for bytes in packed[src_y * row..][..width as usize * bytes_per_pixel].chunks_exact(bytes_per_pixel) {
+            let mut word = [0; 4];
+            word[..bytes_per_pixel].copy_from_slice(bytes);
+            let word = u32::from_le_bytes(word);
+            let rgba = channels.map(|(mask, shift, max)| {
+                if max == 0 { 255 } else { ((u64::from((word & mask) >> shift) * 255 + u64::from(max) / 2) / u64::from(max)) as u8 }
+            });
+            any_alpha |= rgba[3] != 0;
+            pixels.extend(rgba);
+        }
+    }
+    // Screenshots often set the unused alpha byte to zero in every pixel.
+    if bits == 32 && !any_alpha {
+        pixels[3..].iter_mut().step_by(4).for_each(|alpha| *alpha = 255);
+    }
+    Some(ImageSource::Rgba { width, height, pixels })
+}
+
+/// Validates the packed DROPFILES list before giving the handle to the shell.
+/// The visitor sees raw path bytes (UTF-16LE or ANSI); DragQueryFileW does
+/// the real Windows code-page conversion for ANSI data.
+#[cfg(any(windows, test))]
+fn dropfiles_paths(bytes: &[u8], mut path: impl FnMut(bool, &[u8])) -> Option<usize> {
+    let header = bytes.get(..20)?;
+    let offset = u32::from_le_bytes(header[..4].try_into().ok()?) as usize;
+    let wide = u32::from_le_bytes(header[16..20].try_into().ok()?) != 0;
+    let unit = if wide { 2 } else { 1 };
+    if offset < 20 || offset % unit != 0 { return None; }
+    let mut tail = bytes.get(offset..)?;
+    let mut count = 0;
+    loop {
+        let end = tail.chunks_exact(unit).position(|c| c.iter().all(|&b| b == 0))? * unit;
+        if end == 0 {
+            if count == 0 && !tail.get(unit..2 * unit)?.iter().all(|&b| b == 0) { return None; }
+            return Some(count);
+        }
+        path(wide, &tail[..end]);
+        count += 1;
+        tail = &tail[end + unit..];
+    }
+}
+
 #[cfg(all(windows, not(test)))]
 mod clipboard {
+    use crate::image_import::{ImageSource, MAX_ENCODED_BYTES, MAX_PIXELS};
+    use std::os::windows::ffi::OsStringExt;
+    use super::FileDrop;
+
+    // The regular build does not enable windows-sys's UI Shell feature.
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(drop: *mut std::ffi::c_void, index: u32, path: *mut u16, capacity: u32) -> u32;
+    }
     use windows_sys::Win32::Foundation::{GlobalFree, HWND};
-    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
+    use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData};
     use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE};
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetKeyState};
+
+    // A private payload can contain several images. Larger copies can still
+    // be held locally, without handing a huge allocation to another process.
+    const MAX_PRIVATE: usize = MAX_ENCODED_BYTES * 8;
 
     /// The clipboard format clips go in, registered once.
     fn format() -> u32 {
         static FORMAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-        *FORMAT.get_or_init(|| {
-            let name: Vec<u16> = "Kinetic PDF markups".encode_utf16().chain([0]).collect();
-            // SAFETY: a null-terminated UTF-16 string that outlives the call.
-            unsafe { RegisterClipboardFormatW(name.as_ptr()) }
-        })
+        *FORMAT.get_or_init(|| registered("Kinetic PDF markups"))
+    }
+
+    fn registered(name: &str) -> u32 {
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: a null-terminated UTF-16 string that outlives the call.
+        unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+    }
+
+    pub(super) fn sequence() -> u32 {
+        // SAFETY: no pointers.
+        unsafe { GetClipboardSequenceNumber() }
     }
 
     /// Opens the clipboard for the window in front, which is this app's while
@@ -467,7 +639,7 @@ mod clipboard {
         // be emptied for nobody and not written: what someone else copied
         // stays, and the copy held here is pasted instead.
         // SAFETY: no pointers.
-        if format == 0 || unsafe { GetActiveWindow() }.is_null() || !open() {
+        if bytes.len() > MAX_PRIVATE || format == 0 || unsafe { GetActiveWindow() }.is_null() || !open() {
             return false;
         }
         // SAFETY: the memory is ours until SetClipboardData takes it, is
@@ -499,27 +671,71 @@ mod clipboard {
         }
     }
 
-    pub(super) fn read() -> Option<Vec<u8>> {
-        let format = format();
-        // SAFETY: the clipboard's memory is only read while it's locked, and
-        // within the size it says it has.
+    fn read_format(format: u32, max: usize) -> Option<Vec<u8>> {
+        // SAFETY: only use the clipboard-owned handle while the clipboard is
+        // open, and copy only within the locked allocation and the limit.
         unsafe {
-            if format == 0 || IsClipboardFormatAvailable(format) == 0 || !open() {
-                return None;
-            }
+            if format == 0 || IsClipboardFormatAvailable(format) == 0 || !open() { return None; }
             let read = (|| {
                 let memory = GetClipboardData(format);
-                if memory.is_null() {
-                    return None;
-                }
+                if memory.is_null() { return None; }
                 let size = GlobalSize(memory);
+                if size == 0 || size > max { return None; }
                 let from = GlobalLock(memory) as *const u8;
-                if from.is_null() {
-                    return None;
-                }
+                if from.is_null() { return None; }
                 let bytes = std::slice::from_raw_parts(from, size).to_vec();
                 GlobalUnlock(memory);
                 Some(bytes)
+            })();
+            CloseClipboard();
+            read
+        }
+    }
+
+    pub(super) fn read() -> Option<Vec<u8>> {
+        read_format(format(), MAX_PRIVATE)
+    }
+
+    pub(super) fn read_image() -> Option<ImageSource> {
+        static PNG: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+        const CF_DIBV5: u32 = 17;
+        const CF_DIB: u32 = 8;
+        // At most four bytes per pixel plus headers, palette and row padding.
+        const MAX_DIB: usize = MAX_PIXELS as usize * 4 + 1024 * 1024;
+        if let Some(bytes) = read_format(*PNG.get_or_init(|| registered("PNG")), MAX_ENCODED_BYTES) {
+            if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { return Some(ImageSource::Png(bytes)); }
+        }
+        [CF_DIBV5, CF_DIB].into_iter().find_map(|format| super::decode_dib(&read_format(format, MAX_DIB)?))
+    }
+
+    pub(super) fn read_files() -> Option<FileDrop> {
+        const CF_HDROP: u32 = 15;
+        const MAX_DROP_BYTES: usize = 4 * 1024 * 1024;
+        const MAX_PATH_UNITS: u32 = 32_767;
+        // SAFETY: validate the bounded HGLOBAL while locked. The clipboard
+        // owns the HDROP; query it only while open and never call DragFinish.
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP) == 0 || !open() { return None; }
+            let read = (|| {
+                let drop = GetClipboardData(CF_HDROP);
+                if drop.is_null() { return None; }
+                let size = GlobalSize(drop);
+                if !(20..=MAX_DROP_BYTES).contains(&size) { return None; }
+                let data = GlobalLock(drop) as *const u8;
+                if data.is_null() { return None; }
+                let count = super::dropfiles_paths(std::slice::from_raw_parts(data, size), |_, _| {});
+                GlobalUnlock(drop);
+                let count = count?;
+                let total = DragQueryFileW(drop, u32::MAX, std::ptr::null_mut(), 0) as usize;
+                if total == 0 || total != count { return None; }
+                let paths = (0..total.min(crate::app::insert_image::MAX_PASTED_FILES) as u32).filter_map(|index| {
+                    let len = DragQueryFileW(drop, index, std::ptr::null_mut(), 0);
+                    if !(1..=MAX_PATH_UNITS).contains(&len) { return None; }
+                    let mut path = vec![0; len as usize + 1];
+                    let copied = DragQueryFileW(drop, index, path.as_mut_ptr(), len + 1);
+                    (copied == len).then(|| std::ffi::OsString::from_wide(&path[..len as usize]).into())
+                }).collect();
+                Some(FileDrop { paths, total })
             })();
             CloseClipboard();
             read
@@ -543,6 +759,10 @@ mod clipboard {
         None
     }
 
+    pub(super) fn read_image() -> Option<super::ImageSource> { None }
+    pub(super) fn read_files() -> Option<super::FileDrop> { None }
+    pub(super) fn sequence() -> u32 { 1 }
+
     #[cfg(not(test))]
     pub(super) fn key_is_down(_: i32) -> bool {
         false
@@ -553,6 +773,98 @@ mod clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn dib(header: usize, width: i32, height: i32, bits: u16, compression: u32) -> Vec<u8> {
+        let mut data = vec![0_u8; header];
+        data[..4].copy_from_slice(&(header as u32).to_le_bytes());
+        data[4..8].copy_from_slice(&width.to_le_bytes());
+        data[8..12].copy_from_slice(&height.to_le_bytes());
+        data[12..14].copy_from_slice(&1_u16.to_le_bytes());
+        data[14..16].copy_from_slice(&bits.to_le_bytes());
+        data[16..20].copy_from_slice(&compression.to_le_bytes());
+        data
+    }
+
+    fn rgba(data: &[u8]) -> (u32, u32, Vec<u8>) {
+        let Some(ImageSource::Rgba { width, height, pixels }) = decode_dib(data) else { panic!("valid DIB") };
+        (width, height, pixels)
+    }
+
+    #[test]
+    fn dib_rgb_reads_padded_bottom_up_bgr_and_top_down_bgra() {
+        let mut bottom_up = dib(40, 1, 2, 24, 0);
+        bottom_up.extend([255, 0, 0, 9, 0, 0, 255, 9]); // Blue bottom, red top.
+        assert_eq!(rgba(&bottom_up), (1, 2, vec![255, 0, 0, 255, 0, 0, 255, 255]));
+        let mut top_down = dib(40, 1, -2, 32, 0);
+        top_down.extend([0, 0, 255, 0, 0, 255, 0, 128]);
+        assert_eq!(rgba(&top_down), (1, 2, vec![255, 0, 0, 0, 0, 255, 0, 128]));
+        top_down[47] = 0;
+        assert_eq!(rgba(&top_down), (1, 2, vec![255, 0, 0, 255, 0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn dib_bitfields_read_explicit_channels_and_reject_bad_bounds() {
+        let mut v5 = dib(124, 1, -1, 32, 3);
+        for (at, mask) in [0xff_u32, 0xff00, 0xff0000, 0xff000000].into_iter().enumerate() {
+            v5[40 + 4 * at..44 + 4 * at].copy_from_slice(&mask.to_le_bytes());
+        }
+        v5.extend([1, 2, 3, 4]);
+        assert_eq!(rgba(&v5), (1, 1, vec![1, 2, 3, 4]));
+        assert!(decode_dib(&v5[..127]).is_none());
+        v5[44] = 1; // The green mask now overlaps the red mask.
+        assert!(decode_dib(&v5).is_none());
+        assert!(decode_dib(&dib(40, 10, i32::MIN, 32, 0)).is_none());
+
+        let mut packed16 = dib(40, 1, 1, 16, 3);
+        for bits in [0xf800_u32, 0x07e0, 0x001f] { packed16.extend(bits.to_le_bytes()); }
+        packed16.extend([0x1f, 0x80, 0, 0]);
+        assert_eq!(rgba(&packed16), (1, 1, vec![132, 0, 255, 255]));
+    }
+
+    #[test]
+    fn dropfiles_parses_wide_and_ansi_lists_without_reading_past_the_buffer() {
+        let paths = [r"C:\images\rose.png", r"D:\photos\pine.jpg"];
+        for wide in [false, true] {
+            let mut drop = vec![0; 24]; // DROPFILES plus padding before pFiles.
+            drop[..4].copy_from_slice(&24_u32.to_le_bytes());
+            drop[16] = u8::from(wide);
+            let expected: Vec<Vec<u8>> = paths.iter().map(|p| {
+                if wide { p.encode_utf16().flat_map(u16::to_le_bytes).collect() } else { p.as_bytes().to_vec() }
+            }).collect();
+            let nul = if wide { &[0, 0][..] } else { &[0][..] };
+            for path in &expected {
+                drop.extend(path);
+                drop.extend(nul);
+            }
+            drop.extend(nul);
+            let mut parsed = Vec::new();
+            assert_eq!(dropfiles_paths(&drop, |flag, path| {
+                assert_eq!(flag, wide);
+                parsed.push(path.to_vec());
+            }), Some(2));
+            assert_eq!(parsed, expected);
+            for end in 0..drop.len() {
+                assert!(dropfiles_paths(&drop[..end], |_, _| {}).is_none(), "accepted truncated length {end}");
+            }
+            for offset in [19_u32, u32::MAX] {
+                drop[..4].copy_from_slice(&offset.to_le_bytes());
+                assert!(dropfiles_paths(&drop, |_, _| {}).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn paste_prefers_private_markups_then_unchanged_held_copy_then_pixels_then_files() {
+        use PasteSource::*;
+        assert_eq!(paste_source(true, true, true, true, true), Private);
+        assert_eq!(paste_source(false, false, true, true, true), Held);
+        assert_eq!(paste_source(false, true, true, true, true), Image);
+        assert_eq!(paste_source(false, true, false, true, true), Files);
+        assert_eq!(paste_source(false, true, false, true, false), Nothing);
+        assert_eq!(paste_source(false, false, true, false, false), Image);
+        assert_eq!(paste_source(false, false, false, false, true), Files);
+        assert_eq!(paste_source(false, false, false, false, false), Nothing);
+    }
 
     #[test]
     fn paste_centres_the_visible_curve_not_its_chord_or_control() {
@@ -566,8 +878,8 @@ mod tests {
 
     #[test]
     fn what_is_copied_goes_on_the_clipboard_and_comes_back_the_same() {
-        let art = ClipArt::new(b"%PDF-1.7 the drawing".to_vec(), [120.5, 80.25]);
-        let mut copied = Copied::clip(art, [841.0, 594.0], [[10.0, 90.0], [130.5, 90.0], [130.5, 9.75], [10.0, 9.75]]);
+        let art = ClipArt::new(b"%PDF-1.7 the drawing".to_vec(), [120.5, 80.25]).with_crop([10.5, 20.25, 110.5, 70.25]);
+        let mut copied = Copied::clip(art, [841.0, 594.0], [[10.0, 90.0], [110.0, 90.0], [110.0, 40.0], [10.0, 40.0]]);
         let length = MeasureMarkup::new(3, MeasureKind::Length, Geometry::Line { a: Pt::new(1.0, 2.0), b: Pt::new(3.0, 4.0) });
         copied.items.push(Item::Measure(Box::new(length.clone())));
         copied.items.push(Item::Drawing(Drawing {
@@ -584,12 +896,30 @@ mod tests {
         let Item::Measure(clip) = &back.items[0] else { panic!("the clip first") };
         let art = clip.extras.clip.as_ref().expect("with its drawing");
         assert_eq!((art.size, art.pdf.as_slice()), ([120.5, 80.25], b"%PDF-1.7 the drawing".as_slice()));
+        assert_eq!(art.crop, [10.5, 20.25, 110.5, 70.25]);
+        let Item::Measure(original) = &copied.items[0] else { panic!("original clip") };
+        assert_eq!(clip.geometry, original.geometry);
         let Item::Measure(back_length) = &back.items[1] else { panic!("then the length") };
         assert_eq!(back_length.geometry, length.geometry);
         let Item::Drawing(arrow) = &back.items[2] else { panic!("then the arrow") };
         assert_eq!((arrow.kind, arrow.points.clone(), arrow.comment.as_str()), (MarkupKind::Arrow, vec![[5.0, 5.0], [50.0, 60.0]], "this way"));
         assert!(Copied::from_bytes(b"KPDFCPY1 but nothing after").is_none());
         assert!(Copied::from_bytes(b"something else entirely").is_none());
+    }
+
+    #[test]
+    fn legacy_clipboard_clip_defaults_to_its_whole_drawing() {
+        let art = ClipArt::new(b"%PDF-1.7 the drawing".to_vec(), [120.5, 80.25]);
+        let copied = Copied::clip(art, [841.0, 594.0], [[10.0, 90.0], [130.5, 90.0], [130.5, 9.75], [10.0, 9.75]]);
+        let bytes = copied.to_bytes();
+        let length = u64::from_le_bytes(bytes[8..16].try_into().unwrap()) as usize;
+        let json = std::str::from_utf8(&bytes[16..16 + length]).unwrap();
+        assert!(json.contains("\"art\":[0,[120.5,80.25]]"));
+        assert!(!json.contains("\"crop\""));
+        let back = Copied::from_bytes(&bytes).unwrap();
+        let [Item::Measure(clip)] = back.items.as_slice() else { panic!("one copied clip") };
+        let art = clip.extras.clip.as_ref().unwrap();
+        assert_eq!(art.crop, [0.0, 0.0, 120.5, 80.25]);
     }
 
     #[test]

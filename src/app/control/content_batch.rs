@@ -1,4 +1,5 @@
 //! Serial clip capture with a single UI-thread commit, never using the clipboard.
+//! The same frame drain advances pending imports after queued requests.
 //!
 //! Prepare all source inputs and destinations together. Only finished art crosses back
 //! from the worker. Dropping a batch releases its queue and cannot trigger an edit.
@@ -19,6 +20,7 @@ use std::{
 
 #[derive(Default)]
 pub(super) struct Batches {
+    pub(super) images: super::content::image::Imports,
     active: Option<Job>,
     // A cancelled in-flight PDF parse or capture can finish but can never publish.
     // Don't start another thread until this one exits.
@@ -218,6 +220,7 @@ impl App {
 
     /// Once per frame, after queued requests (including cancellation), never as a poll side effect.
     pub(super) fn advance_clip_batch(&mut self) {
+        self.advance_image_import();
         let Some(mut job) = self.control.clip_batches.active.take() else { return };
         let id = job.id;
         let ready = self.batch_ready(&job).map_err(|e| at(job.staged.len(), e));

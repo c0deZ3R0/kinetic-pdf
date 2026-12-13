@@ -14,7 +14,8 @@
 //! The work is done off the UI thread -- lifting on the thread that already
 //! has the file parsed for the pages, reading a placed clip back on one of
 //! its own -- and a clip on screen is drawn from shapes sent up once, so
-//! moving or resizing it only changes the matrix it's drawn through.
+//! moving, resizing and previewing a crop reuse the same uploaded drawing.
+//! The crop editor holds a transient draft alongside the other clip state.
 //!
 //! The Cut and Erase tools share the same path (`lift_as`), which automation
 //! calls with the tool it wants; a lift automation waits for can put its piece
@@ -44,7 +45,7 @@ use super::*;
 
 /// The shortest side a clip can have, in points: a drag shorter than this
 /// was a click.
-const LEAST_SIDE: f32 = 2.0;
+pub(super) const LEAST_SIDE: f32 = 2.0;
 
 type ClipPoint = (f32, f32);
 
@@ -252,14 +253,20 @@ fn sheet_points(g: &PageGeometry) -> (f32, f32) {
 
 /// The matrix taking a clip's drawing to screen points, placed on its page by
 /// `placement` and the page drawn at `rect` with geometry `g`.
-fn drawing_to_screen(placement: [f64; 6], rect: Rect, g: &PageGeometry) -> [f32; 6] {
+fn drawing_to_screen(placement: [f64; 6], rect: Rect, g: &PageGeometry) -> [f64; 6] {
     let [a, b, c, d, e, f] = placement;
-    let on_screen = |x: f32, y: f32| {
-        let (x, y) = (f64::from(x), f64::from(y));
-        let (fx, fy) = g.to_view((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
-        [rect.min.x + fx * rect.width(), rect.min.y + fy * rect.height()]
+    let [x0, y0] = g.from_view_f64(0.0, 0.0);
+    // Project onto the two orthogonal view axes. Use the geometry's inverse
+    // so its quarter-turn and crop offsets apply without differencing screen positions.
+    let axis = |[x, y]: [f64; 2], extent: f32| {
+        let (x, y) = (x - x0, y - y0);
+        let scale = f64::from(extent) / (x * x + y * y);
+        move |dx, dy| (dx * x + dy * y) * scale
     };
-    affine(on_screen, (0.0, 0.0), 100.0, 100.0)
+    let across = axis(g.from_view_f64(1.0, 0.0), rect.width());
+    let down = axis(g.from_view_f64(0.0, 1.0), rect.height());
+    [across(a, b), down(a, b), across(c, d), down(c, d),
+        f64::from(rect.min.x) + across(e - x0, f - y0), f64::from(rect.min.y) + down(e - x0, f - y0)]
 }
 
 /// The clip being lifted, and the clip on hand to paste.
@@ -271,6 +278,8 @@ pub(super) struct Clipping {
     /// sheet it comes from, for pasting it back in place.
     lifting: Option<(AreaTool, Placed, Receiver<Result<Lifted, String>>)>,
     pub(super) drawings: ClipDrawings,
+    pub(super) crop: Option<super::crop::Draft>,
+    pub(super) crop_capture: bool,
     /// A polygon being clicked round, on a sheet: its corners so far, in the
     /// user space of the page the sheet shows.
     pub(super) placing: Option<(usize, Vec<ClipPoint>)>,
@@ -733,6 +742,10 @@ impl App {
     /// Once a frame: takes a clip lifted since the last, onto the clipboard,
     /// and sends clips' drawings up to the GPU.
     pub(super) fn clip_results(&mut self, ctx: &egui::Context) {
+        self.settle_crop();
+        if !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+            self.clipping.crop_capture = false;
+        }
         if let Some((tool, placed, lifting)) = &self.clipping.lifting {
             let (tool, (sheet, corners)) = (*tool, *placed);
             let done = if tool == AreaTool::Cut { "Cut" } else { "Clipped" };
@@ -804,7 +817,8 @@ fn overlays(doc: &Doc, page: usize) -> Vec<ClipOverlay> {
     for (m, _) in measures.iter().filter(|(m, _)| m.kind == MeasureKind::Clip) {
         let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &m.geometry) else { continue };
         if let Some(placement) = art.placement(pts) {
-            out.push(ClipOverlay::Pdf { pdf: Arc::clone(&art.pdf), placement: Matrix(placement.map(|v| v as f32)) });
+            let crop = art.is_cropped().then(|| art.crop.map(|v| v as f32));
+            out.push(ClipOverlay::Pdf { pdf: Arc::clone(&art.pdf), placement: Matrix(placement.map(|v| v as f32)), crop });
         }
     }
 
@@ -846,6 +860,26 @@ pub(super) fn paint_clips(
     now: f64,
     clips: &[super::measure::Stacked],
 ) {
+    paint_clips_with_draft(painter, gpu, drawings, rect, g, view, active, picked, now, clips, None);
+}
+
+/// Paints one existing clip with draft art/corners instead of its session
+/// values, in its usual stacking position. `dim_hidden` previews the hidden
+/// remainder without painting over the visible part a second time.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn paint_clips_with_draft(
+    painter: &egui::Painter,
+    gpu: Option<&Gpu>,
+    drawings: &mut ClipDrawings,
+    rect: Rect,
+    g: &PageGeometry,
+    view: Rect,
+    active: Option<MarkupId>,
+    picked: &[MarkupId],
+    now: f64,
+    clips: &[super::measure::Stacked],
+    draft: Option<(MarkupId, &ClipArt, &[Pt], bool)>,
+) {
     let ctx = painter.ctx().clone();
     let at = |p: Pt| {
         let (fx, fy) = g.to_view(p.x as f32, p.y as f32);
@@ -853,17 +887,27 @@ pub(super) fn paint_clips(
     };
     for &(m, _) in clips {
         let Geometry::Polygon { pts, .. } = &m.geometry else { continue };
+        let (art, pts, dim_hidden) = match draft {
+            Some((id, art, pts, dim_hidden)) if id == m.id => (Some(art), pts, dim_hidden && art.is_cropped()),
+            _ => (m.extras.clip.as_ref(), pts.as_slice(), false),
+        };
         let corners: Vec<Pos2> = pts.iter().map(|&p| at(p)).collect();
-        let bounds = Rect::from_points(&corners);
+        let mut bounds = Rect::from_points(&corners);
+        if dim_hidden {
+            if let Some(whole) = art.and_then(|art| art.corners_cropped_to(pts, [0.0, 0.0, art.size[0], art.size[1]])) {
+                bounds = Rect::from_points(&whole.into_iter().map(at).collect::<Vec<_>>());
+            }
+        }
         let shown = bounds.intersect(view).intersect(rect);
         if !shown.is_positive() {
             continue;
         }
-        let drawn = match (gpu, &m.extras.clip) {
+        let drawn = match (gpu, art) {
             (Some(gpu), Some(art)) => match gpu.clip_drawing(drawings, art, now, &ctx) {
                 ClipShown::Ready(uploaded) => match art.placement(pts) {
                     Some(placement) => {
-                        gpu.paint_clip(painter, uploaded, drawing_to_screen(placement, rect, g), shown);
+                        let crop = art.is_cropped().then(|| art.crop.map(|v| v as f32));
+                        gpu.paint_clip(painter, uploaded, drawing_to_screen(placement, rect, g), shown, crop, dim_hidden);
                         true
                     }
                     None => false,
@@ -951,6 +995,28 @@ pub(super) fn paint_clip_box(painter: &egui::Painter, rect: Rect, g: &PageGeomet
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drawing_crop_maps_to_the_visible_frame_at_all_sheet_turns() {
+        let crop = [20.0, 35.0, 100.0, 75.0];
+        let art = ClipArt::new(Vec::new(), [180.0, 120.0]).with_crop(crop);
+        let corners = art.corners(Pt::new(123.0, 140.0), Pt::new(0.6, 0.8), Pt::new(-0.8, 0.6), 1.25);
+        let placement = art.placement(&corners).unwrap();
+        for rotation in 0..4 {
+            let g = PageGeometry { rotation, bounds: PdfBox { left: 17.0, bottom: 23.0, right: 617.0, top: 823.0 } };
+            for zoom in [0.05, 1.0, 8.0] {
+                let rect = Rect::from_min_size(pos2(-140.0, 20.0), vec2(900.0, 700.0) * zoom);
+                let [a, b, c, d, e, f] = drawing_to_screen(placement, rect, &g);
+                let [l, bot, r, t] = crop;
+                for ([x, y], p) in [[l, bot], [r, bot], [r, t], [l, t]].into_iter().zip(&corners) {
+                    let (fx, fy) = g.to_view(p.x as f32, p.y as f32);
+                    let expected = rect.min + vec2(fx * rect.width(), fy * rect.height());
+                    let actual = pos2((a * x + c * y + e) as f32, (b * x + d * y + f) as f32);
+                    assert!(actual.distance(expected) < 0.001, "{actual:?} != {expected:?} at turn {rotation}, zoom {zoom}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn undo_removes_a_logical_corner_with_its_incoming_control() {

@@ -3,7 +3,7 @@
 //! Edits change what a measurement is called and priced as, its style (a saved
 //! preset or a settings patch validated as presets are), layer, depth and slope, as
 //! the details panel does. Depth follows the Quantities table's rule. Reshapes
-//! move items, scale/rotate editable clips, replace points, change cutouts or add count marks, checked with
+//! move items, scale/rotate/crop editable clips, replace points, change cutouts or add count marks, checked with
 //! the same rules as placement (`place::check_shape`). Highlights and drawings
 //! held the older way go through `older`. Every item in a batch is checked before
 //! any is applied; the batch is one undo step.
@@ -24,7 +24,10 @@ pub(super) fn geometry_changes(m: &Markup) -> Vec<String> {
     if let Geometry::Polygon { pts, holes } = &m.geometry {
         if m.kind == Kind::Clip && m.extras.clip.as_ref().is_some_and(|art| art.placement(pts).is_some()) {
             changes.push("set_scale");
-            if holes.is_empty() { changes.push("set_rotation"); }
+            if holes.is_empty() {
+                changes.push("set_rotation");
+                if m.group_id.is_none() { changes.push("set_crop"); }
+            }
         }
         if matches!(m.kind, Kind::Area | Kind::Volume) {
             changes.push("add_cutout");
@@ -245,7 +248,7 @@ impl App {
         check_batch(items.len(), MAX_BATCH)?;
         let vertices = |item: &Reshape| match &item.change {
             GeometryChange::Replace { anchor } | GeometryChange::AddCutout { anchor } | GeometryChange::AddMarks { anchor } => anchor.vertex_count(),
-            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::SetRotation { .. } | GeometryChange::RemoveCutout { .. } => 0,
+            GeometryChange::Move { .. } | GeometryChange::SetScale { .. } | GeometryChange::SetRotation { .. } | GeometryChange::SetCrop { .. } | GeometryChange::RemoveCutout { .. } => 0,
         };
         if items.iter().map(vertices).sum::<usize>() > MAX_VERTICES {
             return Err(invalid(format!("A batch may have at most {MAX_VERTICES} vertices; split it")));
@@ -303,6 +306,22 @@ impl App {
                 if !holes.is_empty() { return Err(invalid("Cannot rotate a clip with cutouts")); }
                 let matrix = art.placement(pts).ok_or_else(|| invalid("Invalid clip geometry"))?;
                 super::super::content::rotation::set_orientation(pts, matrix, *degrees, Pt::new(about[0], about[1]))?;
+            }
+            GeometryChange::SetCrop { crop } => {
+                let (Kind::Clip, Some(art), Geometry::Polygon { pts, holes }) = (m.kind, &mut m.extras.clip, &mut m.geometry) else {
+                    return Err(invalid("set_crop requires an editable clip"));
+                };
+                if m.group_id.is_some() || !holes.is_empty() { return Err(invalid("set_crop requires an ungrouped clip without cutouts")); }
+                let [l, b, r, t] = *crop;
+                if !crop.iter().all(|n| n.is_finite()) || l < 0.0 || b < 0.0 || r <= l || t <= b || r > art.size[0] || t > art.size[1] {
+                    return Err(invalid("crop must be [left, bottom, right, top], nonempty and within source_size"));
+                }
+                if *crop != art.crop {
+                    let corners = art.corners_cropped_to(pts, *crop).ok_or_else(|| invalid("Invalid clip geometry"))?;
+                    super::super::content::rotation::check_corners(&corners)?;
+                    *pts = corners;
+                    *art = art.clone().with_crop(*crop);
+                }
             }
             GeometryChange::SetScale { scale, about } => {
                 let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &mut m.geometry) else { return Err(invalid("set_scale requires an editable clip")); };

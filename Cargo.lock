@@ -1721,10 +1721,13 @@ dependencies = [
  "png 0.18.1",
  "rfd",
  "rmcp",
+ "roxmltree",
  "same-file",
  "serde",
  "serde_json",
  "sha2",
+ "svg2pdf",
+ "svgtypes",
  "tempfile",
  "text-layout",
  "tokio",
@@ -1737,6 +1740,7 @@ dependencies = [
  "winresource",
  "zeroize",
  "zstd",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -2441,6 +2445,18 @@ dependencies = [
  "pdf-content",
  "serde_json",
  "text-layout",
+]
+
+[[package]]
+name = "pdf-writer"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5df03c7d216de06f93f398ef06f1385a60f2c597bb96f8195c8d98e08a26b1d5"
+dependencies = [
+ "bitflags 2.13.2",
+ "itoa",
+ "memchr",
+ "ryu",
 ]
 
 [[package]]
@@ -3454,6 +3470,19 @@ name = "subtle"
 version = "2.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
+
+[[package]]
+name = "svg2pdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e50dc062439cc1a396181059c80932a6e6bd731b130e674c597c0c8874b6df22"
+dependencies = [
+ "log",
+ "miniz_oxide 0.8.9",
+ "once_cell",
+ "pdf-writer",
+ "usvg",
+]
 
 [[package]]
 name = "svgtypes"

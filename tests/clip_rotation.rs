@@ -1,4 +1,4 @@
-//! Rotated editable clips through the normal UI queue, PDFium worker and save/reopen path.
+//! Rotated and reversibly cropped editable clips through the UI queue and PDFium worker.
 //!
 //! PATH: tests/clip_rotation.rs
 //! CONSUMED BY: cargo test --test clip_rotation. Generated PDF, isolated settings, no listener or access changes.
@@ -226,6 +226,19 @@ fn turned_clip_remains_an_editable_quadrilateral_on_screen_and_in_the_pdf() {
     check_quad(&w.read(&id), moved, -53., 0.75);
     let staging = w.image(2, destination, true);
     check_pixels(&staging, moved, -53., 0.75);
+    let before_crop = w.read(&id);
+    let [_, b, r, t] = before_crop.crop.unwrap();
+    let crop = [40., b, r, t];
+    w.reshape(&id, json!({"type":"set_crop","crop":crop}));
+    let cropped = w.read(&id);
+    assert_eq!(cropped.crop, Some(crop));
+    assert_eq!(cropped.source_size, before_crop.source_size);
+    assert!((cropped.clip_scale.unwrap() - 0.75).abs() < 1e-5);
+    let image = w.image(2, destination, true);
+    assert_eq!(image.at(moved), [255; 3]);
+    assert_eq!(image.at(landmark(moved, 70., 20., -53., 0.75)), [0, 0, 255]);
+    w.call(json!({"command":"invoke","action":"undo"}));
+    assert_eq!(w.image(2, destination, true).rgb, staging.rgb);
     // Capture the rotated overlay itself, not a screenshot, while the file contains no clip.
     w.clip(2, destination, json!({"page":1,"at":[320,210],"source_point":moved}));
     check_pixels(&w.image(1, [195., 65., 455., 350.], true), [320., 210.], -53., 0.75);

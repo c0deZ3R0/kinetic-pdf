@@ -14,7 +14,9 @@
 //! its coverage across every edge, so clipped shapes still draw together. Any
 //! other clip set splits the run, and is drawn into the stencil buffer first
 //! -- each of its shapes counting up where the ones before it all covered --
-//! so the run shows only where every shape overlaps.
+//! so the run shows only where every shape overlaps. Placed clip crops are
+//! a third, draw-time restriction in a separate shape shader variant, so
+//! dragging an edge changes uniforms, not the uploaded drawing.
 //!
 //! PATH: crates/gpu-lines/src/render.rs
 //! CONSUMED BY: the app's GPU page view and Kinetic Compare, the crate's examples
@@ -176,6 +178,10 @@ uniform sampler2DArray u_atlas;
 uniform vec4 u_tint;
 // How much of what's drawn shows: less than 1 for a layer faded out.
 uniform float u_fade;
+#ifdef DRAWING_CROP
+uniform vec4 u_crop;
+uniform float u_outside_alpha;
+#endif
 
 in vec4 v_colour;
 in float v_across;
@@ -217,6 +223,15 @@ void main() {
         float ink = (1.0 - dot(plain, vec3(0.299, 0.587, 0.114))) * alpha * u_tint.a;
         colour = vec4(u_tint.rgb * ink, ink);
     }
+#ifdef DRAWING_CROP
+    // These interpolated coordinates are in the whole drawing's own space,
+    // even for screen-widened strokes and independently turned clips.
+    bool outside = any(lessThan(v_page, u_crop.xy)) || any(greaterThan(v_page, u_crop.zw));
+    if (outside && u_outside_alpha <= 0.0) {
+        discard;
+    }
+    coverage *= outside ? u_outside_alpha : 1.0;
+#endif
     frag_colour = colour * coverage * u_fade;
 }
 "#;
@@ -390,11 +405,11 @@ fn plane_texels(shapes: &Shapes) -> Vec<f32> {
     texels
 }
 
-/// The shaders and vertex layouts that draw any page's uploaded shapes,
-/// made once for a context.
-pub struct Renderer {
-    shape_program: glow::Program,
-    shape_transform: Transform,
+/// The normal and crop variants share uploads and layouts, but their
+/// linked programs each have their own uniform locations.
+struct ShapeProgram {
+    program: glow::Program,
+    transform: Transform,
     pixels_per_point: Option<glow::UniformLocation>,
     pixels_to_page: Option<glow::UniformLocation>,
     planes_sampler: Option<glow::UniformLocation>,
@@ -403,6 +418,37 @@ pub struct Renderer {
     atlas_scale: Option<glow::UniformLocation>,
     tint: Option<glow::UniformLocation>,
     fade: Option<glow::UniformLocation>,
+    crop: Option<glow::UniformLocation>,
+    outside_alpha: Option<glow::UniformLocation>,
+}
+
+impl ShapeProgram {
+    unsafe fn new(gl: &glow::Context, cropped: bool) -> Result<Self, String> {
+        let define = if cropped { "#define DRAWING_CROP\n" } else { "" };
+        let program = program(gl, &[TRANSFORM, PLANES, STYLES, SHAPE_VERTEX], &[define, PLANES, SHAPE_FRAGMENT])?;
+        let uniform = |name| gl.get_uniform_location(program, name);
+        Ok(Self {
+            program,
+            transform: Transform::of(gl, program),
+            pixels_per_point: uniform("u_pixels_per_point"),
+            pixels_to_page: uniform("u_pixels_to_page"),
+            planes_sampler: uniform("u_planes"),
+            styles_sampler: uniform("u_styles"),
+            atlas_sampler: uniform("u_atlas"),
+            atlas_scale: uniform("u_atlas_scale"),
+            tint: uniform("u_tint"),
+            fade: uniform("u_fade"),
+            crop: uniform("u_crop"),
+            outside_alpha: uniform("u_outside_alpha"),
+        })
+    }
+}
+
+/// The shaders and vertex layouts that draw any page's uploaded shapes,
+/// made once for a context.
+pub struct Renderer {
+    shape: ShapeProgram,
+    cropped_shape: ShapeProgram,
     /// How far each layer shows, by its optional content group's object
     /// number and generation: see `set_layer_fades`.
     layer_fades: std::sync::Mutex<Vec<((u32, u16), f32)>>,
@@ -1162,7 +1208,8 @@ impl Renderer {
     /// aren't convex.
     pub fn new(gl: &glow::Context) -> Result<Self, String> {
         unsafe {
-            let shape_program = program(gl, &[TRANSFORM, PLANES, STYLES, SHAPE_VERTEX], &[PLANES, SHAPE_FRAGMENT])?;
+            let shape = ShapeProgram::new(gl, false)?;
+            let cropped_shape = ShapeProgram::new(gl, true)?;
             let clip_program = program(gl, &[TRANSFORM, CLIP_VERTEX], &[CLIP_FRAGMENT])?;
 
             // Six vertices: for a line, x runs 0 to 1 along it and y -1 to 1
@@ -1203,18 +1250,10 @@ impl Renderer {
                 blit_sampler: gl.get_uniform_location(blit_program, "u_texture"),
                 blit_program,
                 blit_vertex_array: gl.create_vertex_array()?,
-                shape_transform: Transform::of(gl, shape_program),
-                pixels_per_point: gl.get_uniform_location(shape_program, "u_pixels_per_point"),
-                pixels_to_page: gl.get_uniform_location(shape_program, "u_pixels_to_page"),
-                planes_sampler: gl.get_uniform_location(shape_program, "u_planes"),
-                styles_sampler: gl.get_uniform_location(shape_program, "u_styles"),
-                atlas_sampler: gl.get_uniform_location(shape_program, "u_atlas"),
-                atlas_scale: gl.get_uniform_location(shape_program, "u_atlas_scale"),
-                tint: gl.get_uniform_location(shape_program, "u_tint"),
-                fade: gl.get_uniform_location(shape_program, "u_fade"),
+                shape,
+                cropped_shape,
                 layer_fades: std::sync::Mutex::new(Vec::new()),
                 clip_transform: Transform::of(gl, clip_program),
-                shape_program,
                 shape_vertex_array,
                 corners,
                 clip_program,
@@ -1333,9 +1372,29 @@ impl Renderer {
         }
         let page_to_pixels = Matrix(page_to_pixels);
         unsafe {
-            self.begin(gl, Some(page), page_to_pixels, screen, pixels_per_point, tint);
-            self.draw_runs(gl, page, page_to_pixels, screen, Progress::START, f32::INFINITY, None, tint.is_some(), None);
+            self.begin(gl, &self.shape, Some(page), page_to_pixels, screen, pixels_per_point, tint);
+            self.draw_runs(gl, &self.shape, page, page_to_pixels, screen, Progress::START, f32::INFINITY, None, tint.is_some(), None);
             self.draw_marks(gl, marks);
+            self.end(gl);
+        }
+    }
+
+    /// Draws an uploaded drawing with a crop rectangle in its own points.
+    /// `outside_alpha` is zero except when previewing the hidden remainder.
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_cropped(&self, gl: &glow::Context, page: &Uploaded, page_to_pixels: [f32; 6], screen: [f32; 2], pixels_per_point: f32, crop: [f32; 4], outside_alpha: f32) {
+        if page.is_empty() {
+            return;
+        }
+        let page_to_pixels = Matrix(page_to_pixels);
+        let Some(pixels_to_drawing) = crop_inverse(page_to_pixels) else { return };
+        let shape = &self.cropped_shape;
+        unsafe {
+            self.begin(gl, shape, Some(page), page_to_pixels, screen, pixels_per_point, None);
+            gl.uniform_matrix_3_f32_slice(shape.pixels_to_page.as_ref(), false, &mat3(pixels_to_drawing));
+            gl.uniform_4_f32_slice(shape.crop.as_ref(), &crop);
+            gl.uniform_1_f32(shape.outside_alpha.as_ref(), outside_alpha);
+            self.draw_runs(gl, shape, page, page_to_pixels, screen, Progress::START, f32::INFINITY, None, false, None);
             self.end(gl);
         }
     }
@@ -1347,7 +1406,7 @@ impl Renderer {
             return;
         }
         unsafe {
-            self.begin(gl, None, Matrix(page_to_pixels), screen, pixels_per_point, None);
+            self.begin(gl, &self.shape, None, Matrix(page_to_pixels), screen, pixels_per_point, None);
             self.draw_marks(gl, marks);
             self.end(gl);
         }
@@ -1407,8 +1466,8 @@ impl Renderer {
                 gl.stencil_mask(0xff);
                 gl.clear(if fresh { glow::COLOR_BUFFER_BIT | glow::STENCIL_BUFFER_BIT } else { glow::STENCIL_BUFFER_BIT });
             }
-            self.begin(gl, Some(page), page_to_pixels, screen, pixels_per_point, tint);
-            let (reached, spent) = self.draw_runs(gl, page, page_to_pixels, screen, from, budget, Some(deadline), tint.is_some(), state.map(|_| [0, 0, canvas.size[0], canvas.size[1]]));
+            self.begin(gl, &self.shape, Some(page), page_to_pixels, screen, pixels_per_point, tint);
+            let (reached, spent) = self.draw_runs(gl, &self.shape, page, page_to_pixels, screen, from, budget, Some(deadline), tint.is_some(), state.map(|_| [0, 0, canvas.size[0], canvas.size[1]]));
             self.end(gl);
             // Finished: the samples are resolved into the canvas's texture.
             if reached.is_done(page) {
@@ -1432,29 +1491,29 @@ impl Renderer {
     /// `page`'s textures bound if there's a page, and in `tint` if there's one
     /// -- set every time, since a uniform keeps the last draw's otherwise.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn begin(&self, gl: &glow::Context, page: Option<&Uploaded>, page_to_pixels: Matrix, screen: [f32; 2], pixels_per_point: f32, tint: Option<Tint>) {
+    unsafe fn begin(&self, gl: &glow::Context, shape: &ShapeProgram, page: Option<&Uploaded>, page_to_pixels: Matrix, screen: [f32; 2], pixels_per_point: f32, tint: Option<Tint>) {
         let pixels_to_page = page_to_pixels.inverse().unwrap_or(Matrix::IDENTITY);
         gl.use_program(Some(self.clip_program));
         self.clip_transform.set(gl, page_to_pixels, screen);
-        gl.use_program(Some(self.shape_program));
-        self.shape_transform.set(gl, page_to_pixels, screen);
-        gl.uniform_1_f32(self.pixels_per_point.as_ref(), pixels_per_point);
-        gl.uniform_matrix_3_f32_slice(self.pixels_to_page.as_ref(), false, &mat3(pixels_to_page));
-        gl.uniform_1_i32(self.planes_sampler.as_ref(), 0);
-        gl.uniform_1_i32(self.atlas_sampler.as_ref(), 1);
-        gl.uniform_1_i32(self.styles_sampler.as_ref(), 2);
+        gl.use_program(Some(shape.program));
+        shape.transform.set(gl, page_to_pixels, screen);
+        gl.uniform_1_f32(shape.pixels_per_point.as_ref(), pixels_per_point);
+        gl.uniform_matrix_3_f32_slice(shape.pixels_to_page.as_ref(), false, &mat3(pixels_to_page));
+        gl.uniform_1_i32(shape.planes_sampler.as_ref(), 0);
+        gl.uniform_1_i32(shape.atlas_sampler.as_ref(), 1);
+        gl.uniform_1_i32(shape.styles_sampler.as_ref(), 2);
         let [r, g, b] = tint.map_or([0.0; 3], |t| t.colour);
-        gl.uniform_4_f32(self.tint.as_ref(), r, g, b, tint.map_or(0.0, |t| t.strength));
-        gl.uniform_1_f32(self.fade.as_ref(), 1.0);
+        gl.uniform_4_f32(shape.tint.as_ref(), r, g, b, tint.map_or(0.0, |t| t.strength));
+        gl.uniform_1_f32(shape.fade.as_ref(), 1.0);
         if let Some(page) = page {
-            gl.uniform_2_f32(self.atlas_scale.as_ref(), page.atlas_scale[0], page.atlas_scale[1]);
+            gl.uniform_2_f32(shape.atlas_scale.as_ref(), page.atlas_scale[0], page.atlas_scale[1]);
             gl.active_texture(glow::TEXTURE2);
             gl.bind_texture(glow::TEXTURE_2D, Some(page.styles));
             gl.active_texture(glow::TEXTURE1);
             gl.bind_texture(glow::TEXTURE_2D_ARRAY, Some(page.atlas));
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(page.planes));
-            self.bind_shapes(gl, page);
+            self.bind_shapes(gl, shape, page);
         } else {
             gl.bind_vertex_array(Some(self.shape_vertex_array));
         }
@@ -1479,7 +1538,7 @@ impl Renderer {
     /// it got and what it spent. `tinted` for a page drawn in a tint, whose
     /// runs all multiply.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw_runs(&self, gl: &glow::Context, page: &Uploaded, page_to_pixels: Matrix, screen: [f32; 2], from: Progress, budget: f32, deadline: Option<std::time::Instant>, tinted: bool, known_viewport: Option<[i32; 4]>) -> (Progress, f32) {
+    unsafe fn draw_runs(&self, gl: &glow::Context, shape: &ShapeProgram, page: &Uploaded, page_to_pixels: Matrix, screen: [f32; 2], from: Progress, budget: f32, deadline: Option<std::time::Instant>, tinted: bool, known_viewport: Option<[i32; 4]>) -> (Progress, f32) {
         let stride = std::mem::size_of::<Primitive>() as i32;
         // What's drawn is limited to the scissor box already set -- an
         // egui callback's clip -- or else the viewport, in window pixels
@@ -1540,7 +1599,7 @@ impl Renderer {
             }
             if faded != fade {
                 fade = faded;
-                gl.uniform_1_f32(self.fade.as_ref(), fade);
+                gl.uniform_1_f32(shape.fade.as_ref(), fade);
             }
             if spent >= budget {
                 break;
@@ -1551,7 +1610,7 @@ impl Renderer {
             if let Some(triangles) = mask {
                 if mask_in_stencil != Some(run.layer) {
                     gl.scissor(visible[0], visible[1], visible[2], visible[3]);
-                    self.draw_mask_into_stencil(gl, page, triangles);
+                    self.draw_mask_into_stencil(gl, shape, page, triangles);
                     mask_in_stencil = Some(run.layer);
                     spent += cost::CLIP;
                 }
@@ -1569,7 +1628,7 @@ impl Renderer {
                     within = both;
                     if in_stencil.map(|(drawn, _)| drawn) != Some(set) {
                         gl.scissor(shown[0], shown[1], shown[2], shown[3]);
-                        self.draw_clip_into_stencil(gl, page, set);
+                        self.draw_clip_into_stencil(gl, shape, page, set);
                         in_stencil = Some((set, shown));
                         spent += cost::CLIP;
                     }
@@ -1625,8 +1684,8 @@ impl Renderer {
         }
         // A highlighter's marks are their own colour, whatever the page
         // under them was tinted.
-        gl.uniform_4_f32(self.tint.as_ref(), 0.0, 0.0, 0.0, 0.0);
-        gl.uniform_1_f32(self.fade.as_ref(), 1.0);
+        gl.uniform_4_f32(self.shape.tint.as_ref(), 0.0, 0.0, 0.0, 0.0);
+        gl.uniform_1_f32(self.shape.fade.as_ref(), 1.0);
         let stride = std::mem::size_of::<Primitive>() as i32;
         // Each mark is two triangles of one colour, so one style each.
         let styles: Vec<Style> = marks
@@ -1804,8 +1863,8 @@ impl Renderer {
     }
 
     /// Binds the shapes' program and layout, with `page`'s shapes to draw.
-    unsafe fn bind_shapes(&self, gl: &glow::Context, page: &Uploaded) {
-        gl.use_program(Some(self.shape_program));
+    unsafe fn bind_shapes(&self, gl: &glow::Context, shape: &ShapeProgram, page: &Uploaded) {
+        gl.use_program(Some(shape.program));
         gl.bind_vertex_array(Some(self.shape_vertex_array));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(page.instances));
     }
@@ -1813,7 +1872,7 @@ impl Renderer {
     /// Draws `triangles`, in page points, into the stencil's top bit, cleared
     /// first: where a layer is masked out. The clips' bits are left as they
     /// are. Leaves the shapes' program bound again.
-    unsafe fn draw_mask_into_stencil(&self, gl: &glow::Context, page: &Uploaded, triangles: &[[f32; 2]]) {
+    unsafe fn draw_mask_into_stencil(&self, gl: &glow::Context, shape: &ShapeProgram, page: &Uploaded, triangles: &[[f32; 2]]) {
         gl.use_program(Some(self.clip_program));
         gl.bind_vertex_array(Some(self.clip_vertex_array));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.mask_vertices));
@@ -1828,14 +1887,14 @@ impl Renderer {
         gl.stencil_op(glow::KEEP, glow::KEEP, glow::REPLACE);
         gl.draw_arrays(glow::TRIANGLES, 0, triangles.len() as i32);
         gl.color_mask(true, true, true, true);
-        self.bind_shapes(gl, page);
+        self.bind_shapes(gl, shape, page);
     }
 
     /// Draws `page`'s clip set `set` into a cleared stencil: after it, the
     /// stencil holds the number of the set's shapes, in order, that cover each
     /// pixel -- all of them only where every one does. Leaves the shapes'
     /// program bound again.
-    unsafe fn draw_clip_into_stencil(&self, gl: &glow::Context, page: &Uploaded, set: usize) {
+    unsafe fn draw_clip_into_stencil(&self, gl: &glow::Context, shape: &ShapeProgram, page: &Uploaded, set: usize) {
         gl.use_program(Some(self.clip_program));
         gl.bind_vertex_array(Some(self.clip_vertex_array));
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(page.clip_vertices));
@@ -1853,13 +1912,14 @@ impl Renderer {
             gl.draw_arrays(glow::TRIANGLES, vertices.start as i32, vertices.len() as i32);
         }
         gl.color_mask(true, true, true, true);
-        self.bind_shapes(gl, page);
+        self.bind_shapes(gl, shape, page);
     }
 
     /// Frees the shaders and layouts. Pages uploaded are freed apart.
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
-            gl.delete_program(self.shape_program);
+            gl.delete_program(self.shape.program);
+            gl.delete_program(self.cropped_shape.program);
             gl.delete_program(self.clip_program);
             gl.delete_vertex_array(self.shape_vertex_array);
             gl.delete_vertex_array(self.clip_vertex_array);
@@ -1871,9 +1931,28 @@ impl Renderer {
     }
 }
 
+/// A large drawing can be placed at a tiny but still visible scale. The
+/// regular inverse's absolute determinant cutoff is too large for that.
+fn crop_inverse(to_pixels: Matrix) -> Option<Matrix> {
+    let [a, b, c, d, e, f] = to_pixels.0.map(f64::from);
+    let det = a * d - b * c;
+    let inverse = [d, -b, -c, a, c * f - d * e, b * e - a * f].map(|v| (v / det) as f32);
+    inverse.iter().all(|v| v.is_finite()).then_some(Matrix(inverse))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crop_inverse_works_even_at_a_tiny_placement_scale() {
+        let to_pixels = Matrix([1e-4, 2e-4, -2e-4, 1e-4, -20.0, 30.0]);
+        assert!(to_pixels.inverse().is_none());
+        let point = [100_000.0, 200_000.0];
+        let back = crop_inverse(to_pixels).unwrap().apply(to_pixels.apply(point));
+        assert!((back[0] - point[0]).abs() < 0.1 && (back[1] - point[1]).abs() < 0.1);
+        assert!(crop_inverse(Matrix::scale(0.0, 1.0)).is_none());
+    }
     use crate::Shape;
 
     #[test]

@@ -22,6 +22,7 @@ pub(super) enum Wait {
     Search(u64),
     Render,
     ClipBatch,
+    ImageImport,
 }
 pub(super) struct Pending {
     pub(super) operation: Operation,
@@ -135,8 +136,8 @@ impl App {
             if pending.operation.status != OperationStatus::Pending {
                 continue;
             }
-            // The batch driver owns its deadline, item-indexed failure and atomic commit.
-            if matches!(pending.wait, Wait::ClipBatch) { continue; }
+            // Placement drivers own their deadline, failure and atomic commit.
+            if matches!(pending.wait, Wait::ClipBatch | Wait::ImageImport) { continue; }
             if unavailable || matches!(pending.wait, Wait::Search(id) if id != self.search.id) {
                 pending.operation.status = OperationStatus::Failed;
                 pending.operation.error = Some(Error::new(

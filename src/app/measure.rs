@@ -8,7 +8,7 @@
 //! without snapping or a quantity, then edits crossed markups together. A
 //! measurement is a markup in the session like any other change: it undoes,
 //! counts as unsaved work, and is written as a standard measurement
-//! annotation.
+//! annotation. Crop mode claims its selection keys before measurement keys.
 
 use markup_model::markup::{FillPattern, Geometry, LabelFont, MarkupKind};
 use markup_model::{quantities, Hit, MarkupId, Pt};
@@ -688,6 +688,7 @@ impl App {
     /// an area; Backspace takes back a point; Delete removes what is picked
     /// out, whichever tool is in hand.
     pub(super) fn measure_keys(&mut self, ctx: &egui::Context) {
+        self.crop_keys(ctx);
         let anything = self.measure_tool.is_some() || self.placing.is_some() || self.active_measure.is_some() || self.active.is_some() || self.pins.selected.is_some() || self.pins.placing;
         // A note's popup answers Esc and Delete itself, about its own note.
         if !anything || self.doc.is_none() || self.popup.is_some() || ctx.egui_wants_keyboard_input() {
@@ -762,6 +763,7 @@ impl App {
     /// sorted, else a point of the shape being drawn if there is one, else
     /// the last change to the document.
     pub(super) fn undo_step(&mut self, redo: bool) {
+        self.end_crop(false);
         if self.sheet_mode() && self.undo_sheets(redo) {
             return;
         }

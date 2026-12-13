@@ -1,6 +1,7 @@
 //! Reads Kinetic PDF markups, group metadata and viewports, plus standard ISO dimension
 //! annotations from other PDF readers. Private curves are restored only
-//! while their sampled polygon, polyline, or ink fallback is intact.
+//! while their sampled polygon, polyline, or ink fallback is intact. Clips
+//! recover their whole source from the stamp, keeping the crop reversible.
 //!
 //! PATH: crates/pdf-io/src/read.rs
 //! CONSUMED BY: Kinetic PDF's document loaders and PDF persistence tests
@@ -42,7 +43,7 @@ const ANNOT_KEYS: &[&[u8]] = &[
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
     b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
-    b"Corners", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
+    b"Corners", b"Crop", b"Source", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
     curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
 
@@ -348,7 +349,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         other => return Err(Error::Unsupported(format!("reading {other:?} markups"))),
     };
     let clip = match kind {
-        MarkupKind::Clip => Some(clip_art(doc, dict).ok_or_else(|| Error::Invalid("a clip whose drawing couldn't be read".into()))?),
+        MarkupKind::Clip => Some(clip_art(doc, dict, kpdf).ok_or_else(|| Error::Invalid("a clip whose drawing couldn't be read".into()))?),
         _ => None,
     };
     // A text box's words and formats, as they were typed.
@@ -529,23 +530,38 @@ pub fn text_box_fonts(doc: &Document, dict: &Dictionary, wanted: impl Fn(&str, b
     carried
 }
 
+/// The clip's full source and crop, if the private metadata is usable.
+fn clip_source(doc: &Document, kpdf: &Dictionary) -> Option<([f64; 2], [f64; 4])> {
+    let size: [f64; 2] = numbers(doc, kpdf.get(b"Source").ok()?)?.try_into().ok()?;
+    let crop @ [left, bottom, right, top]: [f64; 4] = numbers(doc, kpdf.get(b"Crop").ok()?)?.try_into().ok()?;
+    let [width, height] = size;
+    (size.into_iter().chain(crop).all(f64::is_finite)
+        && 0.0 <= left && left < right && right <= width
+        && 0.0 <= bottom && bottom < top && top <= height).then_some((size, crop))
+}
+
 /// A clip's drawing, taken back out of its stamp's appearance into a PDF of
 /// its own, as it was carried before it was placed.
-fn clip_art(doc: &Document, dict: &Dictionary) -> Option<ClipArt> {
+fn clip_art(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>) -> Option<ClipArt> {
     let appearance = get(doc, dict, b"AP")?.as_dict().ok()?;
     let form = resolve(doc, appearance.get(b"N").ok()?)?.as_stream().ok()?;
     let [left, bottom, right, top] = form.dict.get(b"BBox").ok().and_then(|b| numbers(doc, b))?[..] else { return None };
-    let size = [(right - left).abs(), (top - bottom).abs()];
-    if !(size[0] > 0.0 && size[1] > 0.0) {
-        return None;
-    }
     let mut content = form.decompressed_content().unwrap_or_else(|_| form.content.clone());
-    // Written with its box at the origin; one that isn't is moved there.
-    if left != 0.0 || bottom != 0.0 {
-        let mut moved = format!("1 0 0 1 {} {} cm\n", -left.min(right), -bottom.min(top)).into_bytes();
-        moved.append(&mut content);
-        content = moved;
-    }
+    let (size, crop) = if let Some(source) = kpdf.and_then(|k| clip_source(doc, k)) {
+        source
+    } else {
+        let size = [(right - left).abs(), (top - bottom).abs()];
+        if !(size[0] > 0.0 && size[1] > 0.0) {
+            return None;
+        }
+        // Legacy clips use the BBox as the source. Move its origin to zero.
+        if left != 0.0 || bottom != 0.0 {
+            let mut moved = format!("1 0 0 1 {} {} cm\n", -left.min(right), -bottom.min(top)).into_bytes();
+            moved.append(&mut content);
+            content = moved;
+        }
+        (size, [0.0, 0.0, size[0], size[1]])
+    };
     let mut drawing = Document::with_version("1.7");
     let resources = form.dict.get(b"Resources").cloned().unwrap_or_else(|_| Dictionary::new().into());
     let resources = crate::write::copy_object(doc, &resources, &mut drawing, &mut HashMap::new());
@@ -565,7 +581,9 @@ fn clip_art(doc: &Document, dict: &Dictionary) -> Option<ClipArt> {
     drawing.trailer.set("Root", catalog);
     let mut pdf = Vec::new();
     drawing.save_to(&mut pdf).ok()?;
-    Some(ClipArt::new(pdf, size))
+    let mut art = ClipArt::new(pdf, size);
+    art.crop = crop;
+    Some(art)
 }
 
 /// Turns an override that matches what the page gives into following the
@@ -579,7 +597,8 @@ fn settle(scales: &ScaleStore, m: &mut Markup) {
         }
     }
     if let Some(markup_model::markup::RawValue::String(hash)) = m.extras.raw_kpdf.remove(b"GeomHash".as_slice()) {
-        let scale = scales.resolve(m.page, m.geometry.first_point(), m.scale_ref).map(|(s, _)| s);
+        // Clips are stamped independently of any scale on the sheet.
+        let scale = if m.kind == MarkupKind::Clip { None } else { scales.resolve(m.page, m.geometry.first_point(), m.scale_ref).map(|(s, _)| s) };
         m.extras.changed_externally = hash != geom_hash_hex(&m.geometry, scale).into_bytes();
     }
 }

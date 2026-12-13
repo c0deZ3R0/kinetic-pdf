@@ -13,8 +13,8 @@
 //!
 //! Annotations shown on the page are cut down the same way, and what the app
 //! draws over the page itself -- markups not saved yet, measurements,
-//! highlights -- is laid over it from content streams it hands in. Erasing
-//! rewrites the original page and clips surviving artwork around the region.
+//! highlights, placed clips -- is laid over it, respecting each clip's crop.
+//! Erasing rewrites the original page and clips surviving artwork around the region.
 //!
 //! PATH: crates/gpu-lines/src/clip.rs
 //! CONSUMED BY: the app's area tools and PDF save pipeline
@@ -43,8 +43,9 @@ pub enum ClipOverlay {
     /// the tiling patterns -- name, dictionary, cell -- to add to them.
     Content { content: Vec<u8>, resources: Dictionary, patterns: Vec<(String, Dictionary, Vec<u8>)> },
     /// A clip already on the page: its PDF, placed by `placement` from its
-    /// own space into the page's user space.
-    Pdf { pdf: Arc<Vec<u8>>, placement: Matrix },
+    /// own space into the page's user space. `crop` is in the clip's own
+    /// `[left, bottom, right, top]` points; `None` keeps the original drawing.
+    Pdf { pdf: Arc<Vec<u8>>, placement: Matrix, crop: Option<[f32; 4]> },
 }
 
 /// A clip written as a PDF, and how many painting operators were kept and
@@ -154,7 +155,7 @@ Q
                 xobjects.set(name.clone(), form);
                 let _ = writeln!(ops, "q {} cm /{name} Do Q", m(to_clip));
             }
-            ClipOverlay::Pdf { pdf, placement } => {
+            ClipOverlay::Pdf { pdf, placement, crop } => {
                 let Ok(clip) = Document::load_mem(pdf) else { continue };
                 let Some(&clip_page) = clip.get_pages().get(&1) else { continue };
                 let Ok(page) = clip.get_dictionary(clip_page) else { continue };
@@ -167,7 +168,12 @@ Q
                 });
                 let form = lifter.form(clip_box, content, resources);
                 xobjects.set(name.clone(), form);
-                let _ = writeln!(ops, "q {} cm /{name} Do Q", m(placement.then(to_clip)));
+                let placed = m(placement.then(to_clip));
+                if let Some([left, bottom, right, top]) = *crop {
+                    let _ = writeln!(ops, "q {placed} cm {} {} {} {} re W n /{name} Do Q", n(left), n(bottom), n(right - left), n(top - bottom));
+                } else {
+                    let _ = writeln!(ops, "q {placed} cm /{name} Do Q");
+                }
             }
         }
     }
@@ -1234,6 +1240,41 @@ mod tests {
         let last = shapes.primitives.last().unwrap();
         assert_eq!(shapes.style_of(last).colour, [0.0, 1.0, 0.0, 1.0]);
         assert_eq!(shapes.runs.last().unwrap().blend, crate::shapes::Blend::Multiply);
+    }
+
+    #[test]
+    fn placed_pdf_overlay_keeps_only_its_crop_visible_in_a_lift() {
+        let doc = page_of("", Dictionary::new());
+        let mut art = page_of("0 0 60 60 re f", Dictionary::new());
+        let mut pdf = Vec::new();
+        art.save_to(&mut pdf).unwrap();
+        let pdf = Arc::new(pdf);
+        let placement = Matrix([1.0, 1.0, -1.0, 1.0, 70.0, 5.0]);
+        let lift = |crop| {
+            let overlay = ClipOverlay::Pdf { pdf: Arc::clone(&pdf), placement, crop };
+            clip_page(&doc, 1, Matrix::IDENTITY, [150.0, 150.0], &ClipOptions { overlays: &[overlay], ..Default::default() }).unwrap().pdf
+        };
+        let plain = lift(None);
+        let cropped = lift(Some([20.0, 25.0, 50.0, 45.0]));
+        let ops = |pdf: &[u8]| {
+            let doc = Document::load_mem(pdf).unwrap();
+            String::from_utf8(doc.get_page_content(doc.get_pages()[&1])).unwrap()
+        };
+        let plain_ops = ops(&plain);
+        let cropped_ops = ops(&cropped);
+        assert!(plain_ops.trim_end().ends_with("q 1 1 -1 1 70 5 cm /M0 Do Q"), "{plain_ops:?}");
+        assert!(cropped_ops.trim_end().ends_with("q 1 1 -1 1 70 5 cm 20 25 30 20 re W n /M0 Do Q"), "{cropped_ops:?}");
+        // Read back the clip as the viewer will. A point in the hidden part
+        // is still in the source geometry, but outside one of its clip planes.
+        let admits = |pdf: &[u8], source_point| {
+            let (shapes, _) = clip_shapes(pdf, 0.05, 1.0).unwrap();
+            let [x, y] = placement.apply(source_point);
+            let clip = shapes.style_of(&shapes.primitives[0]).clip as usize - 1;
+            shapes.clips.planes[clip].as_ref().unwrap().iter().all(|[a, b, c]| a * x + b * y + c >= 0.0)
+        };
+        assert!(admits(&plain, [10.0, 35.0]));
+        assert!(!admits(&cropped, [10.0, 35.0]));
+        assert!(admits(&cropped, [35.0, 35.0]));
     }
 
     #[test]

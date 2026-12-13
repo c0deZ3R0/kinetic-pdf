@@ -5,7 +5,8 @@
 //! with nothing to offer -- the bare sheet, for now -- shows no menu at all
 //! rather than an empty one.
 //!
-//! Group actions depend on the current selection and are revalidated on use.
+//! Group actions depend on the current selection; image actions depend on
+//! the hit clip. Both are revalidated on use.
 //!
 //! PATH: src/app/context.rs
 //! CONSUMED BY: app page and sheet context menus.
@@ -44,6 +45,8 @@ pub(super) enum Action {
     Delete(Target),
     Group,
     Ungroup,
+    SwapImage(MarkupId),
+    CropImage(MarkupId),
     /// Forward or back within its layer; see `layers.rs`.
     Stack(Target, markup_model::Restack),
     /// To a layer, or to one made for it; see `layers.rs`.
@@ -62,6 +65,20 @@ pub(super) struct Item {
 }
 
 impl Target {
+    /// Includes actions that depend on the live markup and edit state.
+    pub(super) fn items_for(self, app: &App) -> Vec<Item> {
+        let mut items = self.items();
+        if let Self::Measurement(id) = self {
+            if app.image_ui_ready() && app.can_replace_image(id) {
+                items.insert(0, Item { label: "Swap image…", action: Action::SwapImage(id), apart: false });
+                if app.can_crop(id) {
+                    items.insert(1, Item { label: "Crop image", action: Action::CropImage(id), apart: false });
+                }
+            }
+        }
+        items
+    }
+
     /// What this one offers. An empty list means no menu: right-clicking bare
     /// paper should do nothing rather than open something with nothing in it.
     pub fn items(self) -> Vec<Item> {
@@ -131,6 +148,10 @@ impl App {
     /// pages, which borrows the document.
     pub(super) fn act_on_context(&mut self, action: Action) {
         match action {
+            Action::SwapImage(id) => self.pick_image_file(Some(id)),
+            Action::CropImage(id) => {
+                if self.can_crop(id) { self.start_crop(id); }
+            }
             Action::Group | Action::Ungroup => {
                 if self.lifecycle.is_structural_save() { return; }
                 let rows = self.picked_rows();

@@ -258,6 +258,8 @@ impl App {
                 problem: None,
                 clip_scale: None,
                 clip_rotation_degrees: None,
+                source_size: None,
+                crop: None,
                 depth_m: None,
                 slope_degrees: None,
                 vertices: None,
@@ -265,10 +267,14 @@ impl App {
             match entry {
                 Entry::Measure(m, measured) => {
                     (item.quantities, item.problem) = measured_values(measured);
-                    if let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &m.geometry) {
-                        if let Some(matrix) = art.placement(pts) {
-                            item.clip_scale = Some(matrix[0].hypot(matrix[1]));
-                            item.clip_rotation_degrees = super::super::content::rotation::orientation(matrix);
+                    if let Some(art) = &m.extras.clip {
+                        item.source_size = Some(art.size);
+                        item.crop = Some(art.crop);
+                        if let Geometry::Polygon { pts, .. } = &m.geometry {
+                            if let Some(matrix) = art.placement(pts) {
+                                item.clip_scale = Some(matrix[0].hypot(matrix[1]));
+                                item.clip_rotation_degrees = super::super::content::rotation::orientation(matrix);
+                            }
                         }
                     }
                     item.id = m.id.to_nm();

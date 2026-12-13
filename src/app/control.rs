@@ -646,11 +646,13 @@ fn checked_path(path: &str, existing: bool) -> std::result::Result<PathBuf, Erro
 }
 /// Palette actions an assistant may choose. File operations have their own
 /// commands with explicit paths and confirmations; printing, quitting, signing,
-/// compare and acting on what the user has picked out stay with the user.
+/// compare and acting on what the user has picked out stay with the user, as
+/// do the image actions, which open a file picker or a crop on the user's pick
+/// (an assistant has `content insert_image`, `replace_image` and `set_crop`).
 fn palette_action_allowed(action: actions::Action) -> bool {
     use actions::Action as A;
     match action {
-        A::NewPdf | A::Open | A::Save | A::SaveAs | A::Print | A::ExportCsv | A::Quit | A::Compare | A::Signatures | A::Paste | A::PasteInPlace | A::DeletePicked => false,
+        A::NewPdf | A::Open | A::Save | A::SaveAs | A::Print | A::ExportCsv | A::Quit | A::Compare | A::Signatures | A::Paste | A::PasteInPlace | A::InsertImage | A::SwapImage | A::CropImage | A::DeletePicked => false,
         A::ZoomIn | A::ZoomOut | A::FitWidth | A::FitPage | A::ShrinkWide | A::SideBySide | A::GoToPage | A::FirstPage | A::LastPage | A::NextPage | A::PreviousPage |
         A::Find | A::FindNext | A::FindPrevious | A::Undo | A::Redo | A::PickAll | A::Details | A::KeptTools | A::Scale | A::Quantities | A::About | A::Settings | A::WhatsNew |
         A::Select | A::Pin | A::Pins | A::Area(_) | A::Highlighter | A::Text(_) | A::Draw(_) | A::Measure(_) => true,

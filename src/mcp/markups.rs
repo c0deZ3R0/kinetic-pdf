@@ -15,11 +15,11 @@ use serde_json::{Map, Value};
 const SPLIT: Split = Split {
     read: (
         "kinetic_read_markups",
-        "Read everything drawn over the pages (measurements, shapes, text boxes, highlights, older drawings) with quantities (m, m², m³, count, degrees), validity, layer and preset, filtered by page, region, layer, kind, preset or label and paged; optional totals by preset, layer, page or kind. Use properties for live edit-shaped settings by id or selection, or quantities for table rows. Does not change the PDF.",
+        "Read everything drawn over the pages (measurements, shapes, text boxes, highlights, older drawings) with quantities (m, m², m³, count, degrees), validity, layer and preset, filtered by page, region, layer, kind, preset or label and paged; clip rows include source_size and crop in source points; optional totals by preset, layer, page or kind. Use properties for live edit-shaped settings by id or selection, or quantities for table rows. Does not change the PDF.",
     ),
     write: (
         "kinetic_markups",
-        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, copy specified live properties, edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Pass the latest target. Never saves the PDF.",
+        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, copy specified live properties, edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Reshape an ungrouped clip with set_crop using [left, bottom, right, top] in source points; this hides art without deleting it. Pass the latest target. Never saves the PDF.",
     ),
     reads: &["list", "properties", "quantities"],
 };

@@ -1,4 +1,4 @@
-//! Toolbar menus, save status and toasts, including the Signatures panel entry.
+//! Toolbar menus, save status, image import polling and toasts.
 //!
 //! PATH: src/app/toolbar.rs
 //! CONSUMED BY: app frame; action policy stays shared with the command palette.
@@ -35,6 +35,7 @@ impl App {
     /// file is doing at the other end. The window's own title bar already says
     /// which file is open, so it isn't said again here.
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
+        self.poll_image_import();
         let frame = Frame::NONE
             .fill(SURFACE)
             .inner_margin(Margin::symmetric(8, 1));
@@ -45,6 +46,8 @@ impl App {
                 self.file_menu(ui);
                 ui.add_space(6.0);
                 self.view_menu(ui);
+                ui.add_space(6.0);
+                menu(ui, "Insert", 180.0, |ui| self.menu_action(ui, Action::InsertImage, false));
                 ui.add_space(6.0);
                 self.tools_menu(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
