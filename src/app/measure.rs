@@ -9,6 +9,8 @@
 //! measurement is a markup in the session like any other change: it undoes,
 //! counts as unsaved work, and is written as a standard measurement
 //! annotation. Crop mode claims its selection keys before measurement keys.
+//! Explicit count markers paint at the stored centre through the page
+//! transform; their artwork does not change the measured points.
 
 use markup_model::markup::{FillPattern, Geometry, LabelFont, MarkupKind};
 use markup_model::{quantities, Hit, MarkupId, Pt};
@@ -655,6 +657,16 @@ impl App {
         if let Some(settings) = settings {
             settings.apply(&mut markup);
         }
+        // A pre-existing settings file may predate the visibility guard. Check
+        // before creating a layer or recording an undo step, not while painting.
+        if markup.kind == MarkupKind::Count {
+            let marker = markup.style.count_marker.take().unwrap_or_default();
+            if let Err(error) = marker.validate_style(&markup.style) {
+                self.toast(error.to_string());
+                return;
+            }
+            markup.style.count_marker = Some(marker);
+        }
         markup.layer = doc.session.layer_for_new(&preset_layer, preset_colour);
         markup.meta.author = author;
         markup.meta.created_ms = Some(now);
@@ -894,6 +906,12 @@ impl App {
             let geometry = geometry_of(MarkupKind::Area, &points);
             return Some(Preview { page, kind: MarkupKind::Area, split: false, points, geometry });
         }
+        if self.measure_tool == Some(MeasureTool::Count) && self.placing.is_none() {
+            let doc = self.doc.as_ref()?;
+            let (sheet, point) = self.page_rects.keys().find_map(|&sheet| self.pointer_on_page(sheet).map(|p| (sheet, p)))?;
+            let page = doc.sheet_page(sheet)?;
+            return Some(Placing::new(MarkupKind::Count, page, point).preview(None));
+        }
         let placing = self.placing.as_ref()?;
         if self.measure_tool == Some(MeasureTool::Split) {
             let next = self.doc.as_ref().and_then(|doc| doc.first_sheet_showing(placing.page)).and_then(|sheet| {
@@ -958,6 +976,7 @@ pub(super) struct Painting<'a> {
     pub(super) opacity: f32,
     pub(super) width: f32,
     pub(super) dash: &'a [f64],
+    pub(super) count_marker: Option<&'a markup_model::count::CountMarker>,
     /// How the inside of what is being placed is filled, from the tool.
     pub(super) fill: Option<Fill>,
     /// How its quantity is written, from the tool.
@@ -1008,6 +1027,7 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
     let units = scale.map_or(Default::default(), |s| s.display);
     let precision = scale.map_or(Default::default(), |s| s.precision);
     for &(markup, measured) in items {
+        let marker = doc.session.measures().compiled_count_marker(markup.id);
         let colour = to_color32(markup.style.stroke).gamma_multiply(markup.style.opacity);
         let stroke = Stroke::new((markup.style.width as f32 * per_point).max(1.0), colour);
         let dash = &markup.style.dash;
@@ -1040,7 +1060,11 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
         });
         match &markup.geometry {
             // A count is a mark at each thing counted, not a path through them.
-            Geometry::Points { .. } => paint_marks(painter, &points, stroke, dash, per_point),
+            Geometry::Points { pts } => {
+                if !marker.is_some_and(|marker| super::count_marker::paint(painter, pts, marker, markup.style.width, colour, fill.map(|f| f.colour), &at)) {
+                    paint_marks(painter, &points, stroke, dash, per_point);
+                }
+            }
             // A pen stroke: each of its strokes an open path of its own.
             Geometry::Ink { strokes } => {
                 for one in strokes {
@@ -1091,13 +1115,25 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
                     painter.rect_filled(Rect::from_center_size(at(*corner), vec2(8.0, 8.0)), CornerRadius::same(1), ACCENT);
                 }
             }
+        } else if let (true, Some(marker), Geometry::Points { pts }) = (how.active == Some(markup.id), marker, &markup.geometry) {
+            for (i, &centre) in pts.iter().enumerate() {
+                let width = if how.active_vertex == Some((0, i)) { 2.0 } else { 1.0 };
+                let bounds = super::count_marker::screen_bounds(marker, centre, markup.style.width, &at)
+                    .union(Rect::from_center_size(at(centre), vec2(5.0, 5.0))).expand(2.0);
+                painter.rect_stroke(bounds, CornerRadius::same(1), Stroke::new(width, ACCENT), StrokeKind::Outside);
+            }
         } else if how.active == Some(markup.id) && !matches!(markup.geometry, Geometry::Ink { .. }) {
             paint_handles(painter, &markup.geometry, how.active_vertex, closed, &at);
         } else if how.active == Some(markup.id) || how.picked.contains(&markup.id) {
             // Picked out with it: outlined as a drawn markup is. Only the one
             // the page has picked out offers its corners to drag.
-            let area = Rect::from_points(&points).expand(PICK_SLACK);
-            painter.rect_stroke(area, CornerRadius::same(2), Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+            let area = match (marker, &markup.geometry) {
+                (Some(marker), Geometry::Points { pts }) => pts.iter().fold(Rect::NOTHING, |b, &p| {
+                    b.union(super::count_marker::screen_bounds(marker, p, markup.style.width, &at))
+                }),
+                _ => Rect::from_points(&points),
+            };
+            painter.rect_stroke(area.expand(PICK_SLACK), CornerRadius::same(2), Stroke::new(1.5, ACCENT), StrokeKind::Outside);
         }
         let text = match &measured.result {
             Ok(q) => q.text(markup.kind, &units, precision),
@@ -1141,6 +1177,28 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     let placed: Vec<Pos2> = points.iter().map(|&point| at(pdf_pt(point))).collect();
     let colour = to_color32(how.colour).gamma_multiply(how.opacity);
     let stroke = Stroke::new((how.width * per_point).max(1.0), colour);
+    if let Geometry::Points { pts } = geometry {
+        let existing = how.active.and_then(|id| doc.session.measures().get(id))
+            .filter(|m| m.kind == MarkupKind::Count && m.page as usize == page);
+        if let Some(markup) = existing {
+            let colour = to_color32(markup.style.stroke).gamma_multiply(markup.style.opacity * 0.55);
+            let fill = markup.style.fill.map(|rgb| to_color32(rgb).gamma_multiply(markup.style.fill_opacity * 0.55));
+            if !doc.session.measures().compiled_count_marker(markup.id).is_some_and(|marker| {
+                super::count_marker::paint(painter, pts, marker, markup.style.width, colour, fill, &at)
+            }) {
+                paint_marks(painter, &placed, Stroke::new((markup.style.width as f32 * per_point).max(1.0), colour), &markup.style.dash, per_point);
+            }
+        } else {
+            let colour = colour.gamma_multiply(0.55);
+            let fill = how.fill.map(|f| f.colour.gamma_multiply(0.55));
+            if !how.count_marker.and_then(super::count_marker::tool_paths).is_some_and(|marker| {
+                super::count_marker::paint(painter, pts, &marker, f64::from(how.width), colour, fill, &at)
+            }) {
+                paint_marks(painter, &placed, Stroke::new(stroke.width, colour), how.dash, per_point);
+            }
+        }
+        return;
+    }
     // The one being placed changes every frame anyway, so its triangles are
     // worked out here.
     let placing_triangles: Vec<[Pos2; 3]> = if *kind == MarkupKind::Area {
@@ -1148,21 +1206,15 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     } else {
         Vec::new()
     };
-    match *kind {
-        MarkupKind::Count => paint_marks(painter, &placed, stroke, how.dash, per_point),
-        _ => {
-            let closed = *kind == MarkupKind::Area;
-            let patterned = line_style::is_dashed(how.dash, per_point);
-            let fill = how.fill.filter(|_| !how.cutting_out);
-            paint_shape(painter, &screen, &placing_triangles, closed, fill, if patterned { Stroke::NONE } else { stroke });
-            if patterned { line_style::paint_dashed(painter, &screen, closed, stroke, how.dash, per_point); }
-            // Ruled while it is being placed as well as once it is down: an
-            // area drawn with a hatch should look hatched as it is drawn.
-            if let (MarkupKind::Area, Some(fill)) = (*kind, fill.filter(|f| f.pattern.is_ruled())) {
-                if !placing_triangles.is_empty() {
-                    paint_pattern(painter, std::slice::from_ref(&screen), fill, per_point);
-                }
-            }
+    let closed = *kind == MarkupKind::Area;
+    let patterned = line_style::is_dashed(how.dash, per_point);
+    let fill = how.fill.filter(|_| !how.cutting_out);
+    paint_shape(painter, &screen, &placing_triangles, closed, fill, if patterned { Stroke::NONE } else { stroke });
+    if patterned { line_style::paint_dashed(painter, &screen, closed, stroke, how.dash, per_point); }
+    // Ruled while it is being placed as well as once it is down.
+    if let (MarkupKind::Area, Some(fill)) = (*kind, fill.filter(|f| f.pattern.is_ruled())) {
+        if !placing_triangles.is_empty() {
+            paint_pattern(painter, std::slice::from_ref(&screen), fill, per_point);
         }
     }
     if *kind == MarkupKind::Angle {
@@ -1235,7 +1287,7 @@ fn arrow_tip(geometry: &Geometry) -> Option<(Pt, Pt)> {
 
 /// A cross at each place counted, so a mark shows where it was put without
 /// covering what it marks.
-fn paint_marks(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: &[f64], scale: f32) {
+pub(super) fn paint_marks(painter: &egui::Painter, points: &[Pos2], stroke: Stroke, dash: &[f64], scale: f32) {
     let reach = (stroke.width * 2.5).max(5.0);
     for p in points {
         let across = [pos2(p.x - reach, p.y), pos2(p.x + reach, p.y)];

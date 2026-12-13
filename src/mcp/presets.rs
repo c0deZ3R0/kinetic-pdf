@@ -59,7 +59,7 @@ fn tool<T: JsonSchema>(name: &'static str, description: &'static str) -> Tool {
 
 pub(super) fn tools() -> [Tool; 4] {
     [
-        tool::<control::workspace::SavePreset>(SAVE, "Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. Returns its preset reference, placement capability, and an example next call."),
+        tool::<control::workspace::SavePreset>(SAVE, "Create a reusable Kinetic tool (or update with replace:true). Does not select it or draw. For measure.count, settings.style.count_marker accepts size_pt and symbol (kind plus, x, circle, square, triangle, diamond, or svg with inline svg text); settings.style.width controls stroke boldness independently. SVG and style are validated and saved in this one call. Returns its preset reference, placement capability, and an example next call."),
         tool::<Select>(SELECT, "Select a saved preset for the human to draw with. Does not place a mark. Do not call this before preview_markup."),
         tool::<Preview>(PREVIEW, "Preview one markup using a saved preset or built-in tool, without selecting it or changing the PDF. Replaces any previous preview. For many shapes use kinetic_markups place."),
         tool::<Commit>(COMMIT, "Apply the preview as one undoable edit. Pass its preview_id and target unchanged. Does not save the PDF."),
@@ -138,6 +138,38 @@ fn reply_of(name: &str, response: control::Response) -> Result<Value, Error> {
         (COMMIT, Some(Data::Markups(Reply::Placed { ids, names, .. }))) => json!({"committed": true, "names": names, "ids": ids, "target": target}),
         _ => return Err(Error::new(ErrorCode::Failed, "Unexpected preset operation response")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_count_svg_routes_to_one_workspace_save_without_a_document_target() {
+        let svg = r#"<svg viewBox="0 0 10 10"><path d="M0 0 L10 10" stroke="black" fill="none"/></svg>"#;
+        let args = json!({"name": "Valve", "kind": "measure.count", "settings": {"style": {
+            "width": 1.5, "count_marker": {"size_pt": 12, "symbol": {"kind": "svg", "svg": svg}}
+        }}});
+        let (command, target) = command_of(SAVE, args.clone()).unwrap();
+        assert!(target.is_none());
+        let Command::Workspace { request: Workspace::SavePreset(spec) } = command else { panic!("save must not select or place") };
+        assert_eq!(spec.name, "Valve");
+        assert_eq!(spec.kind, "measure.count");
+        assert_eq!(spec.settings.unwrap(), args["settings"]);
+        let reply = saved_reply(PresetRef { name: "Valve".into(), group: String::new() }, "measure.count".into(), true, None, 1);
+        assert_eq!(reply["example_next_call"]["name"], PREVIEW);
+    }
+
+    #[test]
+    fn save_preset_discovery_describes_inline_count_artwork() {
+        let mut tools = tools();
+        super::super::settings_schema::apply(&mut tools);
+        let schema = serde_json::to_value(&tools[0].input_schema).unwrap();
+        let encoded = schema.to_string();
+        for name in ["count_marker", "size_pt", "symbol", "svg", "diamond"] {
+            assert!(encoded.contains(name), "save preset schema omits {name}");
+        }
+    }
 }
 
 impl Handler {

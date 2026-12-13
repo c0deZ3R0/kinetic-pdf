@@ -518,9 +518,12 @@ impl App {
         // The group frame replaces member outlines and never enables member
         // edit handles, including for text boxes and clips.
         let individual = self.active_measure.filter(|id| picked_measures.contains(id) && !self.is_grouped_markup(*id));
+        // The reshape frame replaces both the individual marker handles and
+        // the picked outline. Keep the outline if the centres coincide.
+        let whole_count = self.whole_count();
         let painting = measure::Painting {
-            active: individual,
-            picked: &picked_measures,
+            active: individual.filter(|id| Some(*id) != whole_count),
+            picked: if whole_count.is_some() && selection.is_some() { &[] } else { &picked_measures },
             cutting_out: self.measure_tool == Some(MeasureTool::Cutout),
             active_vertex: self.active_vertex,
             placing: preview.as_ref(),
@@ -528,6 +531,7 @@ impl App {
             opacity: held.as_ref().map_or(1.0, |s| s.style.opacity),
             width: held.as_ref().map_or(self.markup_width, |s| s.style.width as f32),
             dash: held.as_ref().map_or(&[][..], |s| s.style.dash.as_slice()),
+            count_marker: held.as_ref().and_then(|s| s.style.count_marker.as_ref()),
             label: measure::Label {
                 colour: to_color32(held.as_ref().map_or(self.markup_color, |s| s.style.label_colour.unwrap_or(s.style.stroke))),
                 font: held.as_ref().map_or_else(Default::default, |s| s.style.label_font),
@@ -1459,6 +1463,7 @@ impl App {
                                     if picked::editable_group(&doc.session, id).is_some() { CursorIcon::Move } else { CursorIcon::Default }
                                 }
                             SelectHit::Tip(_) => CursorIcon::Grab,
+                            SelectHit::Measure(id, _) if whole_count == Some(id) => CursorIcon::Move,
                             SelectHit::Measure(id, hit) => {
                                 let clip = doc.session.measures().get(id).is_some_and(|m| matches!(m.kind, markup_model::MarkupKind::Clip | markup_model::MarkupKind::Text | markup_model::MarkupKind::Box | markup_model::MarkupKind::Ellipse | markup_model::MarkupKind::Pen));
                                 match hit {
@@ -1577,7 +1582,19 @@ impl App {
         // borrow: image actions depend on both the session and window state.
         if let Some(doc) = self.doc.as_ref() {
             for (response, target) in context_menus {
-                let items = target.items_for(self);
+                let mut items = target.items_for(self);
+            if let context::Target::Measurement(id) = target {
+                let count = picked::editable_count_len(&doc.session, id);
+                if count > 1 {
+                    items.insert(0, context::Item { label: "Select all count items", action: context::Action::SelectAllCountItems(id), apart: false });
+                }
+                if count > 0 {
+                    items.insert(0, context::Item { label: "Continue count", action: context::Action::ContinueCount(id), apart: false });
+                }
+            }
+            if super::count_from_markup::can_create(&doc.session, target, context_pick.as_deref().unwrap_or(&picked)) {
+                items.insert(0, context::Item { label: "Create a count tool…", action: context::Action::CreateCountTool(target), apart: false });
+            }
                 if items.is_empty() { continue; }
                 response.context_menu(|ui| {
                     ui.set_min_width(190.0);
@@ -1756,6 +1773,7 @@ impl App {
                 let edit = (double_clicked && !ctrl && self.handle_at(sheet, pos).is_none()).then(|| self.select_at(sheet, pos)).flatten();
                 match edit {
                     Some(SelectHit::Measure(id, _)) if !self.is_grouped_markup(id) && self.text_box_at(sheet, pos) == Some(id) => self.edit_text(id),
+                    Some(SelectHit::Measure(id, _)) if self.doc.as_ref().is_some_and(|doc| picked::can_select_count(&doc.session, id)) => self.select_all_count_items(id),
                     Some(SelectHit::Measure(id, hit)) if focused && !matches!(hit, markup_model::Hit::Vertex { .. }) && self.can_crop(id) => {
                         self.current_page = sheet;
                         self.start_crop(id);

@@ -1,7 +1,8 @@
 //! Markup preview - one checked placement shown as a guide, then committed or dropped.
 //!
 //! A preview runs the same placement core as bulk `place`, keeps the result and
-//! paints an amber guide over the sheet without editing the document. Commit
+//! paints an amber guide over the sheet without editing the document. Explicit
+//! count markers use the shared marker geometry at their configured size. Commit
 //! applies exactly what was previewed, as one undo step, only while the document
 //! target and active layer are unchanged since the preview.
 //!
@@ -104,6 +105,17 @@ impl App {
         for quad in &draft.planned.quads {
             let band = Rect::from_two_pos(at([quad.left, quad.bottom]), at([quad.right, quad.top]));
             painter.rect_stroke(band, 0.0, stroke, egui::StrokeKind::Middle);
+        }
+        if draft.preview.kind == "measure.count" {
+            let style = &draft.planned.settings.style;
+            if let Some(marker) = style.count_marker.as_ref().and_then(crate::app::count_marker::tool_paths) {
+                let centres: Vec<_> = draft.planned.points.iter().map(|&[x, y]| markup_model::Pt::new(f64::from(x), f64::from(y))).collect();
+                let at_pdf = |p: markup_model::Pt| at([p.x as f32, p.y as f32]);
+                let fill = style.fill.map(|_| stroke.color.gamma_multiply(style.fill_opacity));
+                if crate::app::count_marker::paint(&painter, &centres, &marker, style.width, stroke.color, fill, &at_pdf) {
+                    return;
+                }
+            }
         }
         let points: Vec<Pos2> = draft.planned.points.iter().copied().map(at).collect();
         paint_guide(&painter, &draft.preview.kind, points, stroke);

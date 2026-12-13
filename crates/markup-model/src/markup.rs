@@ -667,6 +667,9 @@ pub enum WidthUnit {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
+    /// Explicit count artwork. Absent means the historical count appearance.
+    #[serde(default)]
+    pub count_marker: Option<crate::count::CountMarker>,
     pub stroke: Rgb,
     pub fill: Option<Rgb>,
     /// 0..1, the line's own, as /CA.
@@ -735,6 +738,7 @@ impl LabelFont {
 impl Default for Style {
     fn default() -> Self {
         Style {
+            count_marker: None,
             stroke: [0.86, 0.15, 0.15],
             fill: None,
             opacity: 1.0,

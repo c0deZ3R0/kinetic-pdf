@@ -184,6 +184,121 @@ fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
 }
 
 #[test]
+fn continue_count_resumes_one_existing_marker_and_undo_removes_only_the_addition() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 1.0;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+    let first = Pt::new(120.0, 680.0);
+    let mut count = Markup::new(0, MarkupKind::Count, Geometry::Points { pts: vec![first] });
+    count.style.count_marker = Some(markup_model::count::CountMarker { size_pt: 20.0, symbol: markup_model::count::CountSymbol::Diamond });
+    let id = count.id;
+    doc.session.apply(Command::AddMeasure(Box::new(count)));
+    let original = doc.session.measures().get(id).unwrap().clone();
+    let mut viewer = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..2 { viewer.frame(Modifiers::NONE, []); }
+    viewer.menu_action(viewer.at(first), "Continue count");
+    assert_eq!(viewer.app.active_measure, Some(id));
+    assert_eq!(viewer.session().measures().get(id), Some(&original));
+    let next = Pt::new(250.0, 610.0);
+    viewer.click(viewer.at(next), PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(viewer.session().measures().len(), 1);
+    let updated = viewer.session().measures().get(id).unwrap();
+    assert_eq!(updated.style, original.style);
+    assert!(matches!(&updated.geometry, Geometry::Points { pts } if pts.len() == 2 && pts[0] == first && pts[1].dist(next) < 0.01));
+    viewer.key(Key::Z);
+    assert_eq!(viewer.session().measures().get(id).unwrap().geometry, original.geometry);
+    viewer.chord(Modifiers::NONE, Key::Escape);
+    viewer.click(viewer.at(next), PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(viewer.session().measures().len(), 2, "after Escape a new count starts");
+}
+
+#[test]
+fn select_all_count_items_moves_only_that_count_then_returns_to_individual_drags() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 1.0;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+    let original = [Pt::new(120.0, 680.0), Pt::new(240.0, 620.0), Pt::new(300.0, 680.0)];
+    let mut count = Markup::new(0, MarkupKind::Count, Geometry::Points { pts: original.to_vec() });
+    count.style.count_marker = Some(Default::default());
+    let id = count.id;
+    let other = Markup::new(0, MarkupKind::Count, Geometry::Points { pts: vec![Pt::new(160.0, 650.0)] });
+    let other_id = other.id;
+    doc.session.apply(Command::AddMeasure(Box::new(count)));
+    doc.session.apply(Command::AddMeasure(Box::new(other)));
+    let mut viewer = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..2 { viewer.frame(Modifiers::NONE, []); }
+    let check = |viewer: &Viewer, expected: [Pt; 3]| {
+        let m = viewer.session().measures().get(id).unwrap();
+        assert!(m.group_id.is_none());
+        let Geometry::Points { pts } = &m.geometry else { panic!() };
+        assert_eq!(pts.len(), 3);
+        for (&actual, wanted) in pts.iter().zip(expected) { assert!(actual.dist(wanted) < 0.01, "{actual:?} vs {wanted:?}"); }
+        assert_eq!(viewer.session().measures().get(other_id).unwrap().geometry, Geometry::Points { pts: vec![Pt::new(160.0, 650.0)] });
+    };
+    viewer.click(viewer.at(original[0]), PointerButton::Primary, Modifiers::NONE);
+    assert!(viewer.app.selection().is_none(), "individual count items have no reshape frame");
+    viewer.menu_action(viewer.at(original[0]), "Select all count items");
+    assert_eq!(viewer.app.whole_count(), Some(id));
+    assert!(!viewer.app.selection().unwrap().turning);
+    let handle = super::reshape::Handle::Corner(0);
+    viewer.click(viewer.handle(handle), PointerButton::Primary, Modifiers::NONE);
+    assert!(viewer.app.selection().unwrap().turning, "click a handle to switch to rotation");
+    viewer.click(viewer.handle(handle), PointerButton::Primary, Modifiers::NONE);
+    assert!(!viewer.app.selection().unwrap().turning);
+    let delta = Pt::new(40.0, -30.0);
+    let moved = original.map(|p| p + delta);
+    viewer.drag(viewer.at(original[2]), viewer.at(moved[2]));
+    check(&viewer, moved);
+    viewer.key(Key::Z);
+    check(&viewer, original);
+    viewer.key(Key::Y);
+    check(&viewer, moved);
+    viewer.click(viewer.at(moved[1]), PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(viewer.app.whole_count(), None);
+    assert!(viewer.app.selection().is_none(), "returning to individual movement hides the frame");
+    viewer.drag(viewer.at(moved[1]), viewer.at(moved[1] + delta));
+    check(&viewer, [moved[0], moved[1] + delta, moved[2]]);
+    // Let the earlier click sequence expire before starting a double-click.
+    for _ in 0..40 { viewer.frame(Modifiers::NONE, []); }
+    for _ in 0..2 { viewer.click(viewer.at(moved[2]), PointerButton::Primary, Modifiers::NONE); }
+    assert_eq!(viewer.app.whole_count(), Some(id), "double-click selects all marks again");
+    assert!(viewer.app.selection().is_some());
+    viewer.click(viewer.at(Pt::new(400.0, 500.0)), PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(viewer.app.whole_count(), None);
+}
+
+#[test]
+fn a_group_context_menu_opens_a_count_tool_draft_without_editing_the_group() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 1.0;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+    let ids = [680.0, 630.0].map(|y| {
+        let m = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(100.0, y), b: Pt::new(220.0, y) });
+        let id = m.id;
+        doc.session.apply(Command::AddMeasure(Box::new(m)));
+        id
+    });
+    doc.session.apply(doc.session.group_command(&ids).unwrap());
+    let before = ids.map(|id| doc.session.measures().get(id).unwrap().clone());
+    let saved = app.tools.saved_count();
+    let mut viewer = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..2 { viewer.frame(Modifiers::NONE, []); }
+    viewer.menu_action(viewer.at(Pt::new(160.0, 680.0)), "Create a count tool…");
+    assert!(viewer.app.tool_creator.is_some());
+    assert_eq!(viewer.app.tools.saved_count(), saved, "opening the creator does not save a preset");
+    assert_eq!(viewer.session().measures().len(), 2);
+    for m in before { assert_eq!(viewer.session().measures().get(m.id), Some(&m)); }
+    assert!(viewer.app.doc.as_mut().unwrap().session.undo());
+    assert!(viewer.session().group_members(ids[0]).is_empty(), "undo still reverses grouping, not opening a tool draft");
+}
+
+#[test]
 fn named_takeoff_rotates_resizes_and_reopens_as_one_quantity_row() {
     use super::reshape::Handle;
     use markup_model::{Rect as PdfRect, Scale, ScaleId, ScaleStore};

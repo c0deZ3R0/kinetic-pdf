@@ -1,10 +1,16 @@
 //! Dock pane bodies and settings for held tools, selections and saved tools.
 //!
+//! Count tools and selections share symbol/interior controls and bounded SVG import.
+//!
 //! PATH: src/app/tool_panel.rs
 //! CONSUMED BY: dock view, toolbar and palette. The signature pane is usable
 //! without a PDF and on read-only documents; ordinary pane bodies remain gated.
 
-use markup_model::markup::{FillPattern, LabelFont, WidthUnit};
+use std::io::Read;
+use std::path::Path;
+
+use markup_model::count::{CountFillRole, CountMarker, CountSymbol, MAX_SIZE_PT, MAX_SVG_BYTES, MIN_SIZE_PT};
+use markup_model::markup::{FillPattern, LabelFont, Style, WidthUnit};
 use markup_model::RunFormat;
 use markup_model::units::{format_length, LengthUnit, Precision};
 
@@ -224,6 +230,7 @@ impl App {
         // goes through one place whichever setting moved, and whether it is a
         // tool being set up or a measurement being changed.
         let mut mixed = Mixed::default();
+        let mut selected_count_fill = CountFillMode::None;
         let before = match subject {
             Subject::Tool(key) => self.tools.settings(key),
             Subject::Measurement { id, .. } => match self.doc.as_ref().and_then(|d| d.session.measures().get(id)) {
@@ -242,6 +249,9 @@ impl App {
                 let each: Vec<ToolSettings> = self.picked_rows().into_iter().filter_map(|id| self.row_settings(id)).map(as_shown).collect();
                 let Some(first) = each.first() else { return };
                 mixed = Mixed::of(&each);
+                if key == ToolKey::Measure(MeasureTool::Count) {
+                    selected_count_fill = each.iter().map(|s| count_fill_mode(&s.style)).max().unwrap_or_default();
+                }
                 // A box can't be typed in with two things in it: one that
                 // differs starts empty, and is left alone unless something is
                 // typed there.
@@ -271,6 +281,8 @@ impl App {
         // The filled track makes each slider's value easy to scan.
         ui.style_mut().visuals.slider_trailing_fill = true;
 
+        let count = key == ToolKey::Measure(MeasureTool::Count);
+        let count_edits = if count { count_rows(ui, &mut s.style, mixed.count_marker) } else { CountEdits::default() };
         // A text box is its words first, then the box round them.
         let dash_chosen;
         let mut fill_chosen = false;
@@ -334,14 +346,22 @@ impl App {
             // ruled over it, and the line round it.
             details_section(ui, "Line");
             colour_row(ui, "Colour", &mut s.style.stroke, mixed.stroke);
-            // In pixels on screen, so a line stays the thickness it was set to
-            // however far the drawing is zoomed. See `WidthUnit`.
-            s.style.width_unit = WidthUnit::ScreenPixels;
-            slider_row(ui, "Thickness", &mut s.style.width, 0.5..=12.0, "px", mixed.width);
+            let explicit_count = count && (s.style.count_marker.is_some() || mixed.count_marker);
+            stroke_width_row(ui, &mut s.style, explicit_count, mixed.width);
             opacity_row(ui, "Opacity", &mut s.style.opacity, mixed.opacity);
-            dash_chosen = line_type_row(ui, &mut s.style.dash, mixed.dash);
+            dash_chosen = !explicit_count && line_type_row(ui, &mut s.style.dash, mixed.dash);
 
-            if key.fills() {
+            if count {
+                let own_fill = count_fill_mode(&s.style);
+                let mode = if count_edits.symbol.is_some() { own_fill } else { own_fill.max(selected_count_fill) };
+                fill_chosen = count_fill_rows(ui, &mut s.style, mode, &mixed);
+                if !matches!(subject, Subject::Many(_)) && s.style != before.style {
+                    if let Err(error) = validate_count_style(&s.style) {
+                        self.toast(error);
+                        return;
+                    }
+                }
+            } else if key.fills() {
                 details_section(ui, "Fill");
                 fill_chosen = fill_rows(ui, &mut s, &mixed);
             }
@@ -452,7 +472,9 @@ impl App {
                 {
                     self.tools.set(key, s.clone());
                 }
-                if s != before {
+                if count_edits.changed() {
+                    self.apply_count_edits(&[RowId::Measure(id)], &before, &s, &count_edits, fill_chosen);
+                } else if s != before {
                     self.change_measurement(id, &s);
                 }
             }
@@ -489,7 +511,9 @@ impl App {
                     let those = if saved == 1 { "One of these is".to_owned() } else { format!("{saved} of these are") };
                     ui.label(RichText::new(format!("{those} already saved into the file, so can't be changed here.")).size(11.5).color(SUBTLE));
                 }
-                if mixed.fill && fill_chosen {
+                if count && (count_edits.changed() || fill_chosen || s.style.fill_opacity != before.style.fill_opacity || s.style.opacity != before.style.opacity || s.style.width != before.style.width) {
+                    self.apply_count_edits(&picked, &before, &s, &count_edits, fill_chosen);
+                } else if mixed.fill && fill_chosen {
                     self.change_each(&picked, |own| {
                         own.carry(&before, &s);
                         if s.style.width != before.style.width {
@@ -504,6 +528,40 @@ impl App {
                 }
             }
         }
+    }
+
+    /// A symbol edit keeps each selected count's size, and vice versa. Remove
+    /// unknown future marker metadata only when the symbol was edited deliberately.
+    fn apply_count_edits(&mut self, rows: &[RowId], before: &ToolSettings, after: &ToolSettings, edits: &CountEdits, fill_chosen: bool) {
+        let mut other = after.clone();
+        other.style.count_marker.clone_from(&before.style.count_marker);
+        other.style.fill = before.style.fill;
+        other.style.fill_opacity = before.style.fill_opacity;
+        let mut changes = Vec::new();
+        for &row in rows {
+            let RowId::Measure(id) = row else { continue };
+            let Some(original) = self.row_settings(row) else { continue };
+            let mut own = original.clone();
+            own.carry(before, &other);
+            if after.style.width != before.style.width { own.style.width_unit = after.style.width_unit; }
+            edits.apply(&mut own.style);
+            if count_fill_mode(&own.style) != CountFillMode::None {
+                if fill_chosen { own.style.fill = after.style.fill; }
+                if after.style.fill_opacity != before.style.fill_opacity { own.style.fill_opacity = after.style.fill_opacity; }
+            }
+            if own == original { continue; }
+            if own.style != original.style {
+                if let Err(error) = validate_count_style(&own.style) {
+                    self.toast(format!("No counts changed: {error}"));
+                    return;
+                }
+            }
+            if let Some(crate::session::Command::ChangeMeasure(mut markup)) = self.remeasured(id, &own) {
+                if edits.changed() { markup.extras.raw_kpdf.remove(b"CountMarker".as_slice()); }
+                changes.push(crate::session::Command::ChangeMeasure(markup));
+            }
+        }
+        self.apply_change(crate::session::Command::Batch(changes));
     }
 
     /// Puts changed settings on a markup already drawn, as one undoable step.
@@ -595,7 +653,9 @@ fn mixed_mark(ui: &mut Ui) {
 /// so that showing them isn't itself a change -- which would give every label
 /// that follows its own line the colour of the first one's line.
 fn as_shown(mut s: ToolSettings) -> ToolSettings {
-    s.style.width_unit = WidthUnit::ScreenPixels;
+    if s.style.count_marker.is_none() {
+        s.style.width_unit = WidthUnit::ScreenPixels;
+    }
     s.style.label_colour = Some(s.style.label_colour.unwrap_or(s.style.stroke));
     s.style.pattern_colour = Some(s.style.pattern_colour.unwrap_or(s.style.stroke));
     s
@@ -681,6 +741,10 @@ fn paint_no_fill(painter: &egui::Painter, rect: Rect) {
 }
 
 fn fill_colour_row(ui: &mut Ui, fill: &mut Option<Rgb>, fallback: Rgb, mixed: bool) -> egui::Response {
+    fill_colour_choice(ui, fill, fallback, mixed, "No fill")
+}
+
+fn fill_colour_choice(ui: &mut Ui, fill: &mut Option<Rgb>, fallback: Rgb, mixed: bool, default: &str) -> egui::Response {
     row(ui, "Colour", |ui| {
         let (rect, mut response) = ui.allocate_exact_size(ui.spacing().interact_size, Sense::click());
         let mut chosen = false;
@@ -696,7 +760,7 @@ fn fill_colour_row(ui: &mut Ui, fill: &mut Option<Rgb>, fallback: Rgb, mixed: bo
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Fill colour"));
         let label = match *fill {
             _ if mixed => "Mixed".to_owned(),
-            None => "No fill".to_owned(),
+            None => default.to_owned(),
             Some(rgb) => {
                 let colour = to_color32(rgb);
                 format!("#{:02X}{:02X}{:02X}", colour.r(), colour.g(), colour.b())
@@ -713,7 +777,7 @@ fn fill_colour_row(ui: &mut Ui, fill: &mut Option<Rgb>, fallback: Rgb, mixed: bo
                 chosen = true;
             }
             ui.separator();
-            let none = ui.add_sized([275.0, 28.0], egui::Button::new("No fill").selected(fill.is_none() && !mixed));
+            let none = ui.add_sized([275.0, 28.0], egui::Button::new(default).selected(fill.is_none() && !mixed));
             paint_no_fill(ui.painter(), Rect::from_center_size(pos2(none.rect.left() + 15.0, none.rect.center().y), vec2(18.0, 18.0)));
             if none.clicked() {
                 *fill = None;
@@ -722,7 +786,7 @@ fn fill_colour_row(ui: &mut Ui, fill: &mut Option<Rgb>, fallback: Rgb, mixed: bo
             }
         });
         if chosen { response.mark_changed(); }
-        response.on_hover_text("Choose a fill colour or No fill")
+        response.on_hover_text(format!("Choose a fill colour or {default}"))
     })
 }
 
@@ -737,6 +801,173 @@ fn slider_row(ui: &mut Ui, name: &str, value: &mut f64, range: std::ops::RangeIn
             mixed_mark(ui);
         }
     });
+}
+
+fn stroke_width_row(ui: &mut Ui, style: &mut Style, explicit_count: bool, mixed: bool) {
+    if explicit_count {
+        let before = style.width;
+        row(ui, "Stroke", |ui| {
+            ui.add(egui::DragValue::new(&mut style.width).range(0.0..=12.0)
+                .clamp_existing_to_range(false).speed(0.1).suffix(" pt"));
+            if mixed { mixed_mark(ui); }
+        });
+        if style.width != before {
+            match validate_count_style(style) {
+                Ok(()) => {
+                    style.width_unit = WidthUnit::Points;
+                    ui.data_mut(|d| d.remove::<String>(count_error_id(ui)));
+                }
+                Err(error) => {
+                    style.width = before;
+                    ui.data_mut(|d| d.insert_temp(count_error_id(ui), error));
+                }
+            }
+        }
+        ui.label(RichText::new("Stroke thickness does not resize the symbol or its fills.").size(11.5).color(SUBTLE));
+    } else {
+        style.width_unit = WidthUnit::ScreenPixels;
+        slider_row(ui, "Thickness", &mut style.width, 0.5..=12.0, "px", mixed);
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum CountFillMode {
+    #[default]
+    None,
+    Optional,
+    SvgFallback,
+}
+
+fn count_fill_mode(style: &Style) -> CountFillMode {
+    let Some(marker) = &style.count_marker else { return CountFillMode::None };
+    if marker.symbol.nominally_closed() { return CountFillMode::Optional; }
+    if !matches!(marker.symbol, CountSymbol::Svg { .. }) { return CountFillMode::None; }
+    let Some(art) = super::count_marker::tool_paths(marker) else { return CountFillMode::None };
+    if art.paths.iter().any(|p| p.fill.is_some() && p.fill_role == CountFillRole::Fallback) {
+        CountFillMode::SvgFallback
+    } else if art.has_fill() {
+        CountFillMode::Optional
+    } else {
+        CountFillMode::None
+    }
+}
+
+fn count_fill_rows(ui: &mut Ui, style: &mut Style, mode: CountFillMode, mixed: &Mixed) -> bool {
+    if mode == CountFillMode::None { return false; }
+    details_section(ui, "Fill");
+    let default = if mode == CountFillMode::SvgFallback { "No override" } else { "No fill" };
+    let chosen = fill_colour_choice(ui, &mut style.fill, style.stroke, mixed.fill, default).changed();
+    opacity_row(ui, "Opacity", &mut style.fill_opacity, mixed.fill_opacity);
+    if mode == CountFillMode::SvgFallback {
+        ui.label(RichText::new("Without an override, imported SVG fills use the stroke colour and opacity.").size(11.5).color(SUBTLE));
+    }
+    chosen
+}
+
+#[derive(Default)]
+struct CountEdits {
+    symbol: Option<CountSymbol>,
+    size_pt: Option<f64>,
+}
+
+impl CountEdits {
+    fn changed(&self) -> bool { self.symbol.is_some() || self.size_pt.is_some() }
+
+    fn apply(&self, style: &mut Style) {
+        if let Some(symbol) = &self.symbol {
+            if style.count_marker.is_none() { style.width_unit = WidthUnit::Points; }
+            style.count_marker.get_or_insert_with(CountMarker::default).symbol = symbol.clone();
+        }
+        if let Some(size) = self.size_pt {
+            style.count_marker.get_or_insert_with(CountMarker::default).size_pt = size;
+        }
+    }
+}
+
+fn count_error_id(ui: &Ui) -> Id { ui.scope_id().with("count-svg-error") }
+
+fn validate_count_style(style: &Style) -> Result<(), String> {
+    style.count_marker.as_ref().map_or(Ok(()), |marker| marker.validate_style(style).map_err(|e| e.to_string()))
+}
+
+fn validate_count_marker(marker: &CountMarker, width: f64) -> Result<(), String> {
+    marker.validate_for_width(width).map_err(|e| e.to_string())
+}
+
+fn count_rows(ui: &mut Ui, style: &mut Style, mixed: bool) -> CountEdits {
+    let mut edit = CountEdits::default();
+    let builtins = [
+        ("Plus", CountSymbol::Plus), ("X", CountSymbol::X), ("Circle", CountSymbol::Circle),
+        ("Square", CountSymbol::Square), ("Triangle", CountSymbol::Triangle), ("Diamond", CountSymbol::Diamond),
+    ];
+    let current = style.count_marker.as_ref().map(|m| &m.symbol);
+    let shown = if mixed { "Mixed" } else if let Some(symbol) = current {
+        builtins.iter().find(|(_, s)| s == symbol).map_or("Imported SVG", |(label, _)| *label)
+    } else { "Legacy cross" };
+    details_section(ui, "Count symbol");
+    row(ui, "Symbol", |ui| {
+        egui::ComboBox::from_id_salt("count-symbol").selected_text(shown).width(ui.available_width()).show_ui(ui, |ui| {
+            for (label, symbol) in builtins {
+                if ui.selectable_label(!mixed && current == Some(&symbol), label).clicked() {
+                    edit.symbol = Some(symbol);
+                }
+            }
+        });
+    });
+    let error_id = count_error_id(ui);
+    if edit.symbol.is_some() { ui.data_mut(|d| d.remove::<String>(error_id)); }
+    if styled_button(ui, "Import SVG…", Tone::Secondary, false)
+        .on_hover_text("Use a self-contained monochrome vector drawing. External resources and active SVG are not allowed.").clicked()
+    {
+        if let Some(path) = rfd::FileDialog::new().set_title("Import count symbol").add_filter("SVG", &["svg"]).pick_file() {
+            let size = style.count_marker.as_ref().map_or_else(|| CountMarker::default().size_pt, |m| m.size_pt);
+            match import_count_svg(&path, size, style.width) {
+                Ok(symbol) => {
+                    edit.symbol = Some(symbol);
+                    ui.data_mut(|d| d.remove::<String>(error_id));
+                }
+                Err(error) => { ui.data_mut(|d| d.insert_temp(error_id, error)); }
+            }
+        }
+    }
+    let before = (style.count_marker.clone(), style.width_unit);
+    edit.apply(style);
+    if let Some(marker) = &mut style.count_marker {
+        row(ui, "Size", |ui| {
+            let response = ui.add(egui::DragValue::new(&mut marker.size_pt)
+                .range(MIN_SIZE_PT..=MAX_SIZE_PT).clamp_existing_to_range(false).speed(0.1).suffix(" pt"))
+                .on_hover_text("Largest symbol dimension on the page, excluding stroke thickness.");
+            if response.changed() { edit.size_pt = Some(marker.size_pt); }
+            if mixed { mixed_mark(ui); }
+        });
+    }
+    if edit.changed() {
+        match validate_count_style(style) {
+            Ok(()) => ui.data_mut(|d| d.remove::<String>(error_id)),
+            Err(error) => {
+                (style.count_marker, style.width_unit) = before;
+                edit = CountEdits::default();
+                ui.data_mut(|d| d.insert_temp(error_id, error));
+            }
+        }
+    }
+    if let Some(error) = ui.data(|d| d.get_temp::<String>(error_id)) {
+        ui.label(RichText::new(error).size(11.5).color(egui::Color32::LIGHT_RED));
+    }
+    edit
+}
+
+fn import_count_svg(path: &Path, size_pt: f64, width: f64) -> Result<CountSymbol, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path).and_then(|file| file.take(MAX_SVG_BYTES as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| format!("Couldn't read SVG: {e}. Choose a readable local file."))?;
+    if bytes.len() > MAX_SVG_BYTES {
+        return Err(format!("SVG exceeds the {} KiB limit. Simplify the drawing and export it again.", MAX_SVG_BYTES / 1024));
+    }
+    let svg = String::from_utf8(bytes).map_err(|_| "The file isn't UTF-8. Re-export it as plain UTF-8 SVG.".to_owned())?;
+    let marker = CountMarker { size_pt, symbol: CountSymbol::Svg { svg } };
+    validate_count_marker(&marker, width).map_err(|e| format!("Can't import this SVG: {e} Export a simple, self-contained SVG using paths or shapes."))?;
+    Ok(marker.symbol)
 }
 
 /// Shown as a percentage, which reads better than a hundredth of a unit.
@@ -862,6 +1093,10 @@ fn tool_preview(ui: &mut Ui, settings: &ToolSettings, size: f32) {
 
 pub(super) fn paint_tool_preview(painter: &egui::Painter, rect: Rect, settings: &ToolSettings) {
     let style = &settings.style;
+    if style.count_marker.is_some() {
+        paint_count_sample(painter, &[rect.center()], style, rect.width() - 2.0);
+        return;
+    }
     if let Some(fill) = style.fill {
         painter.rect_filled(rect, CornerRadius::same(3), to_color32(fill).gamma_multiply(style.fill_opacity));
         if style.pattern.is_ruled() {
@@ -885,6 +1120,21 @@ pub(super) fn paint_tool_preview(painter: &egui::Painter, rect: Rect, settings: 
     if !line_style::paint_dashed(painter, &ring, true, stroke, &style.dash, 1.0) {
         painter.rect_stroke(rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
     }
+}
+
+fn paint_count_sample(painter: &egui::Painter, centres: &[Pos2], style: &Style, available: f32) {
+    let ink = to_color32(style.stroke).gamma_multiply(style.opacity);
+    if let Some(marker) = style.count_marker.as_ref().and_then(super::count_marker::tool_paths) {
+        let bounds = marker.bounds(style.width);
+        let scale = (available / bounds.width().max(bounds.height()) as f32).min(1.0);
+        if scale <= 0.0 { return; }
+        let centres: Vec<_> = centres.iter().map(|p| markup_model::Pt::new(f64::from(p.x / scale), f64::from(-p.y / scale))).collect();
+        let fill = style.fill.map(|rgb| to_color32(rgb).gamma_multiply(style.fill_opacity));
+        if super::count_marker::paint(painter, &centres, &marker, style.width, ink, fill, &|p| pos2(p.x as f32 * scale, -p.y as f32 * scale)) {
+            return;
+        }
+    }
+    measure::paint_marks(painter, centres, Stroke::new((style.width as f32).max(1.0), ink), &style.dash, 1.0);
 }
 
 fn saved_tool_action(ui: &mut Ui, icon: Icon, hint: &str) -> egui::Response {
@@ -956,7 +1206,7 @@ impl ToolCreator {
             group_open: false, kind_open: false, group_search: String::new(), kind_search: String::new(),
             group_selected: 0, kind_selected: 0,
             focus_group_search: false, focus_kind_search: false, focus_new_group: false,
-            key, settings: tool.settings.clone(), depth_text, focus_name: true,
+            key, settings: tool.settings.clone().for_tool(key), depth_text, focus_name: true,
         })
     }
 
@@ -1053,11 +1303,8 @@ fn creator_preview(ui: &mut Ui, key: ToolKey, settings: &ToolSettings, name: &st
                 painter.text(band.center(), Align2::CENTER_CENTER, "Sample text", FontId::proportional(17.0), Color32::BLACK);
             }
             ToolKey::Measure(MeasureTool::Count) => {
-                for (x, y) in [(0.22, 0.35), (0.48, 0.70), (0.77, 0.31)] {
-                    let p = at(x, y);
-                    draw_line(vec![p - vec2(7.0, 7.0), p + vec2(7.0, 7.0)], false);
-                    draw_line(vec![p + vec2(-7.0, 7.0), p + vec2(7.0, -7.0)], false);
-                }
+                let centres = [at(0.22, 0.35), at(0.48, 0.70), at(0.77, 0.31)];
+                paint_count_sample(&painter, &centres, style, (sample.width() * 0.27).min(sample.height() * 0.5));
             }
             ToolKey::Measure(MeasureTool::Radius | MeasureTool::Diameter) => {
                 let center = at(0.50, 0.50);
@@ -1352,14 +1599,19 @@ fn creator_settings(ui: &mut Ui, settings: &mut ToolSettings, key: ToolKey, dept
         colour_row(ui, "Colour", &mut settings.style.stroke, false);
         return;
     }
-    settings.style.width_unit = WidthUnit::ScreenPixels;
+    let count = key == ToolKey::Measure(MeasureTool::Count);
+    if count { count_rows(ui, &mut settings.style, false); }
+    let explicit_count = count && settings.style.count_marker.is_some();
     section(ui, "Line");
     colour_row(ui, "Colour", &mut settings.style.stroke, false);
-    slider_row(ui, "Thickness", &mut settings.style.width, 0.5..=12.0, "px", false);
+    stroke_width_row(ui, &mut settings.style, explicit_count, false);
     opacity_row(ui, "Opacity", &mut settings.style.opacity, false);
-    line_type_row(ui, &mut settings.style.dash, false);
+    if !explicit_count { line_type_row(ui, &mut settings.style.dash, false); }
 
-    if key.fills() {
+    if count {
+        let mode = count_fill_mode(&settings.style);
+        count_fill_rows(ui, &mut settings.style, mode, &Mixed::default());
+    } else if key.fills() {
         details_section(ui, "Fill");
         fill_rows(ui, settings, &Mixed::default());
     }
@@ -1400,7 +1652,7 @@ impl App {
         let mut draft = ToolCreator::new();
         draft.key = key;
         draft.depth_text = settings.depth_m.map_or(String::new(), |m| format_length(m, LengthUnit::Metre, Precision::Decimals(3)));
-        draft.settings = settings;
+        draft.settings = settings.for_tool(key);
         draft.name = name;
         self.tool_creator = Some(draft);
     }
@@ -1408,13 +1660,20 @@ impl App {
     fn open_tool_editor(&mut self, at: usize) {
         self.tool_creator = self.tools.saved_tool(at).and_then(|tool| {
             let key = tool.key()?;
-            let was_active = self.held_tool() == Some(key) && self.tools.settings(key) == tool.settings;
+            let was_active = self.held_tool() == Some(key) && self.tools.settings(key) == tool.settings.clone().for_tool(key);
             ToolCreator::edit(at, tool, was_active)
         });
     }
 
     fn submit_tool(&mut self, mut draft: ToolCreator) {
         if !draft.can_submit(&self.tools) { return; }
+        if draft.key == ToolKey::Measure(MeasureTool::Count) {
+            if let Err(error) = validate_count_style(&draft.settings.style) {
+                self.toast(error);
+                self.tool_creator = Some(draft);
+                return;
+            }
+        }
         let name = draft.name.trim().to_owned();
         let group = draft.group.trim().to_owned();
         draft.settings.depth_m = draft.depth_m().flatten();
@@ -1699,7 +1958,7 @@ impl App {
             let indent = if group.is_empty() { 0.0 } else { 10.0 };
             for (at, tool) in tools {
                 let key = tool.key();
-                let held = key.is_some_and(|key| self.held_tool() == Some(key) && self.tools.settings(key) == tool.settings);
+                let held = key.is_some_and(|key| self.held_tool() == Some(key) && self.tools.settings(key) == tool.settings.clone().for_tool(key));
                 let icon = key.map(|key| self.key_icon(key));
                 let mut hit_cross = false;
                 let mut hit_edit = false;
@@ -1710,7 +1969,11 @@ impl App {
                     if let Some(icon) = icon {
                         icons::paint(ui.painter(), rect, icon, if held { ACCENT_TEXT } else { MUTED });
                     }
-                    tool_preview(ui, &tool.settings, 16.0);
+                    if key == Some(ToolKey::Measure(MeasureTool::Count)) && tool.settings.style.count_marker.is_none() {
+                        tool_preview(ui, &tool.settings.clone().for_tool(ToolKey::Measure(MeasureTool::Count)), 16.0);
+                    } else {
+                        tool_preview(ui, &tool.settings, 16.0);
+                    }
                     ui.label(RichText::new(&tool.name).size(12.5).color(if held { ACCENT_TEXT } else { TEXT }));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cross = styled_button(ui, "\u{00d7}", Tone::Ghost, false).on_hover_text("Forget this tool");
@@ -1850,6 +2113,93 @@ impl App {
 mod tests {
     use super::super::quantities::tests::Table;
     use super::*;
+
+    #[test]
+    fn count_svg_file_import_rejects_active_and_oversized_artwork() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("marker.svg");
+        std::fs::write(&file, r#"<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>"#).unwrap();
+        assert!(matches!(import_count_svg(&file, 10.0, 2.0), Ok(CountSymbol::Svg { .. })));
+        std::fs::write(&file, r#"<svg viewBox="0 0 10 10"><script/><rect width="10" height="10"/></svg>"#).unwrap();
+        let err = import_count_svg(&file, 10.0, 2.0).unwrap_err();
+        assert!(err.contains("script") && err.contains("Export"), "{err}");
+        std::fs::write(&file, vec![b' '; MAX_SVG_BYTES + 1]).unwrap();
+        assert!(import_count_svg(&file, 10.0, 2.0).unwrap_err().contains("64 KiB"));
+    }
+
+    #[test]
+    fn changing_the_count_symbol_keeps_each_marks_size() {
+        let mut style = ToolSettings::new(ToolKey::Measure(MeasureTool::Count)).style;
+        style.count_marker.as_mut().unwrap().size_pt = 25.0;
+        CountEdits { symbol: Some(CountSymbol::Diamond), size_pt: None }.apply(&mut style);
+        assert_eq!(style.count_marker, Some(CountMarker { size_pt: 25.0, symbol: CountSymbol::Diamond }));
+        CountEdits { symbol: None, size_pt: Some(12.0) }.apply(&mut style);
+        assert_eq!(style.count_marker, Some(CountMarker { size_pt: 12.0, symbol: CountSymbol::Diamond }));
+    }
+
+    #[test]
+    fn creating_a_count_tool_from_legacy_settings_defaults_to_an_explicit_plus() {
+        let mut table = Table::named(&[]);
+        table.app.tools = Tools::default();
+        let key = ToolKey::Measure(MeasureTool::Count);
+        let mut legacy = ToolSettings::new(key);
+        legacy.style.count_marker = None;
+        table.app.open_tool_creator_from(key, legacy.clone(), "Old count".to_owned());
+        let draft = table.app.tool_creator.take().unwrap();
+        assert_eq!(draft.settings.style.count_marker, Some(CountMarker::default()));
+        table.app.submit_tool(draft);
+        assert_eq!(table.app.tools.saved_tool(0).unwrap().settings.style.count_marker, Some(CountMarker::default()));
+        assert_eq!(legacy.style.count_marker, None);
+    }
+
+    #[test]
+    fn invisible_count_draft_stays_open_until_a_visible_fill_is_chosen() {
+        let mut table = Table::named(&[]);
+        table.app.tools = Tools::default();
+        let key = ToolKey::Measure(MeasureTool::Count);
+        let mut settings = ToolSettings::new(key);
+        settings.style.width = 0.0;
+        settings.style.count_marker.as_mut().unwrap().symbol = CountSymbol::Circle;
+        table.app.open_tool_creator_from(key, settings, "Targets".into());
+        let draft = table.app.tool_creator.take().unwrap();
+        table.app.submit_tool(draft);
+        assert_eq!(table.app.tools.saved_count(), 0);
+        let mut draft = table.app.tool_creator.take().unwrap();
+        draft.settings.style.fill = Some([0.0, 0.0, 1.0]);
+        draft.settings.style.fill_opacity = 0.5;
+        table.app.submit_tool(draft);
+        assert_eq!(table.app.tools.saved_count(), 1);
+    }
+
+    #[test]
+    fn mixed_count_fill_changes_only_fillable_marks_in_one_undo_step() {
+        let mut table = Table::named(&[]);
+        let mut counts: Vec<_> = [CountSymbol::X, CountSymbol::Square, CountSymbol::Circle].into_iter().enumerate().map(|(i, symbol)| {
+            let geometry = markup_model::Geometry::Points { pts: vec![markup_model::Pt::new(100.0 + i as f64, 300.0)] };
+            let mut m = markup_model::Markup::new(0, markup_model::MarkupKind::Count, geometry);
+            m.style.count_marker = Some(CountMarker { size_pt: 10.0 + i as f64, symbol });
+            m.style.fill_opacity = 0.1 * i as f32;
+            m
+        }).collect();
+        counts[2].style.fill = Some([1.0, 0.0, 0.0]);
+        let rows: Vec<_> = counts.iter().map(|m| RowId::Measure(m.id)).collect();
+        table.app.doc.as_mut().unwrap().session.load_measures(counts.clone());
+        let before = table.app.row_settings(rows[0]).unwrap();
+        let mut after = before.clone();
+        after.style.fill = Some([0.0, 1.0, 0.0]);
+        table.app.apply_count_edits(&rows, &before, &after, &CountEdits::default(), true);
+        let session = &mut table.app.doc.as_mut().unwrap().session;
+        for (i, old) in counts.iter().enumerate() {
+            let m = session.measures().get(old.id).unwrap();
+            assert_eq!(m.style.count_marker, old.style.count_marker);
+            assert_eq!(m.style.fill_opacity, old.style.fill_opacity);
+            assert_eq!(m.style.fill, if i == 0 { None } else { after.style.fill });
+            assert_eq!(m.geometry, old.geometry);
+        }
+        session.undo();
+        for old in counts { assert_eq!(session.measures().get(old.id).unwrap().style, old.style); }
+        assert!(!session.can_undo());
+    }
 
     #[test]
     fn no_fill_keeps_appearance_controls_visible_without_changing_the_style() {

@@ -1,16 +1,18 @@
 //! The /AP /N appearance stream for drawing and measurement markups, so PDF
 //! viewers can display them without interpreting /Vertices or /Measure.
-//! The app draws from the model, never this stream. Quadratic segments in
-//! open paths and closed rings become equivalent PDF cubic Béziers.
+//! Open paths and closed rings publish curves as PDF cubic Béziers, and count
+//! symbols paint their shared vector geometry at each measured centre, with
+//! separate fill and stroke colours and opacity when configured.
 //!
 //! PATH: crates/pdf-io/src/appearance.rs
-//! CONSUMED BY: pdf-io's annotation writer and appearance tests
+//! CONSUMED BY: annotation writer, clip capture, and appearance tests
 
+use markup_model::count::{CompiledCountMarker, CountCap, CountCommand, CountFillRole, CountFillRule, CountJoin};
 use markup_model::markup::{FillPattern, Geometry, Markup, MarkupKind, Style};
 #[cfg(test)]
 use markup_model::LabelFont;
 use markup_model::{Pt, Rect};
-use pdf_content::lopdf::{dictionary, Dictionary, Object};
+use pdf_content::lopdf::{dictionary, Dictionary, Object, Stream};
 
 use crate::values::real;
 
@@ -23,6 +25,9 @@ pub struct Appearance {
     /// is -- where ruling the lines into the content stream would cost
     /// hundreds of them per shape.
     pub patterns: Vec<TilingPattern>,
+    /// Saved annotations can reuse one count marker form at all the centres.
+    /// The public appearance for clip capture uses self-contained path ops.
+    pub(crate) count_form: Option<Stream>,
     /// Where the appearance draws, in user space: the annotation's /Rect and
     /// the form's /BBox.
     pub bbox: Rect,
@@ -111,14 +116,23 @@ fn arrow_axis(geometry: &Geometry) -> Option<(Pt, Pt)> {
 }
 
 pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
+    let marker = crate::count::compile_markup(m);
+    appearance_impl(m, label, marker.as_ref(), false)
+}
+
+pub(crate) fn appearance_for_save(m: &Markup, label: Option<&str>, marker: Option<&CompiledCountMarker>) -> Appearance {
+    appearance_impl(m, label, marker, true)
+}
+
+fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCountMarker>, reuse_count_path: bool) -> Appearance {
     let Style { stroke, fill, opacity, fill_opacity, pattern, pattern_colour, pattern_opacity, width, ref dash, label_size, label_colour, label_font, .. } = m.style;
     // A hatch is a pattern the viewer repeats, not lines written out one by
     // one; see `tiling`.
-    let tile = fill.and_then(|_| tiling(pattern, m.style.pattern_size));
+    let tile = if matches!(&m.geometry, Geometry::Points { .. }) { None } else { fill.and_then(|_| tiling(pattern, m.style.pattern_size)) };
     let mut ops = String::from("q /GS0 gs\n");
     let [r, g, b] = stroke.map(f64::from);
     ops.push_str(&format!("{} {} {} RG {} w 1 J 1 j\n", n(r), n(g), n(b), n(width)));
-    if !dash.is_empty() {
+    if marker.is_none() && !dash.is_empty() {
         let lengths: Vec<String> = dash.iter().map(|&d| n(d)).collect();
         ops.push_str(&format!("[{}] 0 d\n", lengths.join(" ")));
     }
@@ -131,26 +145,51 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
         _ => None,
     };
     let circle = circle.filter(|&(_, r)| r > 0.0).map(|(c, r)| Rect::from_corners(Pt::new(c.x - r, c.y - r), Pt::new(c.x + r, c.y + r)));
-    // A circle closes itself; a count's crosses are strokes.
     let closed = matches!(m.geometry, Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. } | Geometry::Ellipse { .. });
-    shape(&mut ops, m, circle, width);
-    // Three layers, each with its own colour and its own transparency: the
-    // fill, the ruling over it, and the line round it. The path is restated
-    // for each, since painting it consumes it.
-    match (closed, fill) {
-        (true, Some([fr, fg, fb])) => {
-            let (fr, fg, fb) = (n(f64::from(fr)), n(f64::from(fg)), n(f64::from(fb)));
-            ops.push_str(&format!("q /GSfill gs {fr} {fg} {fb} rg f*\nQ\n"));
-            if let Some(t) = &tile {
-                let [pr, pg, pb] = pattern_colour.unwrap_or(stroke).map(f64::from);
-                shape(&mut ops, m, circle, width);
-                ops.push_str(&format!("q /GSpat gs /Pattern cs {} {} {} /{} scn f*\nQ\n", n(pr), n(pg), n(pb), t.name));
+    let mut count_form = None;
+    let marker_bounds = marker.map(|m| m.bounds(width));
+    if let (Some(marker), Some(bounds), Geometry::Points { pts }) = (marker, marker_bounds, &m.geometry) {
+        // Without an override, intrinsic SVG fills retain the stroke ink
+        // and alpha. Optional interiors stay unpainted.
+        let [fr, fg, fb] = fill.unwrap_or(stroke).map(f64::from);
+        ops.push_str(&format!("{} {} {} rg\n", n(fr), n(fg), n(fb)));
+        if !pts.is_empty() {
+            let paint = count_paths(marker, width, fill.is_some());
+            let paint_ops = if reuse_count_path { "/CountMark Do\n" } else { &paint };
+            for at in pts {
+                ops.push_str(&format!("q 1 0 0 1 {} {} cm\n", n(at.x), n(at.y)));
+                ops.push_str(paint_ops);
+                ops.push_str("Q\n");
             }
-            shape(&mut ops, m, circle, width);
-            ops.push_str("S\n");
+            if reuse_count_path {
+                let mut resources = Dictionary::new();
+                if fill.is_some() && marker.has_fill() {
+                    resources.set("ExtGState", dictionary! { "GSfill" => fill_graphics_state(fill_opacity) });
+                }
+                let mut form = Stream::new(form_resources(bounds.expand(1.0), resources), paint.into_bytes());
+                let _ = form.compress();
+                count_form = Some(form);
+            }
         }
-        (true, None) => ops.push_str("s\n"),
-        (false, _) => ops.push_str("S\n"),
+    } else {
+        shape(&mut ops, m, circle, width);
+        // Three layers: fill, ruling, and outline. Painting consumes each
+        // path, so every layer needs to restate it.
+        match (closed, fill) {
+            (true, Some([fr, fg, fb])) => {
+                let (fr, fg, fb) = (n(f64::from(fr)), n(f64::from(fg)), n(f64::from(fb)));
+                ops.push_str(&format!("q /GSfill gs {fr} {fg} {fb} rg f*\nQ\n"));
+                if let Some(t) = &tile {
+                    let [pr, pg, pb] = pattern_colour.unwrap_or(stroke).map(f64::from);
+                    shape(&mut ops, m, circle, width);
+                    ops.push_str(&format!("q /GSpat gs /Pattern cs {} {} {} /{} scn f*\nQ\n", n(pr), n(pg), n(pb), t.name));
+                }
+                shape(&mut ops, m, circle, width);
+                ops.push_str("S\n");
+            }
+            (true, None) => ops.push_str("s\n"),
+            (false, _) => ops.push_str("S\n"),
+        }
     }
     // An arrow's head: two strokes back from the tip, drawn solid whatever the
     // line's dashes.
@@ -171,13 +210,17 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
     let drawn = head.map_or(drawn, |([left, right], _)| drawn.union(Rect::from_corners(left, left)).union(Rect::from_corners(right, right)));
     // The circle reaches past the line that measures it.
     let drawn = circle.map_or(drawn, |c| drawn.union(c));
-    let mut bbox = drawn.expand(width.max(0.0) / 2.0 + 1.0);
+    let mut bbox = match (marker_bounds, &m.geometry) {
+        (Some(bounds), Geometry::Points { pts }) if !pts.is_empty() => Rect { min: drawn.min + bounds.min, max: drawn.max + bounds.max }.expand(1.0),
+        (None, Geometry::Points { .. }) => drawn.expand(legacy_cross_size(width) / 2.0 + width.max(0.0) / 2.0 + 1.0),
+        _ => drawn.expand(width.max(0.0) / 2.0 + 1.0),
+    };
     let mut resources = dictionary! {
         // One graphics state per layer, so the line, the fill and the ruling
         // over it each carry their own transparency.
         "ExtGState" => dictionary! {
             "GS0" => dictionary! { "Type" => "ExtGState", "CA" => real(f64::from(opacity)), "ca" => real(f64::from(opacity)) },
-            "GSfill" => dictionary! { "Type" => "ExtGState", "ca" => real(f64::from(fill_opacity)) },
+            "GSfill" => fill_graphics_state(fill_opacity),
             "GSpat" => dictionary! { "Type" => "ExtGState", "ca" => real(f64::from(pattern_opacity)) },
         },
     };
@@ -193,7 +236,15 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
         // Its own colour, falling back to the line's.
         let [lr, lg, lb] = label_colour.unwrap_or(stroke).map(f64::from);
         ops.push_str(&format!("BT /Lbl {} Tf {} {} {} rg {} {} Td {} Tj ET\n", n(label_size), n(lr), n(lg), n(lb), n(x), n(y), win_ansi(label)));
-        bbox = bbox.union(Rect::from_corners(Pt::new(x - 1.0, y - label_size * 0.3), Pt::new(at.x + half_width + 1.0, y + label_size)));
+        let label_bounds = if m.kind == MarkupKind::Count {
+            // The alignment estimate isn't an upper bound. Allow for every
+            // glyph's advance, side bearings, and ascent/descent.
+            let span = label_size * (1.1 * label.chars().count() as f64 + 0.3);
+            Rect::from_corners(Pt::new(x - 0.3 * label_size, y - 0.3 * label_size), Pt::new(x + span, y + label_size)).expand(1.0)
+        } else {
+            Rect::from_corners(Pt::new(x - 1.0, y - label_size * 0.3), Pt::new(at.x + half_width + 1.0, y + label_size))
+        };
+        bbox = bbox.union(label_bounds);
         resources.set(
             "Font",
             dictionary! {
@@ -206,17 +257,24 @@ pub fn appearance(m: &Markup, label: Option<&str>) -> Appearance {
             },
         );
     }
-    Appearance { content: ops.into_bytes(), resources, bbox, patterns: tile.into_iter().collect() }
+    Appearance { content: ops.into_bytes(), resources, bbox, patterns: tile.into_iter().collect(), count_form }
+}
+
+fn fill_graphics_state(opacity: f32) -> Dictionary {
+    dictionary! { "Type" => "ExtGState", "ca" => real(f64::from(opacity)) }
 }
 
 /// The form XObject dictionary for an appearance.
 pub fn form_dict(a: &Appearance) -> Dictionary {
-    let b = a.bbox;
+    form_resources(a.bbox, a.resources.clone())
+}
+
+fn form_resources(b: Rect, resources: Dictionary) -> Dictionary {
     dictionary! {
         "Type" => "XObject",
         "Subtype" => "Form",
         "BBox" => Object::Array([b.min.x, b.min.y, b.max.x, b.max.y].into_iter().map(real).collect()),
-        "Resources" => a.resources.clone(),
+        "Resources" => resources,
     }
 }
 
@@ -233,7 +291,7 @@ fn shape(ops: &mut String, m: &Markup, circle: Option<Rect>, width: f64) {
         Geometry::Polyline { pts } => path(ops, pts, false),
         Geometry::CurvedPath { anchors, controls } => curved_path(ops, anchors, controls, false),
         // A count is a mark at each place counted, not a path through them.
-        Geometry::Points { pts } => pts.iter().for_each(|p| marks(ops, *p, width.max(1.0) * 3.0)),
+        Geometry::Points { pts } => pts.iter().for_each(|p| marks(ops, *p, legacy_cross_size(width))),
         // An oval drawn on the page is held as the corners of its box.
         Geometry::Polygon { pts, .. } if m.kind == MarkupKind::Ellipse && pts.len() == 4 => oval(ops, pts),
         Geometry::Polygon { pts, holes } => {
@@ -268,7 +326,62 @@ fn oval(ops: &mut String, corners: &[Pt]) {
 ");
 }
 
-/// A cross at `at`, `size` points across: what a count marks each thing with.
+/// The explicit marker's paint in its local y-up PDF point coordinates.
+fn count_paths(marker: &CompiledCountMarker, base_stroke_pt: f64, fill_override: bool) -> String {
+    use std::fmt::Write as _;
+
+    let mut ops = String::new();
+    for path in &marker.paths {
+        let fill = path.fill.filter(|_| fill_override || path.fill_role == CountFillRole::Fallback);
+        let stroke = path.stroke.as_ref().filter(|stroke| {
+            let width = stroke.width_factor * base_stroke_pt;
+            width.is_finite() && width > 0.0
+        });
+        if fill.is_none() && stroke.is_none() {
+            continue;
+        }
+        if let Some(stroke) = stroke {
+            let cap = match stroke.cap { CountCap::Butt => 0, CountCap::Round => 1, CountCap::Square => 2 };
+            let join = match stroke.join { CountJoin::Miter => 0, CountJoin::Round => 1, CountJoin::Bevel => 2 };
+            // A PDF zero width is a hairline, not an absent stroke. Keep a
+            // positive width positive even when rounding for the stream.
+            let width = (stroke.width_factor * base_stroke_pt).max(0.001);
+            let _ = writeln!(ops, "{} w {cap} J {join} j {} M", n(width), n(stroke.miter_limit));
+        }
+        let mut outline = String::new();
+        for command in &path.commands {
+            let _ = match command {
+                CountCommand::MoveTo(p) => writeln!(outline, "{} {} m", n(p.x), n(p.y)),
+                CountCommand::LineTo(p) => writeln!(outline, "{} {} l", n(p.x), n(p.y)),
+                CountCommand::CubicTo(a, b, c) => writeln!(outline, "{} {} {} {} {} {} c", n(a.x), n(a.y), n(b.x), n(b.y), n(c.x), n(c.y)),
+                CountCommand::Close => writeln!(outline, "h"),
+            };
+        }
+        // Paint independently, as the UI does, so a translucent stroke
+        // composites over the fill where the two overlap.
+        if let Some(rule) = fill {
+            if fill_override {
+                ops.push_str("q /GSfill gs\n");
+            }
+            ops.push_str(&outline);
+            ops.push_str(match rule { CountFillRule::NonZero => "f\n", CountFillRule::EvenOdd => "f*\n" });
+            if fill_override {
+                ops.push_str("Q\n");
+            }
+        }
+        if stroke.is_some() {
+            ops.push_str(&outline);
+            ops.push_str("S\n");
+        }
+    }
+    ops
+}
+
+fn legacy_cross_size(width: f64) -> f64 {
+    width.max(1.0) * 3.0
+}
+
+/// A legacy cross at `at`, `size` points across.
 fn marks(ops: &mut String, at: Pt, size: f64) {
     let r = size / 2.0;
     ops.push_str(&format!("{} {} m {} {} l\n", n(at.x - r), n(at.y), n(at.x + r), n(at.y)));

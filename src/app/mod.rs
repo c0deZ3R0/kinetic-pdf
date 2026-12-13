@@ -44,6 +44,8 @@ mod print;
 mod arrange;
 mod clip;
 mod compare;
+mod count_marker;
+mod count_from_markup;
 mod context;
 mod control;
 mod copying;

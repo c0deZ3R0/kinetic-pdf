@@ -1,7 +1,7 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
-//! /KPDF retains exact anchors, controls and structural group metadata.
+//! /KPDF retains exact anchors, controls, count marker style and group metadata.
 //! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
@@ -16,8 +16,8 @@ use pdf_content::lopdf::{dictionary, Dictionary, Document, IncrementalDocument, 
 
 pub use pdf_content::objects::copy_object;
 
-use crate::appearance::{appearance, form_dict};
-use crate::curve;
+use crate::appearance::{appearance_for_save, form_dict};
+use crate::{count, curve};
 use crate::measure::measure_dict;
 use crate::values::{name, pdf_date, points, real, reals, text};
 use crate::Error;
@@ -239,7 +239,8 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
         (l, None) => Some(l.to_owned()),
     };
 
-    let look = appearance(m, quantity.as_deref());
+    let compiled_marker = count::compile_markup(m);
+    let look = appearance_for_save(m, quantity.as_deref(), compiled_marker.as_ref());
     let mut dict = form_dict(&look);
     // A tiling pattern has to be an object of its own, so it is added here and
     // named in the form's resources.
@@ -255,7 +256,11 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
             resources.set("Pattern", named);
         }
     }
-    let mut form = Stream::new(dict, look.content.clone());
+    if let Some(marker) = look.count_form {
+        let id = update.new_document.add_object(marker);
+        dict.get_mut(b"Resources")?.as_dict_mut()?.set("XObject", dictionary! { "CountMark" => id });
+    }
+    let mut form = Stream::new(dict, look.content);
     let _ = form.compress();
     let form = update.new_document.add_object(form);
     let b = look.bbox;
@@ -327,6 +332,9 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
         d.set("Measure", measures.reference(update, s.id)?);
     }
     let mut private = kpdf(m, &result, resolved.map(|(s, v)| v.map_or_else(|| s.id.to_nm(), |v| v.to_nm())), scale);
+    if let Some(marker) = m.style.count_marker.as_ref().filter(|_| compiled_marker.is_some()) {
+        private.set(count::KEY, count::write(marker));
+    }
     if let Some(fallback) = &fallback {
         curve::write(&mut private, &m.geometry, fallback);
     } else if let Some(ink) = &straight_pen {

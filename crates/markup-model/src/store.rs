@@ -1,18 +1,19 @@
 //! Every markup in a document, the one place they're held, with each one's
-//! quantities and fill triangles kept up to date as its geometry or scale changes. Group
-//! membership changes update a separate same-page index so selection queries
-//! don't scan the document or touch quantities and spatial bounds.
+//! quantities and fill triangles kept up to date as its geometry or scale changes.
+//! Explicit count artwork is cached and indexed at its painted extent. Group
+//! membership has a separate same-page index independent of these bounds.
 //!
 //! PATH: crates/markup-model/src/store.rs
 //! CONSUMED BY: session, selection and measurement tools
 
 use std::collections::{BTreeSet, HashMap};
 
+use crate::count::CompiledCountMarker;
 use crate::geom::{Pt, Rect};
 use crate::hit::Hit;
 use crate::id::{LayerId, MarkupGroupId, MarkupId, PageIndex, ScaleId, ViewportId};
 use crate::layers::LayerStack;
-use crate::markup::{Geometry, Markup};
+use crate::markup::{Geometry, Markup, MarkupKind};
 use crate::quantity::{self, Quantities, QuantityError, Totals};
 use crate::scale::Scale;
 use crate::spatial::SpatialIndex;
@@ -69,6 +70,38 @@ pub struct RescaleSummary {
 struct Entry {
     markup: Markup,
     measured: Measured,
+    count_marker: Option<CompiledCountMarker>,
+}
+
+impl Entry {
+    fn new(markup: Markup, scales: &ScaleStore) -> Self {
+        let measured = measure(&markup, scales);
+        let count_marker = compile_count_marker(&markup);
+        Self { markup, measured, count_marker }
+    }
+
+    fn bounds(&self) -> Option<Rect> {
+        let centres = self.markup.geometry.bounds()?;
+        let Some(marker) = &self.count_marker else { return Some(centres) };
+        let relative = marker.bounds(self.markup.style.width);
+        let painted = Rect { min: centres.min + relative.min, max: centres.max + relative.max };
+        if painted.min.is_finite() && painted.max.is_finite() { Some(painted) } else { Some(centres) }
+    }
+
+    fn count_extent_hit(&self, p: Pt, tolerance: f64) -> Option<Hit> {
+        let marker = self.count_marker.as_ref()?;
+        let Geometry::Points { pts } = &self.markup.geometry else { return None };
+        let relative = marker.bounds(self.markup.style.width).expand(tolerance);
+        if !relative.min.is_finite() || !relative.max.is_finite() { return None; }
+        pts.iter().enumerate().filter(|(_, c)| relative.contains(p - **c))
+            .min_by(|(_, a), (_, b)| a.dist(p).total_cmp(&b.dist(p)))
+            .map(|(index, _)| Hit::Vertex { ring: 0, index })
+    }
+}
+
+fn compile_count_marker(markup: &Markup) -> Option<CompiledCountMarker> {
+    if markup.kind != MarkupKind::Count || !matches!(markup.geometry, Geometry::Points { .. }) { return None; }
+    markup.style.count_marker.as_ref()?.compile_for_width(markup.style.width).ok()
 }
 
 type GroupKey = (PageIndex, MarkupGroupId);
@@ -88,8 +121,8 @@ impl MarkupStore {
     /// A store of many markups at once, as read from a file.
     pub fn bulk(markups: impl IntoIterator<Item = Markup>, scales: &ScaleStore) -> MarkupStore {
         let entries: HashMap<MarkupId, Entry> =
-            markups.into_iter().map(|m| (m.id, Entry { measured: measure(&m, scales), markup: m })).collect();
-        let index = SpatialIndex::bulk(entries.values().filter_map(|e| Some((e.markup.id, e.markup.page, e.markup.geometry.bounds()?))));
+            markups.into_iter().map(|m| (m.id, Entry::new(m, scales))).collect();
+        let index = SpatialIndex::bulk(entries.values().filter_map(|e| Some((e.markup.id, e.markup.page, e.bounds()?))));
         let mut groups: HashMap<GroupKey, BTreeSet<MarkupId>> = HashMap::new();
         for (&id, entry) in &entries {
             if let Some(key) = group_key(&entry.markup) {
@@ -115,13 +148,18 @@ impl MarkupStore {
         self.entries.get(&id).map(|e| &e.measured)
     }
 
+    /// Compiled explicit count artwork, or `None` for legacy/invalid artwork.
+    pub fn compiled_count_marker(&self, id: MarkupId) -> Option<&CompiledCountMarker> {
+        self.entries.get(&id)?.count_marker.as_ref()
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&Markup, &Measured)> {
         self.entries.values().map(|e| (&e.markup, &e.measured))
     }
 
     fn file(&mut self, id: MarkupId) {
         let Some(e) = self.entries.get(&id) else { return };
-        match e.markup.geometry.bounds() {
+        match e.bounds() {
             Some(bounds) => self.index.set(id, e.markup.page, bounds),
             None => self.index.remove(id),
         }
@@ -149,8 +187,7 @@ impl MarkupStore {
     pub fn insert(&mut self, markup: Markup, scales: &ScaleStore) -> Option<Markup> {
         let id = markup.id;
         let new = group_key(&markup);
-        let measured = measure(&markup, scales);
-        let old = self.entries.insert(id, Entry { markup, measured }).map(|e| e.markup);
+        let old = self.entries.insert(id, Entry::new(markup, scales)).map(|e| e.markup);
         self.file_group(id, old.as_ref().and_then(group_key), new);
         self.file(id);
         old
@@ -167,7 +204,14 @@ impl MarkupStore {
     /// dragging a vertex stays quick however many others there are. Gives
     /// back the geometry it had.
     pub fn set_geometry(&mut self, id: MarkupId, geometry: Geometry, scales: &ScaleStore) -> Option<Geometry> {
-        self.update(id, scales, |m| std::mem::replace(&mut m.geometry, geometry))
+        let e = self.entries.get_mut(&id)?;
+        let old = std::mem::replace(&mut e.markup.geometry, geometry);
+        if matches!(old, Geometry::Points { .. }) != matches!(e.markup.geometry, Geometry::Points { .. }) {
+            e.count_marker = compile_count_marker(&e.markup);
+        }
+        e.measured = measure(&e.markup, scales);
+        self.file(id);
+        Some(old)
     }
 
     /// Changes only the group fields; geometry and quantities are unchanged.
@@ -191,6 +235,7 @@ impl MarkupStore {
         let out = change(&mut e.markup);
         let new = group_key(&e.markup);
         e.measured = measure(&e.markup, scales);
+        e.count_marker = compile_count_marker(&e.markup);
         self.file_group(id, old, new);
         self.file(id);
         Some(out)
@@ -270,13 +315,17 @@ impl MarkupStore {
         self.index
             .near(page, p, tolerance)
             .filter_map(|id| {
-                let m = self.get(id)?;
+                let entry = self.entries.get(&id)?;
+                let m = &entry.markup;
                 if !layers.is_editable(m) {
                     return None;
                 }
-                let hit = m.kind.measure().hit_test(m, p, tolerance)?;
-                let size = m.geometry.bounds().map_or(0.0, |b| b.area());
-                Some((rank(&hit), layers.rank(m.layer), m.extras.z, size, id, hit))
+                let (hit, extent_only) = match m.kind.measure().hit_test(m, p, tolerance) {
+                    Some(hit) => (hit, false),
+                    None => (entry.count_extent_hit(p, tolerance)?, true),
+                };
+                let size = entry.bounds().map_or(0.0, |b| b.area());
+                Some(((rank(&hit), extent_only), layers.rank(m.layer), m.extras.z, size, id, hit))
             })
             .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2)).then(a.3.total_cmp(&b.3)).then(a.4.cmp(&b.4)))
             .map(|(.., id, hit)| (id, hit))

@@ -263,6 +263,7 @@ impl App {
                     opacity: 1.0,
                     width: self.markup_width,
                     dash: &[],
+                    count_marker: None,
                     fill: None,
                     label: super::measure::Label { colour: to_color32(self.markup_color), font: Default::default(), size: 10.0 },
                 };

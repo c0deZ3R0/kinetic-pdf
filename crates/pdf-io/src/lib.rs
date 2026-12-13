@@ -14,6 +14,7 @@
 //! - `layers`: layers as optional content groups
 //! - `measure`: a scale as a /Measure dictionary and back
 //! - `appearance`: the /AP stream other viewers draw
+//! - `count`: versioned private count marker metadata
 //! - `curve`: exact private curves and their sampled polygon, polyline, or ink fallback
 //! - `values`: numbers, text, dates and kept values
 //!
@@ -26,6 +27,7 @@ pub mod measure;
 pub mod read;
 pub mod values;
 pub mod write;
+mod count;
 mod curve;
 mod text;
 

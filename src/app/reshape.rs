@@ -1,6 +1,7 @@
 //! Turning and stretching what's picked out, as a drawing program does: a
 //! frame round it with handles to stretch it by, which a click on it again
-//! swaps for handles to turn it by, and back.
+//! swaps for handles to turn it by, and back. A single count gets the frame
+//! only when all its items are explicitly selected.
 //!
 //! A single editable group has one frame in its saved PDF-space orientation;
 //! the sheet transform puts it on screen. Mixed selections containing a
@@ -266,6 +267,9 @@ impl App {
         // containing a group still moves together, but has no resize handles.
         if let RowId::Measure(id) = picked[0] {
             let first = doc.session.measures().get(id)?;
+            if picked.len() == 1 && first.kind == MeasureKind::Count && self.whole_count() != Some(id) {
+                return None;
+            }
             if let Some(group) = first.group_id {
                 let members = doc.session.group_members(id);
                 if members.len() != picked.len() || !first.group_angle.is_finite() { return None; }
@@ -348,6 +352,7 @@ impl App {
     /// A click on what's already picked out swaps its stretching handles for
     /// turning ones, and back.
     pub(super) fn swap_handles(&mut self) {
+        if self.selection().is_none() { return; }
         self.reshaping.turning = if self.is_turning() { None } else { Some(self.picked_rows()) };
     }
 

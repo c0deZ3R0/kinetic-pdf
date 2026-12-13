@@ -671,6 +671,73 @@ fn edits_are_checked_first_and_refuse_mismatched_presets_and_locked_layers() {
 }
 
 #[test]
+fn explicitly_clearing_an_unknown_count_marker_removes_preserved_pdf_metadata() {
+    let mut app = setup();
+    let ids = place(&mut app, vec![item("measure.count", 1, points(&[[100.0, 100.0]]))]);
+    let mut imported = measure(&app, &ids[0]);
+    let key = b"CountMarker".to_vec();
+    imported.extras.raw_kpdf.insert(key.clone(), markup_model::markup::RawValue::Integer(99));
+    app.doc.as_mut().unwrap().session.apply(Command::ChangeMeasure(Box::new(imported)));
+    let patch = |settings| Request::Edit { items: vec![Edit { settings: Some(settings), ..edit(&ids[0]) }], validate_only: false };
+    run(&mut app, patch(serde_json::json!({"style": {"width": 2}}))).unwrap();
+    assert!(measure(&app, &ids[0]).extras.raw_kpdf.contains_key(&key), "unrelated edits retain unknown artwork");
+    run(&mut app, patch(serde_json::json!({"style": {"count_marker": null}}))).unwrap();
+    assert!(!measure(&app, &ids[0]).extras.raw_kpdf.contains_key(&key));
+    undo(&mut app);
+    assert!(measure(&app, &ids[0]).extras.raw_kpdf.contains_key(&key));
+}
+
+#[test]
+fn new_count_placement_normalizes_legacy_settings_and_rejects_invisible_marks() {
+    let mut app = setup();
+    let key = ToolKey::from_stored("measure.count").unwrap();
+    let mut legacy = app.tools.settings(key);
+    legacy.style.count_marker = None;
+    let normalized = super::super::tools::configured_tool(key, legacy, None).unwrap();
+    assert_eq!(normalized.style.count_marker, Some(markup_model::count::CountMarker::default()));
+
+    let mut count = item("measure.count", 1, points(&[[100.0, 100.0]]));
+    count.settings = Some(serde_json::json!({"style":{"count_marker": null, "width": 0}}));
+    assert!(run(&mut app, Request::Preview { item: count.clone() }).is_err());
+    assert!(run(&mut app, Request::Place { items: vec![count.clone()], validate_only: false }).is_err());
+    assert_eq!(measures(&app), 0);
+    count.settings = Some(serde_json::json!({"style":{"count_marker": null}}));
+    let ids = place(&mut app, vec![count.clone()]);
+    assert_eq!(measure(&app, &ids[0]).style.count_marker, Some(markup_model::count::CountMarker::default()));
+    count.settings = Some(serde_json::json!({"style":{"count_marker":{"symbol":{"kind":"circle"}}, "fill":[0,0,1], "width":0}}));
+    let ids = place(&mut app, vec![count]);
+    assert_eq!(measure(&app, &ids[0]).style.width, 0.0, "a visible fill needs no stroke");
+}
+
+#[test]
+fn count_preset_placement_and_restyle_keep_centres_quantities_and_undo() {
+    let mut app = setup();
+    let preset = save_preset(&mut app, "Targets", "measure.count", serde_json::json!({"style": {
+        "count_marker": {"size_pt": 20, "symbol": {"kind": "diamond"}}, "width": 1.5
+    }}));
+    let ids = place(&mut app, vec![Placement {
+        kind: None, preset: Some(preset), ..item("measure.count", 1, points(&[[100.0, 100.0], [150.0, 150.0]]))
+    }]);
+    let before = measure(&app, &ids[0]);
+    assert_eq!(before.geometry, Geometry::Points { pts: vec![Pt::new(100.0, 100.0), Pt::new(150.0, 150.0)] });
+    assert_eq!(markup_model::quantity::quantities(&before, None).unwrap().count, Some(2));
+    run(&mut app, Request::Edit { items: vec![Edit { settings: Some(serde_json::json!({"style": {
+        "count_marker": {"size_pt": 32, "symbol": {"kind": "circle"}}, "width": 3
+    }})), ..edit(&ids[0]) }], validate_only: false }).unwrap();
+    let after = measure(&app, &ids[0]);
+    assert_eq!(after.geometry, before.geometry);
+    assert_eq!(markup_model::quantity::quantities(&after, None).unwrap().count, Some(2));
+    assert_eq!(after.style.count_marker.as_ref().unwrap().size_pt, 32.0);
+    undo(&mut app);
+    assert_eq!(measure(&app, &ids[0]).style, before.style);
+    assert!(app.doc.as_mut().unwrap().session.redo());
+    assert_eq!(measure(&app, &ids[0]).style, after.style);
+    undo(&mut app);
+    undo(&mut app);
+    assert_eq!(measures(&app), 0);
+}
+
+#[test]
 fn a_settings_patch_restyles_only_what_it_names_and_is_validated_as_presets_are() {
     let mut app = setup();
     let ids = place(&mut app, vec![item("measure.area", 1, square(100.0, 100.0, 50.0))]);
