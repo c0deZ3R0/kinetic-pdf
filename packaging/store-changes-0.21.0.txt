@@ -1,0 +1,6 @@
+New in this version:
+- Customize count symbols, save reusable presets and edit an entire count at once.
+- Insert images on PDF pages, replace them or adjust the crop without losing the original image.
+- Dock panels on the left or right and split a sidebar to keep two panels in view.
+- Use Split on curved markups and measurements.
+- Fixed a thumbnail issue that could show the wrong page after deleting sheets.
