@@ -4,8 +4,8 @@
 //!
 //! Clicks place anchors; Ctrl-drag bends incoming or closing edges opposite
 //! the drag. This also creates curved Line, Arrow and Pen strokes. Measurements
-//! show their value before the shape is finished. Split draws an open path
-//! without snapping or a quantity, then edits crossed markups together. A
+//! show their value before the shape is finished. Split places unsnapped
+//! anchors on press, then edits crossed markups together. A
 //! measurement is a markup in the session like any other change: it undoes,
 //! counts as unsaved work, and is written as a standard measurement
 //! annotation. Crop mode claims its selection keys before measurement keys.
@@ -62,11 +62,13 @@ pub(super) struct Placing {
     /// Anchors taken back with their incoming controls, newest last.
     undone: Vec<(Point, Option<Point>)>,
     press: Option<CurvePress>,
+    /// Draft length before a near-repeat press, if release confirms a double click.
+    split_repeat: Option<usize>,
 }
 
 impl Placing {
     fn new(kind: MarkupKind, page: usize, at: (f32, f32)) -> Placing {
-        Placing { kind, page, points: vec![at], controls: Vec::new(), undone: Vec::new(), press: None }
+        Placing { kind, page, points: vec![at], controls: Vec::new(), undone: Vec::new(), press: None, split_repeat: None }
     }
 
     fn append(&mut self, at: Point, control: Option<Point>) {
@@ -84,6 +86,7 @@ impl Placing {
 
     /// Takes the last point back. `false` if there was none.
     fn take_back(&mut self) -> bool {
+        self.split_repeat = None;
         if self.press.take().is_some() {
             return true;
         }
@@ -359,10 +362,7 @@ impl App {
         if !enabled || self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet)) != Some(placing.page) {
             return false;
         }
-        let press = self.ctx.input(|i| i.events.iter().rev().find_map(|event| match *event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((pos, modifiers)),
-            _ => None,
-        }));
+        let press = self.primary_press_event();
         let Some((origin, modifiers)) = press.filter(|(_, modifiers)| modifiers.command) else { return false };
         let Some(endpoint) = self.pdf_point(sheet, origin).filter(|&p| pdf_pt(p).is_finite()) else { return false };
         // Ctrl-click still bypasses snapping, with Shift taking precedence as
@@ -469,24 +469,37 @@ impl App {
         self.placing = Some(Placing::new(kind, page, point));
     }
 
-    /// Add an unsnapped anchor to an open split path. Starting on a different
-    /// page replaces the draft; a second click at the endpoint just finishes.
-    pub(super) fn split_click(&mut self, sheet: usize, pos: Pos2, double: bool) {
+    /// The latest pointer position may already have moved past the press in this frame.
+    fn primary_press_event(&self) -> Option<(Pos2, egui::Modifiers)> {
+        self.ctx.input(|i| i.events.iter().rev().find_map(|event| match *event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((pos, modifiers)),
+            _ => None,
+        }))
+    }
+
+    pub(super) fn split_press(&mut self, sheet: usize, pos: Pos2) {
         let Some(page) = self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet)) else { return };
-        let Some(at) = self.pdf_point(sheet, pos).filter(|&p| pdf_pt(p).is_finite()) else { return };
+        let origin = self.primary_press_event().map_or(pos, |(origin, _)| origin);
+        let Some(at) = self.pdf_point(sheet, origin).filter(|&p| pdf_pt(p).is_finite()) else { return };
         let slack = PICK_SLACK * self.points_per_screen(sheet);
         match self.placing.as_mut() {
             Some(placing) if placing.page == page => {
-                // Rapid clicks at different anchors still build the path.
-                if double && placing.repeats_at(at, slack) {
-                    self.finish_split();
-                } else if placing.points.last() != Some(&at) {
-                    placing.place(at, None);
-                }
+                placing.split_repeat = placing.repeats_at(at, slack).then_some(placing.points.len());
+                if placing.points.last() != Some(&at) { placing.place(at, None); }
             }
             _ => self.placing = Some(Placing::new(MarkupKind::Polylength, page, at)),
         }
         self.ctx.request_repaint();
+    }
+
+    pub(super) fn split_double_click(&mut self) {
+        let Some(placing) = self.placing.as_mut() else { return };
+        // Rapid presses at distinct anchors must not finish the draft. A slight
+        // slip on the finishing press must not create a tiny final segment.
+        let Some(len) = placing.split_repeat.take() else { return };
+        placing.points.truncate(len);
+        placing.controls.truncate(len.saturating_sub(1));
+        self.finish_split();
     }
 
     fn finish_split(&mut self) {

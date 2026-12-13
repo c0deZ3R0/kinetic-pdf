@@ -1,4 +1,4 @@
-//! Regression tests for closed quadratic rings, cutouts, and their fill.
+//! Regression tests for closed quadratic rings, cutouts, analytic areas and fill.
 //!
 //! PATH: crates/markup-model/tests/curved_polygons.rs
 //! CONSUMED BY: the Cargo test runner.
@@ -72,7 +72,7 @@ fn two_anchors_can_enclose_a_d_or_lens_but_a_straight_pair_cannot() {
         assert_eq!(hit_test(&path, p(50.0, 30.0), 0.01), Some(Hit::Midpoint { ring: 0, index: 1 }));
         let m = Markup::new(0, MarkupKind::Area, path);
         let q = quantities(&m, Some(&scale)).unwrap();
-        assert!((q.area_m2.unwrap() - expected).abs() < 1.0);
+        assert!((q.area_m2.unwrap() - expected).abs() < 1e-10);
         let id = m.id;
         assert!(!MarkupStore::bulk([m], &ScaleStore::default()).measured(id).unwrap().triangles.is_empty());
     }
@@ -98,8 +98,8 @@ fn curved_cutouts_subtract_from_area_and_volume_but_not_perimeter() {
     let q = quantities(&m, Some(&scale)).unwrap();
     // Each bowed side adds 2/3 × height × midpoint bulge to its ring.
     let expected = 10_000.0 - 400.0 + 2.0 / 3.0 * (100.0 * 20.0 - 20.0 * 5.0);
-    assert!((q.area_m2.unwrap() / 1.25 - expected).abs() < 0.5, "{q:?}");
-    assert!((q.volume_m3.unwrap() / 2.0 - expected).abs() < 0.5);
+    assert!((q.area_m2.unwrap() / 1.25 - expected).abs() < 1e-10, "{q:?}");
+    assert!((q.volume_m3.unwrap() / 2.0 - expected).abs() < 1e-10);
     let perimeter = 450.0 + quadratic_length(p(0.0, 100.0), p(-40.0, 50.0), p(0.0, 0.0), 2.0, 0.5);
     assert!((q.perimeter_m.unwrap() - perimeter).abs() < 0.02);
     for kind in [MarkupKind::Area, MarkupKind::Perimeter] {

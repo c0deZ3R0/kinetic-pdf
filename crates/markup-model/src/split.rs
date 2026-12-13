@@ -2,10 +2,12 @@
 //!
 //! Transverse crossings drive splits. Paths keep traversal order; polygon
 //! seams are zero-width and may meet existing boundaries at tangencies.
-//! No document state is edited.
+//! Curved paths and rings retain their quadratic boundary segments. No document state is edited.
 //!
 //! PATH: crates/markup-model/src/split.rs
 //! CONSUMED BY: the app's Split tool and markup-model geometry tests.
+
+mod curves;
 
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::float::slice::FloatSlice;
@@ -40,6 +42,22 @@ pub fn split_markup(markup: &Markup, cutter: &[Pt]) -> SplitResult {
         }
         (Kind::Length | Kind::Line | Kind::Polylength | Kind::Pen, Polyline { pts }) => {
             cut_path(pts, &cutter).into_iter().map(|pts| Polyline { pts }).collect()
+        }
+        (Kind::Length | Kind::Line | Kind::Polylength | Kind::Pen, CurvedPath { anchors, controls }) => {
+            match curves::path(markup.kind, anchors, controls, &cutter) {
+                Ok(pieces) => pieces,
+                Err(()) => return SplitResult::Unsupported,
+            }
+        }
+        (Kind::Area | Kind::Perimeter | Kind::Volume, CurvedPolygon { pts, controls, holes, hole_controls }) => {
+            // Don't tessellate every curved region on the page for a local gesture.
+            if markup.geometry.bounds().is_some_and(|bounds| !cutter.pts.windows(2).any(|w| Rect::from_corners(w[0], w[1]).intersects(&bounds))) {
+                return SplitResult::Miss;
+            }
+            match curves::region(pts, controls, holes, hole_controls, &cutter) {
+                Ok(pieces) => pieces,
+                Err(()) => return SplitResult::Unsupported,
+            }
         }
         (Kind::Pen, Ink { strokes }) => cut_ink(strokes, &cutter),
         (Kind::Area | Kind::Perimeter | Kind::Volume, Polygon { pts, holes }) => {
