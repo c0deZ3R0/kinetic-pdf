@@ -402,6 +402,10 @@ pub enum GeometryChange {
     /// Clip only: set the art x-axis to this absolute counterclockwise angle from
     /// destination PDF +x, keeping the destination PDF point `about` fixed.
     SetRotation { degrees: f64, about: [f64; 2] },
+    /// Ungrouped clip only: set the visible source rectangle [left, bottom,
+    /// right, top] in source points. Must lie within source_size; the original
+    /// source stays in the clip so a later reshape can reveal it again.
+    SetCrop { crop: [f64; 4] },
     /// Areas and volumes: cut this outline (3 or more points) out of the area.
     AddCutout { anchor: Anchor },
     /// Areas and volumes: remove cutout `number` (one-based, as listed).
@@ -496,12 +500,18 @@ pub struct Item {
     /// example a self-crossing outline). Absent when it measures.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem: Option<String>,
-    /// Current clip width divided by its original paper width.
+    /// Placed clip points per source point along the art x-axis (unchanged by cropping).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_scale: Option<f64>,
     /// Absolute counterclockwise orientation of clip-art +x in destination PDF space, in [0, 360).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clip_rotation_degrees: Option<f64>,
+    /// Full source dimensions in points, including anything hidden by the crop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_size: Option<[f64; 2]>,
+    /// Current visible source rectangle in source points, [left, bottom, right, top].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<[f64; 4]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub depth_m: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

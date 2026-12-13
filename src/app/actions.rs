@@ -87,6 +87,9 @@ pub(super) enum Action {
     Paste,
     /// Put it down where it was on the sheet it came from.
     PasteInPlace,
+    InsertImage,
+    SwapImage,
+    CropImage,
     /// Take up the highlighter, which picks out text to highlight.
     Highlighter,
     /// Open Kinetic Compare, or close it while it's open.
@@ -101,7 +104,7 @@ impl Action {
     pub(super) fn mutates_document(self) -> bool {
         matches!(self, Self::Save | Self::SaveAs | Self::Undo | Self::Redo | Self::DeletePicked
             | Self::Pin | Self::Area(clip::AreaTool::Cut | clip::AreaTool::Erase)
-            | Self::Paste | Self::PasteInPlace | Self::Highlighter | Self::Text(_)
+            | Self::Paste | Self::PasteInPlace | Self::InsertImage | Self::SwapImage | Self::CropImage | Self::Highlighter | Self::Text(_)
             | Self::Draw(_) | Self::Measure(_))
     }
 
@@ -112,7 +115,7 @@ impl Action {
         use Action::*;
         let fixed = [
             NewPdf, Open, Save, SaveAs, Print, ExportCsv, ZoomIn, ZoomOut, FitWidth, FitPage, ShrinkWide, GoToPage, FirstPage, LastPage, NextPage, PreviousPage, Find,
-            FindNext, FindPrevious, Undo, Redo, PickAll, DeletePicked, Details, KeptTools, Scale, Quantities, About, Settings, WhatsNew, Select, Highlighter, Text(false), Text(true), Compare, Area(clip::AreaTool::Clip), Area(clip::AreaTool::Cut), Area(clip::AreaTool::Erase), Paste, PasteInPlace, Quit,
+            FindNext, FindPrevious, Undo, Redo, PickAll, DeletePicked, Details, KeptTools, Scale, Quantities, About, Settings, WhatsNew, Select, Highlighter, Text(false), Text(true), Compare, Area(clip::AreaTool::Clip), Area(clip::AreaTool::Cut), Area(clip::AreaTool::Erase), Paste, PasteInPlace, InsertImage, SwapImage, CropImage, Quit,
             SideBySide, Pin, Pins, Signatures,
         ];
         let measure = [MeasureTool::Calibrate, MeasureTool::CalibrateVertical, MeasureTool::Verify].into_iter().chain(MEASURE_TOOLS).map(Measure);
@@ -164,6 +167,9 @@ impl Action {
             Action::Area(tool) => format!("{} tool", tool.label()),
             Action::Paste => "Paste".to_owned(),
             Action::PasteInPlace => "Paste in place".to_owned(),
+            Action::InsertImage => "Insert image…".to_owned(),
+            Action::SwapImage => "Swap image…".to_owned(),
+            Action::CropImage => "Crop image".to_owned(),
             Action::Draw(kind) => format!("Draw: {}", kind.label()),
             Action::Measure(tool) => format!("Measure: {}", tool.label()),
         }
@@ -174,7 +180,7 @@ impl Action {
             Action::NewPdf | Action::Open | Action::Save | Action::SaveAs | Action::Print | Action::ExportCsv | Action::Settings | Action::Quit => Group::File,
             Action::ZoomIn | Action::ZoomOut | Action::FitWidth | Action::FitPage | Action::ShrinkWide | Action::SideBySide => Group::View,
             Action::GoToPage | Action::FirstPage | Action::LastPage | Action::NextPage | Action::PreviousPage => Group::Go,
-            Action::Find | Action::FindNext | Action::FindPrevious | Action::Undo | Action::Redo | Action::PickAll | Action::DeletePicked | Action::Paste | Action::PasteInPlace => {
+            Action::Find | Action::FindNext | Action::FindPrevious | Action::Undo | Action::Redo | Action::PickAll | Action::DeletePicked | Action::Paste | Action::PasteInPlace | Action::InsertImage | Action::SwapImage | Action::CropImage => {
                 Group::Edit
             }
             Action::Signatures | Action::Pins | Action::Details | Action::KeptTools | Action::Scale | Action::Quantities | Action::About | Action::WhatsNew => Group::Panels,
@@ -216,6 +222,7 @@ impl Action {
             Action::Area(clip::AreaTool::Erase) => "D",
             Action::Paste => "Ctrl+V",
             Action::PasteInPlace => "Ctrl+Shift+V",
+            Action::InsertImage => "Ctrl+Shift+I",
             Action::Draw(MarkupKind::Pen) => "P",
             Action::Draw(MarkupKind::Rectangle) => "R",
             Action::Draw(MarkupKind::Ellipse) => "E",
@@ -254,7 +261,10 @@ impl Action {
             Action::Area(clip::AreaTool::Clip) => "capture copy crop region area picture",
             Action::Area(clip::AreaTool::Cut) => "move remove region area drawing",
             Action::Area(clip::AreaTool::Erase) => "delete remove rub out whiteout region area drawing",
-            Action::Paste => "clip markups measurements put down",
+            Action::InsertImage => "import add picture photo png jpeg jpg svg file stamp clip",
+            Action::SwapImage => "replace change picture photo source clip",
+            Action::CropImage => "trim reveal hide edges picture photo clip",
+            Action::Paste => "clip markups measurements put down image picture clipboard",
             Action::PasteInPlace => "clip markups measurements same position where it was",
             Action::About => "version licences licenses",
             Action::Settings => "preferences options units metric imperial",
@@ -304,6 +314,9 @@ impl App {
             }
             Action::FindNext | Action::FindPrevious => doc && !self.search.hits.is_empty(),
             Action::DeletePicked => doc && (!self.picked_rows().is_empty() || self.pins.selected.is_some()),
+            Action::InsertImage => self.image_ui_ready(),
+            Action::SwapImage => self.image_ui_ready() && self.selected_image().is_some(),
+            Action::CropImage => self.selected_image().is_some_and(|id| self.can_crop(id)),
             Action::ShrinkWide | Action::SideBySide => true,
             _ => doc,
         }
@@ -367,6 +380,13 @@ impl App {
             Action::Area(tool) => self.take_up_area_tool(tool),
             Action::Paste => self.paste(false),
             Action::PasteInPlace => self.paste(true),
+            Action::InsertImage => self.pick_image_file(None),
+            Action::SwapImage => {
+                if let Some(id) = self.selected_image() { self.pick_image_file(Some(id)); }
+            }
+            Action::CropImage => {
+                if let Some(id) = self.selected_image().filter(|&id| self.can_crop(id)) { self.start_crop(id); }
+            }
             Action::Draw(kind) => self.take_up_drawing(kind),
             Action::Measure(tool) => self.set_measure_tool(Some(tool)),
         }

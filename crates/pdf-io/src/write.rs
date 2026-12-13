@@ -2,6 +2,7 @@
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
 //! /KPDF retains exact anchors, controls and structural group metadata.
+//! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
 //! CONSUMED BY: pdf_io::append, document saves, verification renders and persistence tests
@@ -351,9 +352,9 @@ fn legacy_chord(annot: &mut Dictionary, kind: MarkupKind, pts: &[markup_model::P
     }
 }
 
-/// A clip as a stamp: its drawing, copied in from the PDF it carries, is the
-/// appearance, placed by the clip's corners. /KPDF holds the corners, so the
-/// clip reads back as it was placed, turned or not.
+/// A clip as a stamp: the appearance keeps the whole drawing and clips it
+/// with its BBox. /KPDF keeps the crop, source size and placed corners so the
+/// clip can be reopened and uncropped, turned or not.
 fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId, now_ms: i64) -> Result<Dictionary, Error> {
     let art = m.extras.clip.as_ref().ok_or_else(|| Error::Invalid("a clip without its drawing".into()))?;
     let Geometry::Polygon { pts: corners, .. } = &m.geometry else {
@@ -364,7 +365,12 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
 
     let drawing = Document::load_mem(&art.pdf)?;
     let &drawing_page = drawing.get_pages().get(&1).ok_or_else(|| Error::Invalid("a clip's drawing has no page".into()))?;
-    let content = drawing.get_page_content(drawing_page);
+    let mut content = drawing.get_page_content(drawing_page);
+    // lopdf adds a separator after every stream. Keep the interior ones,
+    // but don't append a new trailing newline on each save/reopen cycle.
+    if content.last() == Some(&b'\n') {
+        content.pop();
+    }
     let resources = drawing.get_dictionary(drawing_page)?.get(b"Resources").cloned().unwrap_or_else(|_| Dictionary::new().into());
     let mut copied = HashMap::new();
     let resources = copy_object(&drawing, &resources, &mut update.new_document, &mut copied);
@@ -372,7 +378,7 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
         dictionary! {
             "Type" => "XObject",
             "Subtype" => "Form",
-            "BBox" => reals([0.0, 0.0, art.size[0], art.size[1]]),
+            "BBox" => reals(art.crop),
             "Matrix" => reals(placement),
             "Resources" => resources,
         },
@@ -382,7 +388,11 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
     let form = update.new_document.add_object(form);
 
     let created = m.meta.created_ms.unwrap_or(now_ms);
-    let mut kpdf = dictionary! { "V" => 1, "Kind" => name(&kind_name(m.kind)), "Corners" => points(corners) };
+    // Crop and Source are additive: older readers can still use the BBox.
+    let mut kpdf = dictionary! {
+        "V" => 1, "Kind" => name(&kind_name(m.kind)), "Corners" => points(corners),
+        "Crop" => reals(art.crop), "Source" => reals(art.size),
+    };
     let texts = [("Name", Some(&m.meta.name)), ("Label", Some(&m.meta.label)), ("Group", m.extras.group.as_ref())];
     for (key, value) in texts {
         if let Some(v) = value.filter(|v| !v.is_empty()) {

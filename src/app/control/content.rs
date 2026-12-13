@@ -1,5 +1,6 @@
 //! Page content control - erase, cut and clip regions of a page, and put what
-//! was cut or clipped down, through the area tools' own path (`clip.rs`).
+//! was cut or clipped down, through the area tools' own path (`clip.rs`),
+//! or place and swap imported images as clips.
 //!
 //! Each operation does what its tool does: erase is the session's `Erase`,
 //! cut erases and lifts the page's drawing to the clipboard, clip lifts the
@@ -11,6 +12,7 @@
 //! PATH: src/app/control/content.rs
 //! CONSUMED BY: src/app/control.rs dispatch
 pub(super) mod rotation;
+pub(super) mod image;
 use super::*;
 use super::markups::row_name;
 use markup_model::Pt;
@@ -103,6 +105,8 @@ impl App {
             Request::Cut { page, region, place_at } => self.lift_region(AreaTool::Cut, page, region, place_at, false)?,
             Request::Clip { page, region, place_at, image } => self.lift_region(AreaTool::Clip, page, region, place_at, image)?,
             Request::Paste { place_at } => self.paste_at(place_at)?,
+            Request::InsertImage { page, image, at, width, rotation } => return Ok((None, Some(self.start_image_insert(page, image, at, width, rotation)?))),
+            Request::ReplaceImage { id, image } => return Ok((None, Some(self.start_image_replace(&id, image)?))),
             Request::PlaceBatch { items } => return Ok((None, Some(self.start_clip_batch(items)?))),
             Request::CancelBatch { id } => { self.cancel_clip_batch(id)?; Reply::BatchCancelled }
             Request::Status { lift } => self.lift_status(lift)?,

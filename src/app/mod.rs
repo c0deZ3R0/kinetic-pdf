@@ -5,6 +5,7 @@
 //! worker reports up front, asks for pixels and text only for the pages in
 //! view, and draws highlights and search matches itself on top of the
 //! rendered pages. Explicit assistant reads can also render off screen.
+//! Window drops open documents or insert images through `insert_image`.
 //!
 //! PATH: src/app/mod.rs
 //! CONSUMED BY: main window and app feature modules; locks document mutations
@@ -46,6 +47,7 @@ mod compare;
 mod context;
 mod control;
 mod copying;
+mod crop;
 mod discard;
 mod dock;
 mod dock_view;
@@ -54,6 +56,7 @@ mod gpu;
 #[cfg(test)]
 mod group_gestures;
 mod icons;
+mod insert_image;
 
 mod layers;
 mod lifecycle;
@@ -626,6 +629,8 @@ pub struct App {
     clipping: clip::Clipping,
     /// What's been copied here, and Ctrl+V's key as it last stood.
     copying: copying::Copying,
+    /// A file or clipboard image being imported off the UI thread.
+    image_job: Option<insert_image::Job>,
     /// The text tool in hand: `Some(true)` for a box with an arrow.
     text_tool: Option<bool>,
     callout_placing: Option<(usize, (f32, f32))>,
@@ -782,6 +787,7 @@ impl App {
             whats_new: Vec::new(),
             clipping: clip::Clipping::default(),
             copying: copying::Copying::default(),
+            image_job: None,
             text_tool: None,
             callout_placing: None,
             pins: pins::State::default(),
@@ -1437,10 +1443,14 @@ impl App {
             self.change_zoom(self.zoom * pinch.powf(self.zoom_speed), pointer);
         }
 
-        // Dropping a PDF on the window opens it.
-        let dropped = ctx.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_path_buf()));
-        if let Some(path) = dropped {
-            self.unless_unsaved(Discarding::Open(path));
+        if let Some((paths, total, pointer)) = ctx.input(|i| {
+            let files = &i.raw.dropped_files;
+            (!files.is_empty()).then(|| {
+                let paths = files.iter().take(insert_image::MAX_PASTED_FILES).map(|f| f.path().to_path_buf()).collect();
+                (paths, files.len(), i.pointer.latest_pos())
+            })
+        }) {
+            self.drop_files(paths, total, pointer);
         }
     }
 }

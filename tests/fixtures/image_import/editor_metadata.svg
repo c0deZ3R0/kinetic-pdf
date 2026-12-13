@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg"
+     xmlns:inkscape="http://www.inkscape.org/namespaces/inkscape" xmlns:sodipodi="http://sodipodi.sourceforge.net/DTD/sodipodi-0.dtd"
+     xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#" xmlns:dc="http://purl.org/dc/elements/1.1/"
+     xmlns:cc="http://creativecommons.org/ns#" xmlns:editor="urn:example:editor"
+     width="20" height="12" id="sample" inkscape:export-filename="./sample.png" inkscape:export-xdpi="96"
+     data-tool="synthetic" role="img" aria-labelledby="title description">
+  <title id="title">Metadata &amp; drawing</title>
+  <desc id="description">Only one visible blue rectangle.</desc>
+  <metadata><rdf:RDF><cc:Work><dc:title>Sample</dc:title><cc:license rdf:resource="https://example.invalid/license" /></cc:Work></rdf:RDF>
+    <svg:rect id="art" x="12" width="8" height="12" />
+  </metadata>
+  <sodipodi:namedview pagecolor="#fff" inkscape:zoom="2" />
+  <editor:preview><svg:rect x="12" width="8" height="12" /></editor:preview>
+  <g inkscape:groupmode="layer" editor:display="none">
+    <rect id="art" width="8" height="12" fill="#0000ff" aria-label="Blue rectangle" data-note="&quot;quoted&quot; &amp; safe" />
+  </g>
+</svg>

@@ -18,6 +18,7 @@ pub mod document;
 pub mod domain;
 mod erasure;
 pub mod helper;
+pub mod image_import;
 pub mod layering;
 pub mod markup;
 pub mod merge;

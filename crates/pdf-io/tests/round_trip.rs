@@ -1,5 +1,5 @@
 //! Checks that drawing and measurement markups, including group membership,
-//! names and orientation, survive PDF saves and reopens.
+//! names, orientation and reversible clip crops, survive PDF saves and reopens.
 //!
 //! PATH: crates/pdf-io/tests/round_trip.rs
 //! CONSUMED BY: pdf-io integration test runner
@@ -287,6 +287,102 @@ fn a_clip_is_written_as_a_stamp_of_its_drawing_and_reads_back_placed_as_it_was()
     let resources = drawing.get_dictionary(drawing.get_pages()[&1]).unwrap().get(b"Resources").unwrap().as_dict().unwrap();
     let state = resources.get(b"ExtGState").unwrap().as_dict().unwrap().get(b"G0").unwrap();
     assert_eq!(drawing.get_dictionary(state.as_reference().unwrap()).unwrap().get(b"CA").unwrap().as_float().unwrap(), 0.5, "what it refers to came with it");
+}
+
+fn first_stamp(doc: &Document) -> (ObjectId, ObjectId) {
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let stamp = page.get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap();
+    let ap = doc.get_dictionary(stamp).unwrap().get(b"AP").unwrap().as_dict().unwrap();
+    (stamp, ap.get(b"N").unwrap().as_reference().unwrap())
+}
+
+fn array(dict: &pdf_content::lopdf::Dictionary, key: &[u8]) -> Vec<f32> {
+    dict.get(key).unwrap().as_array().unwrap().iter().map(|o| o.as_float().unwrap()).collect()
+}
+
+#[test]
+fn a_rotated_clip_can_be_cropped_saved_and_widened_after_reopening() {
+    let size = [100.0, 50.0];
+    let art = markup_model::ClipArt::new(clip_drawing(size), size);
+    let whole = art.corners(Pt::new(300.0, 100.0), Pt::new(0.0, 1.0), Pt::new(-1.0, 0.0), 0.5);
+    let mut clip = Markup::new(0, MarkupKind::Clip, Geometry::Polygon { pts: whole.clone(), holes: vec![] });
+    clip.extras.clip = Some(art.clone());
+    let mut scales = ScaleStore::default();
+    let scale = Scale::from_ratio(ScaleId::new(), 100.0).unwrap();
+    let scale_id = scale.id;
+    scales.set_scale(scale);
+    scales.set_page_scale(0, Rect::from_corners(Pt::new(0.0, 0.0), Pt::new(612.0, 792.0)), scale_id);
+    let bytes = pdf_io::append(blank_pdf(612, 792), &scales, &pdf_io::write::Changes { viewport_pages: &[0], markups: &[&clip], ..Default::default() }, NOW).unwrap();
+
+    let crop = [10.0, 6.0, 80.0, 40.0];
+    let corners = art.corners_cropped_to(&whole, crop).unwrap();
+    clip.geometry = Geometry::Polygon { pts: corners.clone(), holes: vec![] };
+    clip.extras.clip = Some(art.with_crop(crop));
+    let removed = [pdf_io::write::Removal { page: 0, nm: clip.id.to_nm() }];
+    let changes = |bytes, clip: &Markup| {
+        pdf_io::append(bytes, &scales, &pdf_io::write::Changes { markups: &[clip], removed: &removed, ..Default::default() }, NOW).unwrap()
+    };
+    let inspect = |bytes: &[u8]| {
+        let doc = Document::load_mem(bytes).unwrap();
+        let (stamp, form) = first_stamp(&doc);
+        let stamp = doc.get_dictionary(stamp).unwrap();
+        let form = doc.get_object(form).unwrap().as_stream().unwrap();
+        assert_eq!(array(stamp, b"Rect"), [280.0, 105.0, 297.0, 140.0]);
+        assert_eq!(array(&form.dict, b"BBox"), crop.map(|v| v as f32));
+        assert_eq!(array(&form.dict, b"Matrix"), [0.0, 0.5, -0.5, 0.0, 300.0, 100.0]);
+        let read = pdf_io::read(&doc);
+        assert!(read.skipped.is_empty());
+        assert!(read.scales.page_default(0).is_some());
+        let [back] = read.markups.as_slice() else { panic!("the replaced stamp only") };
+        assert_eq!((back.id, &back.geometry), (clip.id, &clip.geometry));
+        assert!(!back.extras.changed_externally, "our crop on a calibrated page isn't an outside edit");
+        let art = back.extras.clip.as_ref().unwrap();
+        assert_eq!((art.size, art.crop), (size, crop));
+        assert_eq!(art.placement(&corners).unwrap(), [0.0, 0.5, -0.5, 0.0, 300.0, 100.0]);
+        let drawing = Document::load_mem(&art.pdf).unwrap();
+        let page = drawing.get_pages()[&1];
+        assert_eq!(array(drawing.get_dictionary(page).unwrap(), b"MediaBox"), [0.0, 0.0, 100.0, 50.0]);
+        let content = drawing.get_page_content(page);
+        // The original line endpoints are outside the crop, but stay at
+        // their original coordinates in the recovered source.
+        assert_eq!(String::from_utf8_lossy(&content).trim(), "/G0 gs 1 0 0 RG 0 0 m 100 50 l S");
+        let (wider, pts) = markup_model::clip_cropped(art, &corners, 2, Pt::new(297.0, 150.0), 1.0).unwrap();
+        assert_eq!(wider.crop, [10.0, 6.0, 100.0, 40.0]);
+        assert_eq!(pts[1], Pt::new(297.0, 150.0));
+        back.clone()
+    };
+    let bytes = changes(bytes, &clip);
+    let back = inspect(&bytes);
+    let again = inspect(&changes(bytes, &back));
+    assert_eq!(again.extras.clip, back.extras.clip, "rewriting the unchanged clip keeps its recovered source");
+}
+
+#[test]
+fn missing_or_unusable_crop_metadata_uses_the_legacy_form_box() {
+    let art = markup_model::ClipArt::new(clip_drawing([100.0, 50.0]), [100.0, 50.0]);
+    let pts = art.corners(Pt::new(50.0, 50.0), Pt::new(1.0, 0.0), Pt::new(0.0, 1.0), 1.0);
+    let mut clip = Markup::new(0, MarkupKind::Clip, Geometry::Polygon { pts, holes: vec![] });
+    clip.extras.clip = Some(art);
+    let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&clip], ..Default::default() }, NOW).unwrap();
+    for crop in [None, Some([-1.0, 0.0, 50.0, 30.0]), Some([0.0, 0.0, 101.0, 30.0]), Some([1.0, 0.0, 1.0, 30.0]), Some([0.0, 0.0, f32::INFINITY, 30.0])] {
+        let mut doc = Document::load_mem(&bytes).unwrap();
+        let (stamp, form) = first_stamp(&doc);
+        let kpdf = doc.get_dictionary_mut(stamp).unwrap().get_mut(b"KPDF").unwrap().as_dict_mut().unwrap();
+        if let Some(crop) = crop {
+            kpdf.set("Crop", crop.map(Object::Real).to_vec());
+        } else {
+            kpdf.remove(b"Crop");
+            kpdf.remove(b"Source");
+        }
+        let form = doc.get_object_mut(form).unwrap().as_stream_mut().unwrap();
+        form.dict.set("BBox", [10, 5, 90, 35].map(Object::Integer).to_vec());
+        let read = pdf_io::read(&doc);
+        let back = read.markups[0].extras.clip.as_ref().unwrap();
+        assert_eq!(back.size, [80.0, 30.0]);
+        assert!(!back.is_cropped());
+        let drawing = Document::load_mem(&back.pdf).unwrap();
+        assert!(drawing.get_page_content(drawing.get_pages()[&1]).starts_with(b"1 0 0 1 -10 -5 cm\n"));
+    }
 }
 
 #[test]

@@ -3,6 +3,8 @@
 //! CONSUMED BY: tests/control_live.rs (isolated app, worker, and synthetic broker).
 use super::*;
 use serde_json::json;
+#[path = "clips/images.rs"]
+mod images;
 
 pub(super) fn roundtrip(live: &mut Live, dir: &std::path::Path) {
     let path = dir.join("clip-source.pdf");
@@ -234,4 +236,5 @@ pub(super) fn roundtrip(live: &mut Live, dir: &std::path::Path) {
         true,
     );
     live.wait(r);
+    images::roundtrip(live, dir);
 }

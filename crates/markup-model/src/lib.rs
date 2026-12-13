@@ -53,7 +53,7 @@ pub use geom::{Pt, Rect};
 pub use hit::Hit;
 pub use id::{LayerId, MarkupGroupId, MarkupId, PageIndex, ScaleId, ViewportId};
 pub use layers::{next_z, restacked, Layer, LayerStack, Place, Restack};
-pub use markup::{clip_resized, ClipArt, Extras, FillPattern, Geometry, LabelFont, Markup, MarkupKind, MarkupMeta, Slope, Style};
+pub use markup::{clip_cropped, clip_resized, ClipArt, Extras, FillPattern, Geometry, LabelFont, Markup, MarkupKind, MarkupMeta, Slope, Style};
 pub use quantity::{quantities, Measure, Quantities, QuantityError, Totals};
 pub use scale::Scale;
 pub use snap::{Snap, SnapIndex, SnapKind};

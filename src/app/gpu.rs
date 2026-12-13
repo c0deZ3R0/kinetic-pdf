@@ -9,6 +9,7 @@
 //! the page's annotations, pdfium draws the page without them and they're
 //! painted over it. Anything else is left to pdfium, as is every page on a
 //! machine drawing OpenGL in software, or with `KINETIC_PDF_GPU=0`.
+//! Placed clips share one upload per drawing; the visible crop is draw state.
 //!
 //! PATH: src/app/gpu.rs
 //! CONSUMED BY: the viewer, page thumbnails, and document overlays
@@ -1858,8 +1859,8 @@ fn read_clip(pdf: &[u8]) -> Result<Shapes, String> {
 
 /// The drawings of the clips on the pages, on the GPU, by `ClipArt::id`: a
 /// clip is read from the PDF it carries once, on a thread of its own, and
-/// sent up a piece a frame like a page. Moving or resizing one only changes
-/// the matrix it's drawn through, so nothing is read or sent again.
+/// sent up a piece a frame like a page. Moving, resizing or cropping one
+/// changes draw parameters only, so nothing is read or sent again.
 #[derive(Default)]
 pub(super) struct ClipDrawings {
     loader: Option<ClipLoader>,
@@ -1995,17 +1996,23 @@ impl Gpu {
     }
 
     /// Paints a clip's drawing, `to_screen` taking its points to screen
-    /// points as `[a, b, c, d, e, f]`, within `within` on screen.
-    pub(super) fn paint_clip(&self, painter: &egui::Painter, uploaded: Arc<Uploaded>, to_screen: [f32; 6], within: Rect) {
+    /// points as `[a, b, c, d, e, f]`, within `within` on screen. The crop
+    /// stays in drawing points, separate from the screen-aligned viewport.
+    pub(super) fn paint_clip(&self, painter: &egui::Painter, uploaded: Arc<Uploaded>, to_screen: [f64; 6], within: Rect, crop: Option<[f32; 4]>, dim_hidden: bool) {
         let renderer = Arc::clone(&self.renderer);
         let callback = egui_glow::CallbackFn::new(move |info, painter| {
-            let ppp = info.pixels_per_point;
+            let ppp = f64::from(info.pixels_per_point);
             let viewport = info.viewport_in_pixels();
             let [a, b, c, d, e, f] = to_screen;
-            let to_pixels = [a * ppp, b * ppp, c * ppp, d * ppp, e * ppp - viewport.left_px as f32, f * ppp - viewport.top_px as f32];
+            let to_pixels = [a * ppp, b * ppp, c * ppp, d * ppp, e * ppp - f64::from(viewport.left_px), f * ppp - f64::from(viewport.top_px)].map(|v| v as f32);
             // Pixels a point of the drawing covers, for its hairlines.
-            let scale = (a * d - b * c).abs().sqrt() * ppp;
-            renderer.paint(painter.gl(), &uploaded, &[], to_pixels, [viewport.width_px as f32, viewport.height_px as f32], scale);
+            let scale = ((a * d - b * c).abs().sqrt() * ppp) as f32;
+            let screen = [viewport.width_px as f32, viewport.height_px as f32];
+            if let Some(crop) = crop {
+                renderer.paint_cropped(painter.gl(), &uploaded, to_pixels, screen, scale, crop, if dim_hidden { 0.25 } else { 0.0 });
+            } else {
+                renderer.paint(painter.gl(), &uploaded, &[], to_pixels, screen, scale);
+            }
         });
         painter.add(egui::PaintCallback { rect: within, callback: Arc::new(callback) });
     }

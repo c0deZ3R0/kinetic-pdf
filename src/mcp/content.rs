@@ -1,16 +1,17 @@
 //! MCP tool for the content area: `kinetic_content`, which erases, cuts, clips
-//! and pastes regions of a page.
+//! and pastes regions of a page, and imports images as editable clips.
 //!
 //! A cut or clip is lifted in the background. The tool waits for it (up to
 //! 25 seconds, asking `status`), and for a clip asked for as an image, waits
 //! for the render and attaches the PNG, so either is one call. Replies are
 //! `{target, dirty, data}` as the other area tools give, with `lift` added for
-//! a cut or clip. No document logic lives here.
+//! a cut or clip. Image writes return an operation to poll; only decoded
+//! image bytes cross into the app. No document logic lives here.
 //!
 //! PATH: src/mcp/content.rs
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
 use super::*;
-use control::content::{LiftStatus, Reply, Request as Content};
+use control::content::{ImagePayload, LiftStatus, Reply, Request as Content, MAX_IMAGE_REQUEST_BYTES};
 use control::{Command, Data, DocumentTarget, Error, ErrorCode, Request};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Deserialize;
@@ -29,14 +30,72 @@ struct Call {
     /// The document target from the latest inspect or reply. Required except
     /// for `status`.
     target: Option<DocumentTarget>,
+    #[serde(deserialize_with = "read_content")]
+    #[schemars(schema_with = "content_schema")]
     request: Content,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(tag = "format", rename_all = "snake_case", deny_unknown_fields)]
+enum WireImage {
+    Png { data_base64: String },
+    Jpeg { data_base64: String },
+    Svg { text: String },
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
+enum ImageRequest {
+    InsertImage { page: u32, image: WireImage, at: [f32; 2], width: Option<f64>, rotation: Option<f64> },
+    ReplaceImage { id: String, image: WireImage },
+}
+
+fn decode_image(image: WireImage) -> Result<ImagePayload, String> {
+    let bounded = |text: &str| {
+        if text.is_empty() { Err("Image data is empty".to_owned()) }
+        else if text.len() > MAX_IMAGE_REQUEST_BYTES { Err("Image payload exceeds the 2 MiB MCP request limit (including base64 and JSON)".to_owned()) }
+        else { Ok(()) }
+    };
+    let decode = |data: String| {
+        bounded(&data)?;
+        BASE64_STANDARD.decode(data).map_err(|e| format!("Invalid image data_base64: {e}"))
+    };
+    Ok(match image {
+        WireImage::Png { data_base64 } => ImagePayload::Png { bytes: decode(data_base64)? },
+        WireImage::Jpeg { data_base64 } => ImagePayload::Jpeg { bytes: decode(data_base64)? },
+        WireImage::Svg { text } => { bounded(&text)?; ImagePayload::Svg { bytes: text.into_bytes() } }
+    })
+}
+
+fn read_content<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Content, D::Error> {
+    use serde::de::Error as _;
+    let value = Value::deserialize(deserializer)?;
+    if matches!(value.get("operation").and_then(Value::as_str), Some("insert_image" | "replace_image")) {
+        let request = serde_json::from_value(value).map_err(D::Error::custom)?;
+        Ok(match request {
+            ImageRequest::InsertImage { page, image, at, width, rotation } => Content::InsertImage { page, image: decode_image(image).map_err(D::Error::custom)?, at, width, rotation },
+            ImageRequest::ReplaceImage { id, image } => Content::ReplaceImage { id, image: decode_image(image).map_err(D::Error::custom)? },
+        })
+    } else {
+        serde_json::from_value(value).map_err(D::Error::custom)
+    }
+}
+
+fn content_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut schema = Content::json_schema(generator);
+    let image = generator.subschema_for::<WireImage>().to_value();
+    let branches = schema.get_mut("oneOf").and_then(Value::as_array_mut).expect("tagged content request schema");
+    for branch in branches {
+        if let Some(field) = branch.pointer_mut("/properties/image") { *field = image.clone(); }
+    }
+    schema
 }
 
 pub(super) fn tools() -> Vec<Tool> {
     let schema = serde_json::from_value(schemars::schema_for!(Call).to_value()).expect("object schema");
     let tool = Tool::new(
         NAME,
-        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. place_batch captures up to 16 regions from one initial document state, then places them together as one undo step without changing the clipboard. Poll the returned operation or cancel_batch while pending. Edits are saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved.",
+        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. place_batch captures up to 16 regions from one initial document state, then places them together as one undo step without changing the clipboard. Poll the returned operation or cancel_batch while pending. Edits are saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved. insert_image places an editable clip at a centre in unrotated PDF points; optional width is in points and rotation is the absolute PDF counterclockwise angle. replace_image swaps the art by markup id without moving the visible frame. Poll the returned operation; its one-item placement receipt contains the id. Neither operation uses the clipboard or a temporary file. Send PNG or JPEG as data_base64, or SVG as text. The entire MCP request is limited to 2 MiB including base64 and JSON; rasters are also limited to 16,777,216 pixels. SVG supports solid paths, primitives, groups, transforms and simple strokes with fill/stroke opacity; no text, gradients, masks, filters, embedded images or external resources.",
         Arc::new(schema),
     );
     vec![tool.annotate(ToolAnnotations::new().destructive(true))]
@@ -141,6 +200,26 @@ mod tests {
         assert!(serde_json::from_value::<Call>(cut).is_ok());
         let typo = json!({"request": {"operation": "erase", "page": 1, "regoin": {}}});
         assert!(serde_json::from_value::<Call>(typo).is_err());
+    }
+
+    #[test]
+    fn image_wire_schema_and_base64_are_strict_and_bounded() {
+        let [tool]: [Tool; 1] = tools().try_into().ok().unwrap();
+        let schema = serde_json::to_string(&tool.input_schema).unwrap();
+        for word in ["insert_image", "replace_image", "data_base64", "text", "rotation"] { assert!(schema.contains(word), "missing {word}"); }
+        let insert = |image| json!({"request":{"operation":"insert_image","page":1,"at":[30,40],"image":image}});
+        let call: Call = serde_json::from_value(insert(json!({"format":"png","data_base64":"AQID"}))).unwrap();
+        assert!(matches!(call.request, Content::InsertImage { image: ImagePayload::Png { bytes }, .. } if bytes == [1,2,3]));
+        for (image, reason) in [
+            (json!({"format":"png","data_base64":"!"}), "data_base64"),
+            (json!({"format":"jpeg","data_base64":""}), "empty"),
+            (json!({"format":"svg","text":"x".repeat(MAX_IMAGE_REQUEST_BYTES + 1)}), "2 MiB"),
+            (json!({"format":"svg","text":"<svg/>","bytes":[1]}), "unknown field"),
+            (json!({"format":"png","bytes":[1]}), "unknown field"),
+        ] {
+            let error = serde_json::from_value::<Call>(insert(image)).err().expect("invalid image payload");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
     }
 
     #[test]

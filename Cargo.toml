@@ -65,6 +65,13 @@ flate2 = "1.1"
 # Geometry cache: faster restoration of large drawing sheets.
 zstd = "0.14"
 png = "0.18"
+# The image importer keeps SVG paths vector-only. usvg, roxmltree and
+# svgtypes are already in the build through resvg; no extra raster/filter/font stack.
+svg2pdf = { version = "0.13", default-features = false }
+roxmltree = "0.20"
+svgtypes = "0.15"
+# Validate JPEGs before embedding their untouched DCT stream; shared with gpu-lines.
+zune-jpeg = "0.5"
 # Reading content streams, references and layers, shared with the GPU
 # prototype. Brings lopdf, which merge.rs uses to rewrite the drawing copy.
 pdf-content = { path = "crates/pdf-content" }

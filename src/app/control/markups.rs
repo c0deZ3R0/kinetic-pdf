@@ -270,7 +270,7 @@ impl App {
     }
 
     /// A measurement by id, refused when its layer is hidden or locked.
-    fn editable_measure(&self, id: &str) -> Result<&markup_model::Markup, Error> {
+    pub(super) fn editable_measure(&self, id: &str) -> Result<&markup_model::Markup, Error> {
         let session = &self.control_document()?.session;
         let measure = markup_model::MarkupId::from_nm(id)
             .and_then(|id| session.measures().get(id))
