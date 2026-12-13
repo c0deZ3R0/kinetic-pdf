@@ -2,6 +2,7 @@
 //! annotations from other PDF readers. Private curves are restored only
 //! while their sampled polygon, polyline, or ink fallback is intact. Clips
 //! recover their whole source from the stamp, keeping the crop reversible.
+//! Count centres are independent of their validated private marker style.
 //!
 //! PATH: crates/pdf-io/src/read.rs
 //! CONSUMED BY: Kinetic PDF's document loaders and PDF persistence tests
@@ -13,7 +14,7 @@ use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, RawValue,
 use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupGroupId, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
-use crate::curve;
+use crate::{count, curve};
 use crate::measure::read_measure;
 use crate::values::{get, number, numbers, parse_pdf_date, read_name, read_points, read_text, resolve, to_raw, unknown_entries};
 use crate::write::kind_name;
@@ -44,7 +45,7 @@ const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
     b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
     b"Corners", b"Crop", b"Source", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
-    curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
+    count::KEY, curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
 
 /// Scales already read, by the object or contents they came from.
@@ -381,6 +382,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
     let text_of = |key: &[u8]| kpdf.and_then(|k| read_text(doc, k, key));
     let style_default = Style::default();
     let border = get(doc, dict, b"BS").and_then(|o| o.as_dict().ok());
+    let width = border.and_then(|b| number(doc, b, b"W")).unwrap_or(1.0);
     let style = Style {
         stroke: colour(doc, dict, b"C").unwrap_or(style_default.stroke),
         fill: colour(doc, dict, b"IC"),
@@ -398,7 +400,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         pattern_colour: kpdf.and_then(|k| colour(doc, k, b"PatternColour")),
         pattern_opacity: kpdf.and_then(|k| number(doc, k, b"PatternOpacity")).map_or(1.0, |v| v as f32),
         pattern_size: kpdf.and_then(|k| number(doc, k, b"PatternSize")).unwrap_or(style_default.pattern_size),
-        width: border.and_then(|b| number(doc, b, b"W")).unwrap_or(1.0),
+        width,
         width_unit: if kpdf.and_then(|k| read_name(doc, k, b"WidthUnit")) == Some(b"Px") { WidthUnit::ScreenPixels } else { WidthUnit::Points },
         dash: border.and_then(|b| b.get(b"D").ok()).and_then(|d| numbers(doc, d)).unwrap_or_default(),
         label_size: kpdf.and_then(|k| number(doc, k, b"LabelSize")).unwrap_or(style_default.label_size),
@@ -407,6 +409,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
             .and_then(|k| read_name(doc, k, b"LabelFont"))
             .and_then(|name| LabelFont::ALL.into_iter().find(|f| f.label().as_bytes() == name))
             .unwrap_or_default(),
+        count_marker: if kind == MarkupKind::Count { kpdf.and_then(|k| count::read(doc, k, width)) } else { None },
     };
     let custom = kpdf
         .and_then(|k| get(doc, k, b"Custom"))
@@ -442,6 +445,11 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         _ => None,
     });
     let mut raw_kpdf = kpdf.map(|k| unknown_entries(k, KPDF_KEYS)).unwrap_or_default();
+    if style.count_marker.is_none() {
+        if let Some(raw) = kpdf.and_then(|k| k.get(count::KEY).ok()).and_then(count::keep_raw) {
+            raw_kpdf.insert(count::KEY.to_vec(), raw);
+        }
+    }
     // Kept for `settle`, which takes them out again: they aren't unknown keys.
     for key in [b"GeomHash".as_slice(), b"Override"] {
         if let Some(value) = kpdf.and_then(|k| k.get(key).ok()) {

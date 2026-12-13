@@ -2,7 +2,8 @@
 //!
 //! Expands modern markup groups at selection boundaries and rejects protected
 //! groups as a unit. The shared Select hit test gives real markups priority
-//! over the outer frame's empty interior.
+//! over the outer frame's empty interior. Whole-count selection changes the
+//! drag target, never the document's group membership.
 //!
 //! PATH: src/app/picked.rs
 //! CONSUMED BY: Page viewer, quantities table, selection commands.
@@ -20,9 +21,24 @@ pub(super) struct Picked {
     /// The one on the page the rest were picked out with.
     with: Option<RowId>,
     rest: Vec<RowId>,
+    /// Explicitly move all centres of this count instead of one vertex.
+    whole_count: Option<MarkupId>,
     /// Where a Shift-click in the table picks out from: the row last clicked
     /// without Shift.
     anchor: Option<RowId>,
+}
+
+/// Only standalone editable counts can be resumed or selected independently.
+pub(super) fn editable_count_len(session: &Session, id: MarkupId) -> usize {
+    let Some(m) = session.measures().get(id) else { return 0 };
+    match &m.geometry {
+        Geometry::Points { pts } if m.kind == markup_model::MarkupKind::Count && m.group_id.is_none() && session.layers().is_editable(m) => pts.len(),
+        _ => 0,
+    }
+}
+
+pub(super) fn can_select_count(session: &Session, id: MarkupId) -> bool {
+    editable_count_len(session, id) > 1
 }
 
 /// `None` means the row or any member is unavailable; an empty list means
@@ -35,6 +51,19 @@ pub(super) fn editable_group(session: &Session, id: MarkupId) -> Option<Vec<Mark
 }
 
 impl App {
+    pub(super) fn whole_count(&self) -> Option<MarkupId> {
+        self.picked.whole_count.filter(|id| self.selecting() && self.active_measure == Some(*id))
+    }
+
+    pub(super) fn select_all_count_items(&mut self, id: MarkupId) {
+        if !self.doc.as_ref().is_some_and(|doc| can_select_count(&doc.session, id)) { return; }
+        self.take_up_select();
+        self.pick(&[RowId::Measure(id)]);
+        self.picked.whole_count = Some(id);
+        self.popup = None;
+        self.toast("Drag any mark to move the whole count. Click a mark to move it individually.".into());
+    }
+
     /// Normalizes both explicit picks and legacy callers that set the primary
     /// row directly. The requested member comes first, followed by its peers.
     fn expand_picked(&self, ids: impl IntoIterator<Item = RowId>) -> Vec<RowId> {
@@ -83,6 +112,7 @@ impl App {
     /// frame, before anything reads what is picked out, so the rest never
     /// come back with the one they were picked with after it was let go.
     pub(super) fn settle_picked(&mut self) {
+        self.picked.whole_count = self.whole_count().filter(|&id| self.doc.as_ref().is_some_and(|doc| can_select_count(&doc.session, id)));
         let pin_is_editable = self.doc.as_ref().is_some_and(|doc| doc.session.pins().iter().any(|pin| {
             Some(pin.id.as_str()) == self.pins.selected.as_deref() && doc.session.layers().is_visible(pin.layer) && !doc.session.layers().is_locked(pin.layer)
         }));
@@ -120,6 +150,7 @@ impl App {
 
     /// Picks these rows and their editable groups, without scrolling to them.
     pub(super) fn pick(&mut self, ids: &[RowId]) {
+        self.picked.whole_count = None;
         self.pins.selected = None;
         let ids = self.expand_picked(ids.iter().copied());
         self.active = None;
@@ -332,9 +363,24 @@ pub(super) fn picks_in_box(doc: &Doc, page: usize, b: &PdfBox, rule: BoxRule) ->
     let session = &doc.session;
     let mut measured = Vec::new();
     let mut seen = HashSet::new();
-    let hits = |geometry: &Geometry| caught(&measurement_outlines(geometry), b, rule);
+    let hits = |m: &markup_model::Markup| {
+        if let (Geometry::Points { pts }, Some(marker)) = (&m.geometry, session.measures().compiled_count_marker(m.id)) {
+            // A count doesn't fill the space between its marks. Select each
+            // mark by its painted extent, rather than by the count's union.
+            let touches = |&p: &markup_model::Pt| {
+                let r = marker.bounds_at(p, m.style.width);
+                match rule {
+                    BoxRule::Inside => b.contains(r.min.x as f32, r.min.y as f32) && b.contains(r.max.x as f32, r.max.y as f32),
+                    BoxRule::Touching => r.min.x <= f64::from(b.right) && r.max.x >= f64::from(b.left)
+                        && r.min.y <= f64::from(b.top) && r.max.y >= f64::from(b.bottom),
+                }
+            };
+            return !pts.is_empty() && match rule { BoxRule::Inside => pts.iter().all(touches), BoxRule::Touching => pts.iter().any(touches) };
+        }
+        caught(&measurement_outlines(&m.geometry), b, rule)
+    };
     for (m, _) in session.measures().iter() {
-        if m.page as usize != page || seen.contains(&m.id) || !session.layers().is_editable(m) || !hits(&m.geometry) {
+        if m.page as usize != page || seen.contains(&m.id) || !session.layers().is_editable(m) || !hits(m) {
             continue;
         }
         let Some(members) = editable_group(session, m.id) else { continue };
@@ -342,7 +388,7 @@ pub(super) fn picks_in_box(doc: &Doc, page: usize, b: &PdfBox, rule: BoxRule) ->
         seen.extend(members.iter().copied());
         // A crossing box can catch any part of the group; a window must
         // contain every member.
-        if rule == BoxRule::Inside && !members.iter().all(|&id| session.measures().get(id).is_some_and(|m| hits(&m.geometry))) {
+        if rule == BoxRule::Inside && !members.iter().all(|&id| session.measures().get(id).is_some_and(hits)) {
             continue;
         }
         measured.push(RowId::Measure(m.id));
@@ -462,6 +508,7 @@ impl App {
         // In a mixed pick, clicking a group first gives it its own frame.
         if !ctrl && hit.is_some() && std::mem::take(&mut self.reshaping.pressed_picked) {
             if let Some(row @ RowId::Measure(id)) = hit {
+                if self.whole_count() == Some(id) { return self.pick(&[row]); }
                 if self.is_grouped_markup(id) && self.selection().and_then(|s| s.group_row()).is_none() {
                     return self.pick(&[row]);
                 }
@@ -523,7 +570,7 @@ impl App {
                 return;
             }
             if let Some(SelectHit::Measure(id, hit)) = hit {
-                if self.is_grouped_markup(id) {
+                if self.whole_count() == Some(id) || self.is_grouped_markup(id) {
                     // A grouped vertex, midpoint or rim is a grab point for
                     // the whole group, never an individual edit handle.
                     self.drag_picked_row(sheet, pos, RowId::Measure(id));

@@ -6,7 +6,8 @@
 //! rather than an empty one.
 //!
 //! Group actions depend on the current selection; image actions depend on
-//! the hit clip. Both are revalidated on use.
+//! the hit clip. Both are revalidated on use. Counts can be selected as a
+//! whole or resumed. Supported vectors can become count-tool drafts.
 //!
 //! PATH: src/app/context.rs
 //! CONSUMED BY: app page and sheet context menus.
@@ -40,6 +41,10 @@ pub(super) enum Target {
 pub(super) enum Action {
     /// Keep it as a tool in the creator.
     AddToTools(Target),
+    /// Snapshot one shape or a selected group as a count symbol.
+    CreateCountTool(Target),
+    SelectAllCountItems(MarkupId),
+    ContinueCount(MarkupId),
     /// Draw the next one the way this one is drawn.
     MakeItTheTool(MarkupId),
     Delete(Target),
@@ -163,6 +168,17 @@ impl App {
                 }
             }
             Action::AddToTools(target) => self.add_to_tools(target),
+            Action::CreateCountTool(target) => self.create_count_tool_from(target),
+            Action::SelectAllCountItems(id) => self.select_all_count_items(id),
+            Action::ContinueCount(id) => {
+                if self.lifecycle.is_structural_save() || !self.doc.as_ref().is_some_and(|doc| picked::editable_count_len(&doc.session, id) > 0) { return; }
+                // add_count_mark appends to the active count on this page. Do
+                // not copy its style into the defaults for subsequent counts.
+                self.set_measure_tool(Some(scale::MeasureTool::Count));
+                self.pick(&[RowId::Measure(id)]);
+                self.popup = None;
+                self.toast("Click to add items to this count. Esc finishes it.".into());
+            }
             Action::MakeItTheTool(id) => {
                 let taken = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).and_then(|m| {
                     let key = ToolKey::of_markup(m)?;

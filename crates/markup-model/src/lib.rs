@@ -15,6 +15,7 @@
 //! - `scale`: scales and calibration, sheet sizes, verification
 //! - `viewport`: per-page viewports and resolving a markup's scale
 //! - `markup`: kinds, geometry, style, metadata and structural group membership
+//! - `count`: validated, sized artwork for explicit count marker styles
 //! - `quantity`: quantities, the `Measure` trait, totals
 //! - `layers`: named layers and what stacks above what
 //! - `hit`: picking vertices, edges and bodies
@@ -30,6 +31,7 @@
 //! vector outlines (src/vectors.rs)
 
 pub mod affine;
+pub mod count;
 pub mod geom;
 pub mod hash;
 pub mod hit;
@@ -49,6 +51,7 @@ pub mod units;
 pub mod viewport;
 
 pub use affine::{box_mapped, Affine};
+pub use count::{CountMarker, CountSymbol};
 pub use geom::{Pt, Rect};
 pub use hit::Hit;
 pub use id::{LayerId, MarkupGroupId, MarkupId, PageIndex, ScaleId, ViewportId};

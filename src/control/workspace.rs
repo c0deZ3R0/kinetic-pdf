@@ -111,6 +111,9 @@ pub struct SavePreset {
     /// For example draw.rectangle, draw.pen, highlight, or measure.area.
     pub kind: String,
     /// Patch only the desired fields, e.g. {"style":{"stroke":[1,0,0],"fill_opacity":0}}.
+    /// Counts accept style.count_marker with size_pt and symbol: {"kind":"plus"}
+    /// or {"kind":"svg","svg":"<svg ...>...</svg>"}. Inline SVG and style are
+    /// validated and saved together; no selection or placement is performed.
     pub settings: Option<serde_json::Value>,
     /// Required to change an existing preset with this group and name.
     #[serde(default)]

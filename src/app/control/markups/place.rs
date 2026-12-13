@@ -83,10 +83,8 @@ impl App {
     }
 
     pub(super) fn configured_placement(&self, item: &Placement) -> Result<(ToolKey, String, ToolSettings), Error> {
-        let (key, kind, mut settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
-        if let Some(patch) = &item.settings {
-            settings = super::super::tools::patched_settings(settings, patch.clone())?;
-        }
+        let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
+        let mut settings = super::super::tools::configured_tool(key, settings, item.settings.clone())?;
         if let Some(name) = &item.name {
             check_label(name)?;
             if key == ToolKey::Highlight || (key == ToolKey::Pin && !item.label.is_empty()) {

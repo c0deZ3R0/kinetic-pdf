@@ -20,7 +20,8 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use markup_model::markup::{MarkupKind as MeasureKind, Slope, Style};
+use markup_model::count::CountMarker;
+use markup_model::markup::{MarkupKind as MeasureKind, Slope, Style, WidthUnit};
 use serde::{Deserialize, Serialize};
 
 use super::*;
@@ -222,6 +223,10 @@ impl ToolSettings {
         if key == ToolKey::Highlight {
             style.stroke = super::notes::COLORS[0].1;
         }
+        if key == ToolKey::Measure(MeasureTool::Count) {
+            style.count_marker = Some(CountMarker::default());
+            style.width_unit = WidthUnit::Points;
+        }
         if key.fills() {
             style.fill = Some(style.stroke);
             // Outlined solidly, filled faintly: the line is what is measured
@@ -235,6 +240,17 @@ impl ToolSettings {
             style.width = if arrow { 1.0 } else { 0.0 };
         }
         ToolSettings { style, defaults: ToolDefaults::default(), depth_m: None, slope: None, text: TextSettings::default() }
+    }
+
+    /// Taking up or saving a Count tool never creates legacy marks. Keep the
+    /// stored recipe untouched until it is edited; document markups still read
+    /// and render an absent marker as legacy.
+    pub(super) fn for_tool(mut self, key: ToolKey) -> Self {
+        if key == ToolKey::Measure(MeasureTool::Count) && self.style.count_marker.is_none() {
+            self.style.count_marker = Some(CountMarker::default());
+            self.style.width_unit = WidthUnit::Points;
+        }
+        self
     }
 
     /// Whether it is still how it started, so the file needn't hold it.
@@ -310,10 +326,17 @@ impl ToolSettings {
     /// Puts these settings on a measurement just drawn, or on one being
     /// changed.
     pub fn apply(&self, markup: &mut markup_model::Markup) {
+        if markup.kind == MeasureKind::Count && markup.style.count_marker != self.style.count_marker {
+            // This edit supersedes even a future marker this version read as legacy.
+            markup.extras.raw_kpdf.remove(b"CountMarker".as_slice());
+        }
         markup.style = self.style.clone();
+        if markup.kind != MeasureKind::Count {
+            markup.style.count_marker = None;
+        }
         // A fill only makes sense on a shape with an inside; the stroke
         // colour leads, so a fill follows it unless one was chosen.
-        if !matches!(markup.geometry, markup_model::Geometry::Polygon { .. } | markup_model::Geometry::CurvedPolygon { .. }) {
+        if markup.kind != MeasureKind::Count && !matches!(markup.geometry, markup_model::Geometry::Polygon { .. } | markup_model::Geometry::CurvedPolygon { .. }) {
             markup.style.fill = None;
         }
         let d = &self.defaults;
@@ -379,6 +402,7 @@ each_setting! {
     label_font: style.label_font;
     label_colour: style.label_colour;
     label_size: style.label_size;
+    count_marker: style.count_marker;
     name: defaults.name;
     description: defaults.description;
     item_code: defaults.item_code;
@@ -422,6 +446,7 @@ fn each_setting_is_listed(s: ToolSettings) {
         label_size: _,
         label_colour: _,
         label_font: _,
+        count_marker: _,
     } = style;
     let ToolDefaults { name: _, description: _, item_code: _, layer: _, layer_colour: _, status: _ } = defaults;
 }
@@ -474,12 +499,13 @@ pub(super) struct Tools {
 
 impl Tools {
     pub fn settings(&self, key: ToolKey) -> ToolSettings {
-        self.changed.get(&key.stored()).cloned().unwrap_or_else(|| ToolSettings::new(key))
+        self.changed.get(&key.stored()).cloned().unwrap_or_else(|| ToolSettings::new(key)).for_tool(key)
     }
 
     /// Changes a tool's settings, and writes them out. Saving is a few
     /// hundred bytes, so it happens on the change rather than being tracked.
     pub fn set(&mut self, key: ToolKey, settings: ToolSettings) {
+        let settings = settings.for_tool(key);
         let stored = key.stored();
         if settings.untouched(key) {
             self.changed.remove(&stored);
@@ -540,6 +566,7 @@ impl Tools {
     /// second one.
     pub fn save_tool(&mut self, name: &str, group: &str, key: ToolKey, mut settings: ToolSettings) {
         if !key.is_storable() { return; }
+        settings = settings.for_tool(key);
         let name = name.trim().to_owned();
         // What the tool is called is what its measurements are called: the
         // name given here is the one that shows in the quantities table, so a
@@ -559,6 +586,7 @@ impl Tools {
             return false;
         }
         let Some(tool) = self.saved.get_mut(at) else { return false };
+        settings = settings.for_tool(key);
         settings.defaults.name = name.trim().to_owned();
         *tool = SavedTool { name: name.trim().to_owned(), group: group.trim().to_owned(), key: key.stored(), settings };
         self.unsaved = true;
@@ -605,8 +633,20 @@ impl Tools {
         if incoming.is_empty() {
             return Err("that file doesn't hold any tools".to_owned());
         }
-        let incoming: Vec<_> = incoming.into_iter().filter(|tool| tool.key != "measure.cutout").collect();
+        let incoming: Vec<_> = incoming.into_iter().filter(|tool| tool.key != "measure.cutout").map(|mut tool| {
+            if let Some(key) = tool.key() { tool.settings = tool.settings.for_tool(key); }
+            tool
+        }).collect();
         if incoming.is_empty() { return Err("that file has no tools this app can keep".to_owned()); }
+        // Validate the whole import before replacing any existing tools.
+        for tool in &incoming {
+            if let Some(marker) = &tool.settings.style.count_marker {
+                if tool.key != "measure.count" {
+                    return Err(format!("Tool {:?}: only Count tools accept a count symbol", tool.name));
+                }
+                marker.validate_style(&tool.settings.style).map_err(|e| format!("Count tool {:?}: {e}", tool.name))?;
+            }
+        }
         let taken = incoming.len();
         for tool in incoming {
             match self.saved.iter_mut().find(|t| t.name == tool.name && t.group == tool.group) {
@@ -736,7 +776,7 @@ const SCHEMA: &str = r##"{
               "fill": {
                 "oneOf": [{ "$ref": "#/$defs/colour" }, { "type": "null" }],
                 "default": null,
-                "description": "The inside's colour, or null for a shape with nothing in it. Only shapes with an inside are filled: areas, rectangles and ellipses."
+                "description": "Interior colour for fills, including closed count symbols. Null leaves built-in count symbols unfilled and keeps imported SVG fills in the stroke colour."
               },
               "fill_opacity": { "$ref": "#/$defs/fraction", "default": 1, "description": "The inside's own transparency, apart from the line's." },
               "pattern": {
@@ -756,6 +796,28 @@ const SCHEMA: &str = r##"{
                 "items": { "type": "number", "minimum": 0 },
                 "default": [],
                 "description": "Dash and gap lengths in PDF points. Empty for a solid line."
+              },
+              "count_marker": {
+                "description": "Count only. A page-aligned symbol centred at each count point. Legacy markups read null; new tools default to a 10 pt plus.",
+                "default": null,
+                "oneOf": [
+                  { "type": "null" },
+                  {
+                    "type": "object", "required": ["size_pt", "symbol"], "additionalProperties": false,
+                    "properties": {
+                      "size_pt": { "type": "number", "minimum": 0.1, "maximum": 1000, "default": 10, "description": "The largest nominal symbol dimension in PDF points, excluding stroke thickness." },
+                      "symbol": {
+                        "oneOf": [
+                          { "type": "object", "required": ["kind"], "additionalProperties": false, "properties": { "kind": { "enum": ["plus", "x", "circle", "square", "triangle", "diamond"] } } },
+                          { "type": "object", "required": ["kind", "svg"], "additionalProperties": false, "properties": {
+                            "kind": { "const": "svg" },
+                            "svg": { "type": "string", "description": "Inline, self-contained monochrome SVG source, not a filename or URL (64 KiB UTF-8 max). Active content and references are not supported." }
+                          } }
+                        ]
+                      }
+                    }
+                  }
+                ]
               },
               "label_size": { "type": "number", "minimum": 1, "default": 10, "description": "The quantity's size, in points on the page." },
               "label_colour": {

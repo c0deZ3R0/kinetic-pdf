@@ -95,6 +95,11 @@ fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
             }
         }
     }
+    if m.kind == Kind::Count && patch.pointer("/style/count_marker").is_some() {
+        // Explicit replacement/clear supersedes preserved future-version PDF
+        // artwork, including when its unsupported marker read back as None.
+        restyled.extras.raw_kpdf.remove(b"CountMarker".as_slice());
+    }
     Ok(restyled)
 }
 

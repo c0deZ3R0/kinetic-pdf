@@ -330,7 +330,7 @@ impl App {
                     detail: kept.detail(),
                     shortcut: None,
                     icon: kept.key.map(|key| self.key_icon(key)),
-                    preview: self.tools.saved_tool(kept.at).map(|tool| tool.settings.clone()),
+                    preview: self.tools.saved_tool(kept.at).and_then(|tool| Some(tool.settings.clone().for_tool(tool.key()?))),
                     // Like the tools among the commands: nothing to draw on
                     // without a document.
                     enabled: self.doc.is_some() && kept.key.is_some(),
