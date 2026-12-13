@@ -1,6 +1,6 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
-//! keeping textures within budget, drawing markup overlays, and routing page
-//! gestures including open split paths and a selected clip's crop draft.
+//! keeping source-page textures within budget, drawing markup overlays, and routing
+//! page gestures including open split paths and a selected clip's crop draft.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -918,7 +918,7 @@ impl App {
         // back to shows at once rather than waiting to be read again. A page
         // with none kept is asked about again every few seconds: one may have
         // been kept since, by the page being drawn here or by pdfium.
-        for &page in order.iter().chain(&ahead) {
+        for &page in &wanted_pages {
             let asked = doc.render.thumbs_asked.get(&page).copied();
             if !doc.render.thumbnails.contains_key(&page) && asked.is_none_or(|asked| now - asked >= THUMBNAIL_RETRY) {
                 doc.render.thumbs_asked.insert(page, now);
@@ -933,7 +933,11 @@ impl App {
         // blanks. One at a time, and it stops as soon as the view wants
         // anything.
         if sharp && !holding && !self.palette.open && self.tool_creator.is_none() {
-            gpu::read_a_thumbnail_ahead(doc, first, now);
+            // The thumbnail reader walks source pages, not sheet positions.
+            // A newly inserted blank has no source page to anchor it.
+            if let Some(page) = doc.sheet_file_page(first).or_else(|| wanted_pages.first().copied()) {
+                gpu::read_a_thumbnail_ahead(doc, page, now);
+            }
         }
         self.pacer.mark("wanted");
 

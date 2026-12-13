@@ -428,6 +428,10 @@ pub(super) fn thumbnail_size(page: egui::Vec2) -> [u32; 2] {
     [THUMBNAIL_WIDTH, (height as u32).clamp(1, 4 * THUMBNAIL_WIDTH)]
 }
 
+#[cfg(test)]
+#[path = "sheet_deletion_tests.rs"]
+mod sheet_deletion_tests;
+
 /// Reads pages' thumbnails back from the page cache, off the thread that
 /// draws: they're small, but a hundred of them is still a hundred reads.
 pub(super) struct Thumbnails {
