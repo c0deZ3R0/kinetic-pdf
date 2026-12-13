@@ -7,6 +7,8 @@ use super::*;
 use crate::markup::RawValue;
 use crate::{LayerId, ScaleId, ScaleRef, Slope};
 
+mod curved;
+
 fn points(coords: &[(f64, f64)]) -> Vec<Pt> {
     coords.iter().map(|&(x, y)| Pt::new(x, y)).collect()
 }
@@ -218,7 +220,7 @@ fn crossed_ambiguous_kinds_and_opaque_data_are_not_rewritten() {
     assert_eq!(split_markup(&raw, &miss), SplitResult::Miss);
     let box_markup = polygon(MarkupKind::Box, SQUARE, vec![]);
     assert_eq!(split_markup(&box_markup, &cutter), SplitResult::Unsupported);
-    let curved = Markup::new(0, MarkupKind::Polylength, Geometry::CurvedPath {
+    let curved = Markup::new(0, MarkupKind::Arrow, Geometry::CurvedPath {
         anchors: points(&[(0.0, 0.0), (8.0, 0.0)]), controls: vec![Some(Pt::new(4.0, 4.0))],
     });
     assert_eq!(split_markup(&curved, &points(&[(4.0, 1.0), (4.0, 3.0)])), SplitResult::Unsupported);

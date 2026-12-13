@@ -3,7 +3,8 @@
 //! Pure functions of a markup and the scale it resolves to. Stored numbers
 //! are only ever a cache of these. A shape that can't give a trustworthy
 //! number -- an area whose outline crosses itself, a cutout outside its area --
-//! gives an error for the UI to show, never a wrong number.
+//! gives an error for the UI to show. Curved rings use samples for validation,
+//! but integrate the original quadratic edges for area and volume.
 //!
 //! PATH: crates/markup-model/src/quantity.rs
 //! CONSUMED BY: the app's measurement tools, summaries, PDF labels, and `split` (polygon validation).
@@ -217,6 +218,19 @@ pub(crate) fn valid_rings(pts: &[Pt], holes: &[Vec<Pt>]) -> Result<(Vec<Pt>, Vec
     Ok((outline, holes))
 }
 
+/// Green's theorem: relative to its chord, a quadratic contributes two
+/// thirds of the signed triangle formed by the start, control and end.
+/// Sum signed contributions before taking the magnitude so inward bends
+/// subtract and either ring winding works, including two-anchor lenses.
+fn curved_ring_area(pts: &[Pt], controls: &[Option<Pt>]) -> f64 {
+    let correction: f64 = controls.iter().enumerate().filter_map(|(i, control)| {
+        let c = (*control)?;
+        let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+        Some((c - a).cross(b - a))
+    }).sum();
+    (geom::signed_area(pts) + correction / 3.0).abs()
+}
+
 impl Measure for Areal {
     fn quantities(&self, m: &Markup, scale: Option<&Scale>) -> Result<Quantities, QuantityError> {
         let (outline, holes) = match &m.geometry {
@@ -233,7 +247,14 @@ impl Measure for Areal {
             return Err(QuantityError::NotFinite);
         }
         let Some((sx, sy)) = per_point(scale) else { return Ok(uncalibrated()) };
-        let plan_points2 = geom::signed_area(&outline).abs() - holes.iter().map(|h| geom::signed_area(h).abs()).sum::<f64>();
+        let plan_points2 = match &m.geometry {
+            Geometry::CurvedPolygon { pts, controls, holes, hole_controls } => {
+                curved_ring_area(pts, controls) - holes.iter().zip(hole_controls).map(|(h, slots)| curved_ring_area(h, slots)).sum::<f64>()
+            }
+            _ => geom::signed_area(&outline).abs() - holes.iter().map(|h| geom::signed_area(h).abs()).sum::<f64>(),
+        };
+        if !plan_points2.is_finite() { return Err(QuantityError::NotFinite); }
+        if plan_points2 < 0.0 { return Err(QuantityError::WrongGeometry); }
         let plan = plan_points2 * sx * sy;
         Ok(Quantities {
             area_m2: Some(plan * slope),

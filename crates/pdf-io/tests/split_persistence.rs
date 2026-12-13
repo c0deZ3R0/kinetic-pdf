@@ -1,4 +1,4 @@
-//! Verify that saved split pieces carry independent identities and recalculated quantities.
+//! Verify that saved split pieces carry independent identities, editable curves and recalculated quantities.
 //!
 //! PATH: crates/pdf-io/tests/split_persistence.rs
 //! CONSUMED BY: Cargo's pdf-io integration tests.
@@ -38,6 +38,37 @@ fn split_foreign_line_can_save_then_remove_one_piece_without_affecting_its_sibli
     let saved = load(&bytes);
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].id, parts[1].id);
+}
+
+#[test]
+fn split_saved_curves_keep_editable_controls_after_an_independent_edit_and_reopen() {
+    let p = Pt::new;
+    let scales = ScaleStore::default();
+    let load = |bytes: &[u8]| read(&Document::load_mem(bytes).unwrap()).markups;
+    for (kind, geometry) in [
+        (MarkupKind::Polylength, Geometry::CurvedPath { anchors: vec![p(10., 40.), p(90., 40.)], controls: vec![Some(p(50., 80.))] }),
+        (MarkupKind::Area, Geometry::polygon_with_controls(vec![p(10., 10.), p(90., 10.), p(90., 40.), p(10., 40.)], vec![None, None, Some(p(50., 80.)), None], vec![], vec![])),
+    ] {
+        let source = Markup::new(0, kind, geometry);
+        let bytes = append(blank_page_pdf(100, 100), &scales, &Changes { markups: &[&source], ..Default::default() }, 0).unwrap();
+        let loaded = load(&bytes).pop().unwrap();
+        let SplitResult::Pieces(parts) = split_markup(&loaded, &[p(50., 0.), p(50., 90.)]) else { panic!("saved {kind:?} did not split") };
+        assert_eq!(parts.len(), 2);
+        let removal = |m: &Markup| Removal { page: 0, nm: m.id.to_nm() };
+        let bytes = append(bytes, &scales, &Changes { markups: &[&parts[0], &parts[1]], removed: &[removal(&source)], ..Default::default() }, 1).unwrap();
+        let mut edited = load(&bytes).into_iter().find(|m| m.id == parts[0].id).unwrap();
+        let controls = match &mut edited.geometry {
+            Geometry::CurvedPath { controls, .. } | Geometry::CurvedPolygon { controls, .. } => controls,
+            _ => panic!("curve became a sampled outline"),
+        };
+        controls.iter_mut().flatten().next().unwrap().y += 2.;
+        let bytes = append(bytes, &scales, &Changes { markups: &[&edited], removed: &[removal(&edited)], ..Default::default() }, 2).unwrap();
+        let restored = load(&bytes);
+        assert_eq!(restored.len(), 2);
+        for expected in [&edited, &parts[1]] {
+            assert_eq!(restored.iter().find(|m| m.id == expected.id).unwrap().geometry, expected.geometry);
+        }
+    }
 }
 
 #[test]

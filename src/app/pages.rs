@@ -1727,10 +1727,13 @@ impl App {
             self.update_curve_press(curve_started, double_clicked, clicked);
             self.curve_capture = ctx.input(|i| i.pointer.primary_down() && i.focused);
         } else if self.measure_tool == Some(MeasureTool::Split) {
-            // egui reports a double click on release. Unlike measurement
-            // presses, Split needs that signal even on a later frame.
-            if let Some((sheet, pos)) = clicked.filter(|_| focused) {
-                self.split_click(sheet, pos, double_clicked);
+            // Place on press even if the gesture becomes a drag. Only the
+            // double-click finish waits for egui's release notification.
+            if let Some((sheet, pos)) = pressed.filter(|_| focused) {
+                self.split_press(sheet, pos);
+            }
+            if focused && double_clicked && clicked.is_some() {
+                self.split_double_click();
             }
         } else if let Some((sheet, pos)) = pressed.filter(|_| self.measure_tool.is_some_and(|t| t.kind().is_some())) {
             self.measure_click(sheet, pos, double_clicked);
