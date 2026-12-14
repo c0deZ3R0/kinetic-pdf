@@ -5,8 +5,8 @@
 //! 25 seconds, asking `status`), and for a clip asked for as an image, waits
 //! for the render and attaches the PNG, so either is one call. Replies are
 //! `{target, dirty, data}` as the other area tools give, with `lift` added for
-//! a cut or clip. Image writes return an operation to poll; only decoded
-//! image bytes cross into the app. No document logic lives here.
+//! a cut or clip. Image writes return an operation to poll; large images
+//! are staged in bounded chunks by the selected window. No document logic lives here.
 //!
 //! PATH: src/mcp/content.rs
 //! CONSUMED BY: src/mcp/mod.rs (discovery and dispatch)
@@ -41,6 +41,7 @@ enum WireImage {
     Png { data_base64: String },
     Jpeg { data_base64: String },
     Svg { text: String },
+    Upload { upload_id: String },
 }
 
 #[derive(Deserialize)]
@@ -63,6 +64,7 @@ fn decode_image(image: WireImage) -> Result<ImagePayload, String> {
     Ok(match image {
         WireImage::Png { data_base64 } => ImagePayload::Png { bytes: decode(data_base64)? },
         WireImage::Jpeg { data_base64 } => ImagePayload::Jpeg { bytes: decode(data_base64)? },
+        WireImage::Upload { upload_id } => ImagePayload::Upload { upload_id },
         WireImage::Svg { text } => { bounded(&text)?; ImagePayload::Svg { bytes: text.into_bytes() } }
     })
 }
@@ -86,7 +88,10 @@ fn content_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema
     let image = generator.subschema_for::<WireImage>().to_value();
     let branches = schema.get_mut("oneOf").and_then(Value::as_array_mut).expect("tagged content request schema");
     for branch in branches {
-        if let Some(field) = branch.pointer_mut("/properties/image") { *field = image.clone(); }
+        // Clip's `image` is a boolean, not an image payload.
+        if branch.pointer("/properties/image/$ref").is_some() {
+            branch["properties"]["image"] = image.clone();
+        }
     }
     schema
 }
@@ -95,7 +100,7 @@ pub(super) fn tools() -> Vec<Tool> {
     let schema = serde_json::from_value(schemars::schema_for!(Call).to_value()).expect("object schema");
     let tool = Tool::new(
         NAME,
-        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. place_batch captures up to 16 regions from one initial document state, then places them together as one undo step without changing the clipboard. Poll the returned operation or cancel_batch while pending. Edits are saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved. insert_image places an editable clip at a centre in unrotated PDF points; optional width is in points and rotation is the absolute PDF counterclockwise angle. replace_image swaps the art by markup id without moving the visible frame. Poll the returned operation; its one-item placement receipt contains the id. Neither operation uses the clipboard or a temporary file. Send PNG or JPEG as data_base64, or SVG as text. The entire MCP request is limited to 2 MiB including base64 and JSON; rasters are also limited to 16,777,216 pixels. SVG supports solid paths, primitives, groups, transforms and simple strokes with fill/stroke opacity; no text, gradients, masks, filters, embedded images or external resources.",
+        "Change a page's own drawing as the Erase, Cut and Clip tools do. erase covers a region of the drawing with paper (markups stay); cut copies that drawing to the clipboard and erases it, and with place_at puts it down elsewhere; clip copies a region with everything over it, with place_at puts it down as a clip markup, and with image returns a PNG of it; paste puts the clipboard down. Regions are a rect or an outline in unrotated PDF points. place_batch captures up to 16 regions from one initial document state, then places them together as one undo step without changing the clipboard. Poll the returned operation or cancel_batch while pending. Edits are saved only when the file is. After an erase, renders and vector reads of that page are refused until the file is saved. insert_image places an editable clip at a centre in unrotated PDF points; optional width is in points and rotation is the absolute PDF counterclockwise angle. replace_image swaps the art by markup id without moving the visible frame. Poll the returned operation; its one-item placement receipt contains the id. Neither operation uses the clipboard or a temporary file. Send PNG or JPEG as data_base64, or SVG as text. For larger images use upload_image (1 MiB decoded chunks, 32 MiB total, SVG 2 MiB), then image {format:upload, upload_id:...} once complete. One single-use upload per window, expires after five idle minutes. Native clients can also stage raw bytes via the authenticated /image-chunk endpoint (docs/AUTOMATION.md). No paths. The entire MCP request is limited to 2 MiB including base64 and JSON; rasters are also limited to 16,777,216 pixels. SVG supports solid paths, primitives, groups, transforms and simple strokes with fill/stroke opacity; no text, gradients, masks, filters, embedded images or external resources.",
         Arc::new(schema),
     );
     vec![tool.annotate(ToolAnnotations::new().destructive(true))]
@@ -203,14 +208,30 @@ mod tests {
     }
 
     #[test]
+    fn chunk_bytes_are_decoded_before_dispatch_and_remain_base64_on_the_wire() {
+        use control::content::MAX_CHUNK_BYTES;
+        let call = |data: String| json!({"request":{"operation":"upload_image","offset":0,"total_bytes":MAX_CHUNK_BYTES,"data_base64":data}});
+        let encoded = BASE64_STANDARD.encode(vec![42; MAX_CHUNK_BYTES]);
+        let parsed: Call = serde_json::from_value(call(encoded.clone())).unwrap();
+        assert!(matches!(&parsed.request, Content::UploadImage { bytes, .. } if bytes.len() == MAX_CHUNK_BYTES && bytes[0] == 42));
+        assert_eq!(serde_json::to_value(&parsed.request).unwrap()["data_base64"], encoded);
+        // One extra decoded byte may fit the same padded wire length.
+        for data in [String::new(), "!?".into(), BASE64_STANDARD.encode(vec![0; MAX_CHUNK_BYTES + 1])] {
+            assert!(serde_json::from_value::<Call>(call(data)).is_err());
+        }
+    }
+
+    #[test]
     fn image_wire_schema_and_base64_are_strict_and_bounded() {
         let [tool]: [Tool; 1] = tools().try_into().ok().unwrap();
         let schema = serde_json::to_string(&tool.input_schema).unwrap();
-        for word in ["insert_image", "replace_image", "data_base64", "text", "rotation"] { assert!(schema.contains(word), "missing {word}"); }
+        assert_eq!(schema.matches("#/$defs/WireImage").count(), 2);
+        for word in ["insert_image", "replace_image", "upload_image", "cancel_upload", "upload_id", "data_base64", "text", "rotation"] { assert!(schema.contains(word), "missing {word}"); }
         let insert = |image| json!({"request":{"operation":"insert_image","page":1,"at":[30,40],"image":image}});
         let call: Call = serde_json::from_value(insert(json!({"format":"png","data_base64":"AQID"}))).unwrap();
         assert!(matches!(call.request, Content::InsertImage { image: ImagePayload::Png { bytes }, .. } if bytes == [1,2,3]));
         for (image, reason) in [
+            (json!({"format":"path","path":"local.png"}), "unknown variant"),
             (json!({"format":"png","data_base64":"!"}), "data_base64"),
             (json!({"format":"jpeg","data_base64":""}), "empty"),
             (json!({"format":"svg","text":"x".repeat(MAX_IMAGE_REQUEST_BYTES + 1)}), "2 MiB"),

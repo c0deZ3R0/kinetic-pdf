@@ -3,9 +3,12 @@
 //! metrics once it's wanted.
 //!
 //! Finding them reads only the few bytes of each file that name it -- its
-//! table directory and its `name`, `OS/2` and `head` tables -- so looking
+//! table directory and its `name` and `OS/2` tables -- so looking
 //! through a few hundred fonts takes milliseconds, not the seconds reading
-//! them whole would. A face is read whole only when text is set in it.
+//! them whole would. Collection members become standalone programs on demand.
+//!
+//! PATH: crates/text-layout/src/fonts.rs
+//! CONSUMED BY: layout, font picker, MCP workspace and PDF text writer
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use skrifa::instance::{LocationRef, Size};
+use skrifa::raw::TableProvider;
 use skrifa::{FontRef, MetadataProvider};
 
 /// One face of an installed font, as found.
@@ -20,11 +24,15 @@ use skrifa::{FontRef, MetadataProvider};
 pub struct FontEntry {
     /// The family it's one of: the name a font menu lists.
     pub family: String,
+    pub weight: u16,
+    pub restriction: Option<&'static str>,
     pub bold: bool,
     pub italic: bool,
     /// Its PostScript name, which a PDF names it by.
     pub postscript: String,
+    /// Stable face key used by the viewer and PDF font caches.
     pub path: PathBuf,
+    collection: Option<(PathBuf, u32)>,
     /// Its glyphs are CFF outlines, in an OpenType file, rather than
     /// TrueType ones: a PDF embeds the two differently.
     pub cff: bool,
@@ -52,8 +60,12 @@ pub struct Face {
 
 impl Face {
     /// `data` read as a face, if it reads as one.
-    pub fn read(entry: FontEntry, data: Vec<u8>) -> Option<Face> {
+    pub fn read(mut entry: FontEntry, data: Vec<u8>) -> Option<Face> {
         let font = FontRef::new(&data).ok()?;
+        // Recheck the actual bytes, including faces recovered from a PDF.
+        let os2 = font.os2().ok()?;
+        if restriction(os2.fs_type()).is_some() { return None; }
+        entry.weight = os2.us_weight_class();
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
         let em = f32::from(metrics.units_per_em.max(1));
         let underline = metrics.underline.map_or((-0.1 * em, 0.05 * em), |u| (u.offset, u.thickness));
@@ -98,8 +110,10 @@ impl Face {
 /// Every font found, the faces read so far, and faces not installed here
 /// taken out of the files that embed them.
 pub struct Catalogue {
-    entries: Vec<FontEntry>,
-    read: Mutex<HashMap<PathBuf, Option<Arc<Face>>>>,
+    installed: Vec<FontEntry>,
+    /// Indices into installed, at most one usable face per bold/italic pair.
+    families: HashMap<String, Vec<usize>>,
+    read: Vec<OnceLock<Option<Arc<Face>>>>,
     embedded: Mutex<Vec<Arc<Face>>>,
 }
 
@@ -122,36 +136,59 @@ fn font_folders() -> Vec<PathBuf> {
 }
 
 impl Catalogue {
-    /// The fonts in `folders` that may be embedded in a PDF. Font collections
-    /// (`.ttc`) are passed over: a PDF can't embed one as it is.
+    /// Index installed faces, keeping restricted ones out of selection.
     pub fn scan(folders: &[PathBuf]) -> Catalogue {
         let mut entries = Vec::new();
         for folder in folders {
             let Ok(files) = std::fs::read_dir(folder) else { continue };
             for file in files.flatten() {
                 let path = file.path();
-                let font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"));
-                if font {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+                if matches!(ext.as_str(), "ttf" | "otf" | "ttc" | "otc") {
                     entries.extend(describe(&path));
                 }
             }
         }
-        entries.sort_by(|a, b| a.family.to_lowercase().cmp(&b.family.to_lowercase()).then(a.bold.cmp(&b.bold)).then(a.italic.cmp(&b.italic)));
-        entries.dedup_by(|a, b| a.family == b.family && a.bold == b.bold && a.italic == b.italic);
-        Catalogue { entries, read: Mutex::new(HashMap::new()), embedded: Mutex::new(Vec::new()) }
+        entries.sort_by_cached_key(|e| (e.family.to_lowercase(), e.bold, e.italic, e.weight.abs_diff(if e.bold { 700 } else { 400 }), e.path.clone()));
+        let mut families = HashMap::<String, Vec<usize>>::new();
+        for (i, entry) in entries.iter().enumerate().filter(|(_, e)| e.restriction.is_none()) {
+            let indices = families.entry(entry.family.to_ascii_lowercase()).or_default();
+            if !indices.iter().any(|&j| entries[j].bold == entry.bold && entries[j].italic == entry.italic) {
+                indices.push(i);
+            }
+        }
+        let read = (0..entries.len()).map(|_| OnceLock::new()).collect();
+        Catalogue { installed: entries, families, read, embedded: Mutex::new(Vec::new()) }
+    }
+
+    /// Includes faces excluded from the editable family picker.
+    pub fn installed(&self) -> &[FontEntry] { &self.installed }
+
+    pub fn selectable(&self, entry: &FontEntry) -> bool {
+        self.indices(&entry.family).iter().any(|&i| self.installed[i].path == entry.path)
+    }
+
+    fn indices(&self, family: &str) -> &[usize] {
+        self.families.get(&family.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
+    }
+
+    /// Why a requested style was excluded from editable output, if known.
+    pub fn restriction_for(&self, family: &str, bold: bool, italic: bool) -> Option<&'static str> {
+        self.installed.iter().find(|e| e.family.eq_ignore_ascii_case(family) && e.bold == bold && e.italic == italic)?.restriction
     }
 
     /// Every family there is, installed or taken from a file, in order.
     pub fn families(&self) -> Vec<String> {
-        let mut families: Vec<String> = self.entries.iter().map(|e| e.family.clone()).chain(self.embedded().iter().map(|f| f.entry.family.clone())).collect();
-        families.sort_by_key(|f| f.to_lowercase());
+        let mut families: Vec<String> = self.families.values().map(|indices| self.installed[indices[0]].family.clone())
+            .chain(self.embedded().iter().map(|f| f.entry.family.clone())).collect();
+        families.sort_by_cached_key(|f| f.to_lowercase());
         families.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
         families
     }
 
     /// Whether `family` is installed here.
     pub fn has(&self, family: &str) -> bool {
-        self.entries.iter().any(|e| e.family.eq_ignore_ascii_case(family))
+        !self.indices(family).is_empty()
     }
 
     /// Whether `family` isn't installed here but came in a file.
@@ -163,7 +200,7 @@ impl Catalogue {
     /// be set in, installed or taken from a file.
     pub fn knows(&self, family: &str, bold: bool, italic: bool) -> bool {
         let is = |e: &FontEntry| e.family.eq_ignore_ascii_case(family) && e.bold == bold && e.italic == italic;
-        self.entries.iter().any(is) || self.embedded().iter().any(|f| is(&f.entry))
+        self.indices(family).iter().any(|&i| is(&self.installed[i])) || self.embedded().iter().any(|f| is(&f.entry))
     }
 
     /// Takes in a face a file embeds, `data` its whole program, to set text
@@ -177,7 +214,7 @@ impl Catalogue {
         let cff = data.starts_with(b"OTTO");
         // Named apart from every installed file, and from each other.
         let path = PathBuf::from(format!("embedded:{postscript}:{}", data.len()));
-        let entry = FontEntry { family: family.to_owned(), bold, italic, postscript: postscript.to_owned(), path, cff };
+        let entry = FontEntry { family: family.to_owned(), weight: 0, restriction: None, collection: None, bold, italic, postscript: postscript.to_owned(), path, cff };
         let Some(face) = Face::read(entry, data) else { return false };
         let Ok(mut embedded) = self.embedded.lock() else { return false };
         embedded.push(Arc::new(face));
@@ -194,38 +231,73 @@ impl Catalogue {
     /// installed nor taken in gives Arial's, or failing that the first font
     /// there is, so text always has something to be set in.
     pub fn face(&self, family: &str, bold: bool, italic: bool) -> Option<Arc<Face>> {
-        let embedded = self.embedded();
+        let indices = self.indices(family);
         let steps: [&dyn Fn(&FontEntry) -> bool; 4] = [&|e| e.bold == bold && e.italic == italic, &|e| e.bold == bold, &|e| !e.bold && !e.italic, &|_| true];
         let named = |e: &FontEntry, family: &str| e.family.eq_ignore_ascii_case(family);
+        let matching = |ids: &[usize], step: &dyn Fn(&FontEntry) -> bool| {
+            ids.iter().copied().filter(|&i| step(&self.installed[i])).find_map(|i| self.read(i))
+        };
         for step in steps {
-            if let Some(entry) = self.entries.iter().find(|e| named(e, family) && step(e)) {
-                return self.read(entry.clone());
-            }
-            if let Some(face) = embedded.iter().find(|f| named(&f.entry, family) && step(&f.entry)) {
-                return Some(Arc::clone(face));
+            if let Some(face) = matching(indices, step) { return Some(face); }
+            if let Ok(embedded) = self.embedded.lock() {
+                if let Some(face) = embedded.iter().find(|f| named(&f.entry, family) && step(&f.entry)) {
+                    return Some(Arc::clone(face));
+                }
             }
         }
-        let arial = steps.iter().find_map(|step| self.entries.iter().find(|e| named(e, "Arial") && step(e)));
-        let entry = arial.or_else(|| self.entries.first()).cloned();
-        match entry {
-            Some(entry) => self.read(entry),
-            None => embedded.first().cloned(),
-        }
+        let arial = self.indices("Arial");
+        steps.iter().find_map(|step| matching(arial, *step))
+            .or_else(|| self.installed.iter().enumerate().filter(|(_, e)| self.selectable(e)).find_map(|(i, _)| self.read(i)))
+            .or_else(|| self.embedded.lock().ok()?.first().cloned())
     }
 
-    /// `entry` read whole, once.
-    fn read(&self, entry: FontEntry) -> Option<Arc<Face>> {
-        let mut read = self.read.lock().ok()?;
-        read.entry(entry.path.clone())
-            .or_insert_with(|| std::fs::read(&entry.path).ok().and_then(|data| Face::read(entry, data)).map(Arc::new))
-            .clone()
+    /// Load once per face without holding a catalogue-wide lock during I/O.
+    fn read(&self, index: usize) -> Option<Arc<Face>> {
+        self.read[index].get_or_init(|| {
+            let entry = &self.installed[index];
+            Face::read(entry.clone(), program(entry)?).map(Arc::new)
+        }).clone()
     }
 }
 
-/// A font file's family, style and PostScript name, read from its tables,
-/// if it's a single font that may be embedded.
-fn describe(path: &Path) -> Option<FontEntry> {
-    let mut file = std::fs::File::open(path).ok()?;
+// Kinetic embeds the whole program in editable annotations, never a subset.
+fn restriction(flags: u16) -> Option<&'static str> {
+    if flags & 0x0200 != 0 { Some("bitmap only") }
+    else if flags & 2 != 0 { Some("restricted licence") }
+    else if flags & 4 != 0 && flags & 8 == 0 { Some("preview and print only") }
+    else { None }
+}
+
+fn program(entry: &FontEntry) -> Option<Vec<u8>> {
+    let Some((file, index)) = &entry.collection else { return std::fs::read(&entry.path).ok() };
+    let bytes = std::fs::read(file).ok()?;
+    let face = FontRef::from_index(&bytes, *index).ok()?;
+    if restriction(face.os2().ok()?.fs_type()).is_some() { return None; }
+    // Copy whole tables, not a subset. Rebuild offsets and checksums for one face.
+    let mut builder = write_fonts::FontBuilder::new();
+    builder.copy_missing_tables(face);
+    Some(builder.build())
+}
+
+fn describe(path: &Path) -> Vec<FontEntry> {
+    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let mut header = [0; 12];
+    if file.read_exact(&mut header).is_err() { return vec![]; }
+    if &header[..4] != b"ttcf" { return member(path, &mut file, 0).into_iter().collect(); }
+    let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    if count > 1024 { return vec![]; }
+    let mut offsets = vec![0; count as usize * 4];
+    if file.read_exact(&mut offsets).is_err() { return vec![]; }
+    offsets.as_chunks::<4>().0.iter().enumerate().filter_map(|(index, &offset)| {
+        let mut entry = member(path, &mut file, u32::from_be_bytes(offset))?;
+        entry.collection = Some((path.to_owned(), index as u32));
+        entry.path.push(format!("face-{index}"));
+        Some(entry)
+    }).collect()
+}
+
+fn member(path: &Path, file: &mut std::fs::File, offset: u32) -> Option<FontEntry> {
+    file.seek(SeekFrom::Start(offset.into())).ok()?;
     let mut header = [0u8; 12];
     file.read_exact(&mut header).ok()?;
     let version = u32::from_be_bytes(header[0..4].try_into().ok()?);
@@ -237,7 +309,7 @@ fn describe(path: &Path) -> Option<FontEntry> {
     let mut directory = vec![0u8; count * 16];
     file.read_exact(&mut directory).ok()?;
     let mut table = |tag: &[u8; 4]| -> Option<Vec<u8>> {
-        let record = directory.chunks_exact(16).find(|r| &r[0..4] == tag)?;
+        let record = directory.as_chunks::<16>().0.iter().find(|r| &r[0..4] == tag)?;
         let offset = u32::from_be_bytes(record[8..12].try_into().ok()?);
         let length = u32::from_be_bytes(record[12..16].try_into().ok()?).min(1 << 20);
         file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
@@ -248,19 +320,18 @@ fn describe(path: &Path) -> Option<FontEntry> {
     let os2 = table(b"OS/2")?;
     let names = table(b"name")?;
     let u16_at = |bytes: &[u8], at: usize| bytes.get(at..at + 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
-    // Licensed for viewing only, or bitmaps only: not to be embedded.
     let embedding = u16_at(&os2, 8)?;
-    if embedding & 0x0002 != 0 || embedding & 0x0200 != 0 {
-        return None;
-    }
     let selection = u16_at(&os2, 62).unwrap_or(0);
     let name = |id: u16| name_record(&names, id);
     Some(FontEntry {
         family: name(1)?,
+        weight: u16_at(&os2, 4)?,
+        restriction: restriction(embedding),
         bold: selection & 0x20 != 0,
         italic: selection & 0x01 != 0,
         postscript: name(6).unwrap_or_else(|| name(1).unwrap_or_default().replace(' ', "")),
         path: path.to_path_buf(),
+        collection: None,
         cff,
     })
 }
@@ -281,7 +352,7 @@ fn name_record(table: &[u8], id: u16) -> Option<String> {
         let Some(bytes) = table.get(strings + offset..strings + offset + length) else { continue };
         let (rank, text) = match (platform, encoding) {
             (3, 0 | 1) => {
-                let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+                let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().copied().map(u16::from_be_bytes).collect();
                 (if language == 0x0409 { 0 } else { 1 }, String::from_utf16_lossy(&units))
             }
             (1, 0) => (2, bytes.iter().map(|&b| b as char).collect()),
@@ -297,6 +368,26 @@ fn name_record(table: &[u8], id: u16) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collection_members_are_portable_independent_programs() {
+        let fonts = catalogue();
+        let Some((index, first)) = fonts.installed().iter().enumerate().find(|(_, e)| e.collection.is_some() && e.restriction.is_none()) else { return };
+        let face = fonts.read(index).unwrap();
+        assert_ne!(&face.data[..4], b"ttcf");
+        let standalone = FontRef::new(&face.data).unwrap();
+        let (path, index) = first.collection.as_ref().unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let original = FontRef::from_index(&bytes, *index).unwrap();
+        assert_eq!(standalone.maxp().unwrap().num_glyphs(), original.maxp().unwrap().num_glyphs());
+        assert_eq!(standalone.head().unwrap().units_per_em(), original.head().unwrap().units_per_em());
+    }
+
+    #[test]
+    fn editable_permissions_allow_whole_fonts_but_not_print_only() {
+        for flags in [0, 8, 0x108] { assert_eq!(restriction(flags), None); }
+        for flags in [2, 4, 0x200, 0x208] { assert!(restriction(flags).is_some()); }
+    }
 
     #[test]
     fn the_machine_s_fonts_are_found_with_their_styles() {

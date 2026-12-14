@@ -124,6 +124,40 @@ fn subprocess_owner() {
 }
 
 #[test]
+fn raw_image_chunks_require_authentication_and_reach_only_the_named_window() {
+    let _guard = VAULT_FIXTURE.lock().unwrap_or_else(|p| p.into_inner());
+    let group = Fixture::new();
+    let (client, local) = control::channel(|| {});
+    let owner = Server::start_in(client, "first".into(), group.0.clone()).unwrap();
+    let (client, remote) = control::channel(|| {});
+    let _peer = Server::start_in(client, "second".into(), group.0.clone()).unwrap();
+    let url = owner.url().replace("/mcp", "/image-chunk");
+    let profile = vault::load(&group.0).unwrap().unwrap();
+    let auth = format!("Bearer {}", profile.bearer.unwrap().as_str());
+    let meta = serde_json::json!({"window_id":"second", "target":{"instance":"second", "generation":1,
+        "revision":{"file":"test","arrangement":0,"edits":0}}, "offset":0, "total_bytes":1048576}).to_string();
+    let request = || ureq::post(url.as_str()).header("Content-Type", "application/octet-stream").header("Kinetic-Upload", meta.as_str());
+    assert!(matches!(request().send(&[1u8][..]), Err(ureq::Error::StatusCode(401))));
+    assert!(matches!(request().header("Authorization", auth.as_str()).header("Origin", "https://example.org").send(&[1u8][..]), Err(ureq::Error::StatusCode(403))));
+    assert!(matches!(request().header("Authorization", auth.as_str()).send(vec![1u8; 1048577].as_slice()), Err(ureq::Error::StatusCode(413))));
+    thread::scope(|scope| {
+        let send = scope.spawn(|| request().header("Authorization", auth.as_str()).send(vec![0xfeu8; 1048576].as_slice()).unwrap());
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let envelope = loop {
+            if let Some(e) = remote.next() { break e; }
+            assert!(std::time::Instant::now() < end, "chunk did not arrive");
+            thread::sleep(Duration::from_millis(2));
+        };
+        assert!(envelope.can_start());
+        let Command::Content { request: control::content::Request::UploadImage { bytes, .. } } = &envelope.request.command else { panic!("wrong command") };
+        assert_eq!(bytes, &vec![0xfe; 1048576]);
+        envelope.finish(Err(control::Error::new(control::ErrorCode::Cancelled, "fixture")));
+        assert_eq!(send.join().unwrap().status(), 200);
+    });
+    assert!(local.next().is_none() && remote.next().is_none());
+}
+
+#[test]
 fn occupied_port_refuses_access_without_switching_url() {
     let _guard = VAULT_FIXTURE.lock().unwrap_or_else(|p| p.into_inner());
     let group = Fixture::new();

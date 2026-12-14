@@ -11,3 +11,4 @@ markup-model = { path = "../markup-model" }
 # Glyphs, advances and metrics from TrueType and OpenType fonts, as gpu-lines
 # reads them. Pure Rust.
 skrifa = "0.47"
+write-fonts = { version = "0.53", default-features = false }

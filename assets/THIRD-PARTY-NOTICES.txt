@@ -6502,6 +6502,7 @@ Used by:
   - read-fonts 0.44.0 (https://github.com/googlefonts/fontations)
   - skrifa 0.44.0 (https://github.com/googlefonts/fontations)
   - skrifa 0.47.0 (https://github.com/googlefonts/fontations)
+  - write-fonts 0.53.0 (https://github.com/googlefonts/fontations)
 
 Copyright (c) 2019 Fontations Developers
 

@@ -1,4 +1,4 @@
-//! Image insert, crop, swap and save through the real MCP broker and viewer.
+//! Binary and JSON uploads, insert, crop, swap and save through the real broker and viewer.
 //!
 //! PATH: tests/control_live/clips/images.rs
 //! CONSUMED BY: tests/control_live/clips.rs
@@ -80,12 +80,68 @@ fn close(a: [f64; 2], b: [f64; 2]) {
     assert!(a.into_iter().zip(b).all(|(x, y)| (x-y).abs() < 1e-5), "{a:?} != {b:?}");
 }
 
+fn binary_chunk(live: &mut Live, meta: Value, bytes: &[u8]) -> Value {
+    let url = live.server.url().replace("/mcp", "/image-chunk");
+    let auth = live.auth.clone();
+    std::thread::scope(|scope| {
+        let job = scope.spawn(move || {
+            let body = ureq::post(url.as_str()).header("Authorization", auth.as_str())
+                .header("Content-Type", "application/octet-stream")
+                .header("Kinetic-Upload", meta.to_string()).send(bytes).unwrap()
+                .body_mut().read_to_string().unwrap();
+            serde_json::from_str(&body).unwrap()
+        });
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !job.is_finished() {
+            assert!(Instant::now() < deadline, "binary transfer stalled");
+            live.tick();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        job.join().unwrap()
+    })
+}
+
 pub(super) fn roundtrip(live: &mut Live, dir: &std::path::Path) {
     let source = dir.join("image-source.pdf");
     let saved = dir.join("image-result.pdf");
     let blank = common::build_pdf_with_first_page_content(&[90], &[Some([36., 30., 580., 750.])], &[], "q Q\n");
     std::fs::write(&source, blank).unwrap();
     open(live, &source);
+    // A valid raster larger than the entire wire budget, but cheap to draw.
+    let mut art = Vec::new();
+    let mut encoder = png::Encoder::new(&mut art, 1024, 768);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_compression(png::Compression::NoCompression);
+    encoder.write_header().unwrap().write_image_data(&vec![128; 1024 * 768 * 3]).unwrap();
+    assert!(art.len() > 2 * 1024 * 1024);
+    let upload = |live: &mut Live, bytes: &[u8]| {
+        let before = live.app.control_state().document;
+        let mut id = None::<String>;
+        let mut offset = 0;
+        for chunk in bytes.chunks(1024 * 1024) {
+            // Both transports must share one ordered transfer and single-use ID.
+            let reply = if offset == 1024 * 1024 {
+                tool(live, "kinetic_content", json!({"operation":"upload_image", "upload_id":id,
+                    "offset":offset, "total_bytes":bytes.len(), "data_base64":BASE64_STANDARD.encode(chunk)}))
+            } else {
+                binary_chunk(live, json!({"target":before, "window_id":live.app.control_state().instance,
+                    "offset":offset, "total_bytes":bytes.len(), "upload_id":id}), chunk)
+            };
+            let Data::Content(ContentReply::ImageUploaded { upload_id, next_offset, complete }) = area_data(&reply) else { panic!("{reply}") };
+            offset += chunk.len();
+            assert_eq!((next_offset, complete), (offset, offset == bytes.len()));
+            id = Some(upload_id);
+        }
+        assert_eq!(live.app.control_state().document, before);
+        json!({"format":"upload", "upload_id":id.unwrap()})
+    };
+    let raster = upload(live, &art);
+    let clip = image_edit(live, insert(raster, CENTRE, 144., None));
+    assert_eq!(listed(live, &clip).source_size, Some([768., 576.]));
+    let vector = upload(live, ART.as_bytes());
+    let replaced = image_edit(live, json!({"operation":"replace_image","id":clip,"image":vector}));
+    assert_eq!(listed(live, &replaced).source_size, Some([72., 48.]));
+    for _ in 0..2 { live.call(Command::Invoke { action: Action::Undo },true); }
     let stale = live.app.control_state().document;
     tool(live, "kinetic_layers", json!({"operation":"create","name":"Image imports","select":true}));
     let mut png = Vec::new();

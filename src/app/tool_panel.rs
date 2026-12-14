@@ -1485,6 +1485,18 @@ fn text_rows(ui: &mut Ui, s: &mut ToolSettings, arrow: bool, mixed: &TextMixed) 
     let t: &mut TextSettings = &mut s.text;
     details_section(ui, "Text");
     row(ui, "Font", |ui| font_picker(ui, &mut t.format.font, mixed.font));
+    if !mixed.font && !mixed.bold && !mixed.italic {
+        let fonts = text_layout::catalogue();
+        let f = &t.format;
+        match fonts.face(&f.font, f.bold, f.italic) {
+            Some(face) if face.entry.family.eq_ignore_ascii_case(&f.font) && face.entry.bold == f.bold && face.entry.italic == f.italic => {}
+            Some(face) => {
+                let reason = fonts.restriction_for(&f.font, f.bold, f.italic).unwrap_or("Face unavailable");
+                ui.small(format!("{reason}; using {}", face.entry.postscript));
+            }
+            None => { ui.small("No usable font installed"); }
+        }
+    }
     slider_row(ui, "Size", &mut t.format.size, 4.0..=144.0, "pt", mixed.size);
     row(ui, "Style", |ui| {
         ui.horizontal(|ui| {
@@ -2113,6 +2125,36 @@ impl App {
 mod tests {
     use super::super::quantities::tests::Table;
     use super::*;
+
+    #[test]
+    fn font_picker_replaces_an_unavailable_family_and_clears_the_warning() {
+        let fonts = text_layout::catalogue();
+        let Some(first) = fonts.families().into_iter().find(|f| fonts.knows(f, false, false)) else { return };
+        let ctx = egui::Context::default();
+        let mut settings = ToolSettings::new(ToolKey::Text { arrow: false });
+        settings.text.format.font = "Absent".into();
+        let mut draw = |events| {
+            let input = egui::RawInput { events, screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480., 840.))), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| { text_rows(ui, &mut settings, false, &TextMixed::default()); });
+            output.textures_delta.clear();
+            output.shapes.into_iter().filter_map(|s| {
+                let egui::Shape::Text(t) = s.shape else { return None };
+                Some((t.galley.text().to_owned(), t.pos + t.galley.size() * 0.5))
+            }).collect::<Vec<_>>()
+        };
+        let labels = draw(vec![]);
+        assert!(labels.iter().any(|(s, _)| s.contains("Face unavailable")));
+        for label in ["Absent (not installed)", first.as_str()] {
+            let pos = (0..5).find_map(|_| draw(vec![]).into_iter().find(|(s, _)| s == label)).expect("font choice").1;
+            for pressed in [true, false] {
+                draw(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+        }
+        assert!(!draw(vec![]).iter().any(|(s, _)| s.contains("Face unavailable")));
+        assert_eq!(settings.text.format.font, first);
+    }
 
     #[test]
     fn count_svg_file_import_rejects_active_and_oversized_artwork() {

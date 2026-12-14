@@ -1,4 +1,4 @@
-//! Image control jobs — validate requests, import art off-thread, then commit
+//! Image control jobs — stage bounded uploads, import art off-thread, then commit
 //! one clip edit on the UI thread against the original document and grant.
 //!
 //! PATH: src/app/control/content/image.rs
@@ -15,8 +15,13 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
+#[cfg(feature = "mcp")]
+mod upload;
+
 #[derive(Default)]
 pub(in crate::app::control) struct Imports {
+    #[cfg(feature = "mcp")]
+    pub(in crate::app::control) upload: Option<upload::Upload>,
     active: Option<Job>,
     // A stale or revoked job can still be decoding. Don't start another until it exits.
     worker: Option<JoinHandle<()>>,
@@ -45,8 +50,14 @@ fn import_error(error: ImportError) -> Error {
     Error::new(code, error.to_string())
 }
 
-fn source(image: ImagePayload) -> Result<ImageSource, Error> {
+fn source(image: ImagePayload, _state: &mut Imports) -> Result<ImageSource, Error> {
     let (bytes, format) = match image {
+        #[cfg(feature = "mcp")]
+        ImagePayload::Upload { upload_id } => {
+            let bytes = _state.take_upload(&upload_id)?;
+            let format = image_import::sniff(&bytes).ok_or_else(|| invalid("Expected PNG, JPEG or SVG image data"))?;
+            (bytes, format)
+        }
         ImagePayload::Png { bytes } => (bytes, Format::Png),
         ImagePayload::Jpeg { bytes } => (bytes, Format::Jpeg),
         ImagePayload::Svg { bytes } => (bytes, Format::Svg),
@@ -112,13 +123,15 @@ impl App {
     }
 
     fn start_image_job(&mut self, image: ImagePayload, action: Destination) -> Result<api::Operation, Error> {
-        let source = source(image)?;
         let state = &self.control.clip_batches.images;
         if state.active.is_some() || state.worker.as_ref().is_some_and(|w| !w.is_finished()) {
             return Err(Error::new(ErrorCode::Busy, "An image import is still active or stopping"));
         }
         self.control.operation_slot()?;
         let target = self.control_target().expect("checked document");
+        #[cfg(feature = "mcp")]
+        self.control.clip_batches.images.expire_upload(Some(&target));
+        let source = source(image, &mut self.control.clip_batches.images)?;
         let (sender, result) = mpsc::channel();
         let ctx = self.ctx.clone();
         let worker = std::thread::Builder::new().name("control-image-import".into()).spawn(move || {
@@ -126,10 +139,9 @@ impl App {
             ctx.request_repaint();
         }).map_err(|e| Error::new(ErrorCode::Failed, format!("Could not start the image import worker: {e}")))?;
         let operation = self.control.begin(Wait::ImageImport, target.generation);
-        self.control.clip_batches.images = Imports {
-            worker: Some(worker),
-            active: Some(Job { id: operation.id, target, admission: self.control.admission.clone(), deadline: Instant::now() + operations::OPERATION_TIMEOUT, action, result }),
-        };
+        let images = &mut self.control.clip_batches.images;
+        images.worker = Some(worker);
+        images.active = Some(Job { id: operation.id, target, admission: self.control.admission.clone(), deadline: Instant::now() + operations::OPERATION_TIMEOUT, action, result });
         self.ctx.request_repaint();
         Ok(operation)
     }
@@ -144,6 +156,11 @@ impl App {
     }
 
     pub(in crate::app::control) fn advance_image_import(&mut self) {
+        #[cfg(feature = "mcp")]
+        if self.control.clip_batches.images.upload.is_some() {
+            let target = self.control_target();
+            self.control.clip_batches.images.expire_upload(target.as_ref());
+        }
         let Some(job) = self.control.clip_batches.images.active.take() else { return };
         let result = match self.image_ready(&job) {
             Err(error) => Err(error),

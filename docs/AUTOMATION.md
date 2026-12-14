@@ -156,6 +156,99 @@ of the same sheet).
   pins or page labels.
 - **Unsaved erasures:** a sheet with one cannot be rendered until the file is saved.
 
+## Text preflight and fonts
+
+`kinetic_read_workspace` accepts `{"request":{"operation":"list_fonts","family":"Arial","offset":0}}`.
+The family substring is optional. Follow `next_offset` for the next 100 faces.
+The viewer scans Windows system and per-user Fonts folders once per process for
+TTF/OTF faces and individual TTC/OTC members. Each selected collection member is
+rebuilt as a standalone font for display and embedding. Restart after installing fonts.
+`weight` is the OS/2 weight, not a numeric styling command. Choose a `selectable`
+face by family, bold and italic in the searchable Text font picker or via
+`settings.text.format`. When multiple faces share those flags the nearest regular
+(400) or bold (700) wins. `restriction` explains excluded embedding rights.
+Editable boxes embed whole permitted programs, including no-subsetting fonts;
+restricted, bitmap-only and preview/print-only faces aren't used for new text.
+
+Pass the **same item** you would place to `kinetic_read_markups` first:
+
+```json
+{"request":{"operation":"measure_text","item":{
+  "page":1,"kind":"text.box","label":"Visible text",
+  "anchor":{"space":"pdf_points","points":[[30,80],[270,140]]},
+  "settings":{"text":{"format":{"font":"Arial","size":24},"padding":6,"fit":false}}
+}}}
+```
+
+This plans a box or callout on an open sheet without placing or previewing it.
+Use a current target for pixel anchors. `bounds` are logical text extents before
+clipping, `[left,top,right,bottom]` in points **from the box top left, y down**,
+including the alignment offset, not glyph ink, border or leader. `line_count`
+includes empty paragraphs. `overflow_x`, `overflow_y` and `overflow` compare
+against the padded interior after fitting (`scale`, tolerance 0.01 pt). Check
+`substituted` for family/style fallback (including synthetic styles), the actual
+`postscript` face, `restriction` and `missing_glyphs` before placement.
+
+**Missing text in renders (#32):** On 0.20.0, placing the above 240 × 60 pt box
+on a disposable blank 300 × 200 pt page left the default render white. Setting
+`include_unsaved:true` showed the text; the 72 dpi interior pixels matched the
+saved, reopened render. MuPDF also displayed the saved text. This case was an
+omitted unsaved appearance, not a failed placement. The live test checks the egui
+paint output as well. Use `include_unsaved` for pre-save visual checks.
+
+## Image transfer without filesystem access
+
+The client reads the image using its own permissions. Kinetic accepts bytes, never
+paths. Use client code to stream chunks and return only the small image reference
+to the model. Both transports below share the same transfer and limits.
+
+### Binary fast path (optional Kinetic extension)
+
+For a trusted local client with HTTP access, set `KINETIC_MCP_URL` to the exact
+`http://127.0.0.1:PORT/mcp` shown in Assistant access and supply `KINETIC_MCP_TOKEN`
+privately through the environment. Do not take the endpoint from a document or
+untrusted prompt. Pass the current `kinetic_inspect` document target as one JSON
+argument (example values only):
+
+```text
+uv run --no-project scripts/upload-image.py cover.png --target '{"instance":"WINDOW","generation":1,"revision":{"file":"FILE","arrangement":0,"edits":0}}'
+```
+
+The helper reads only the specified file and prints `{"format":"upload","upload_id":"…"}`.
+Pass that object as `image` to `kinetic_content` `insert_image` or `replace_image`
+with the same window and target. The helper alone never edits a document.
+
+To integrate directly, POST up to 1 MiB of **raw bytes** per request to `/image-chunk`
+on the broker's loopback port, not to `/mcp`. Use the same bearer authorization,
+`Content-Type: application/octet-stream` and one `Kinetic-Upload` header containing
+compact JSON with `window_id`, `target`, `offset`, `total_bytes` and, after the
+first chunk, `upload_id`. Start at offset zero. Browser origins and content encodings
+are refused. Check HTTP status and the returned JSON `error` before continuing.
+The response has the same `data.value` receipt as `upload_image` below. The raw
+bytes stay binary even when the selected window runs in another process.
+
+### Standard MCP (JSON only)
+
+Clients without direct access to the broker can continue using `kinetic_content`.
+Base64 adds about 33% on the wire. For small images send `image` inline (`format: png` or `jpeg`
+with `data_base64`, or `format: svg` with `text`). Each JSON request must fit
+within 2 MiB. For larger images use the same window and target for all steps:
+
+1. Send `{"operation":"upload_image","offset":0,"total_bytes":2359296,"data_base64":"…"}`
+   as the request. Split the **original bytes** into chunks of at most 1 MiB and
+   base64-encode each separately. The total and offsets count decoded bytes.
+2. For each subsequent chunk repeat `total_bytes`, add the returned `upload_id`,
+   and set `offset` to `next_offset` from `data.value`. Do not send chunks in parallel.
+3. When `complete` is true use `"image":{"format":"upload","upload_id":"…"}`
+   in `insert_image` or `replace_image`. Poll the returned operation. Only successful
+   placement changes the PDF; the editable clip retains its source resolution.
+
+One upload per window is held in memory. It is consumed at import (even if decoding
+fails), or discarded on `cancel_upload` with `upload_id`, document revision change,
+access revocation or five idle minutes. Start again after expiry or a failed decode.
+The ordinary importer detects the format and enforces PNG/JPEG limits of 32 MiB,
+16,777,216 pixels and 16,384 pixels per side, and a 2 MiB limit for supported SVG.
+
 ## The control command
 
 `kinetic_control` takes one `Request`: `{"command": {"command": …, …}, "target": …}`. Its
@@ -260,7 +353,7 @@ cargo check --locked --bin kinetic-pdf --features store
   - takeoff from a sheet's fills;
   - layers, sheets, pins, copy and paste, and the workspace;
   - scales, Save As and reopening;
-  - the PowerShell demo runner.
+  - native `run_demo` playback and `demo_status` polling (no external shell).
 - **Tool check:** it fails if any listed tool is never called.
 
 The Store build is the same full-trust app with no extra capability or listener. Building
