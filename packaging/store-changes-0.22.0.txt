@@ -1,0 +1,7 @@
+New in this version:
+- Draft Markdown in a continuous scratchpad, preview it as you type and flow text through linked frames across pages.
+- Create multi-page reports with live views of your drawings.
+- Reuse PDF templates, fill in document fields and update shared artwork across sheets.
+- Use installed fonts, align objects with Ctrl guides and hold Shift to constrain shapes and areas.
+- Enjoy smoother zooming on text and dotted fills, plus more accurate gradient previews.
+- Connected assistants can now measure text before placing it and insert editable images.

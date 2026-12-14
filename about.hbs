@@ -1,3 +1,4 @@
+{{! about.hbs: Rust licence and source notices rendered by cargo-about for make-notices.ps1. }}
 RUST CRATES
 ===========
 
@@ -9,6 +10,9 @@ The following crates are compiled into the app, under these licences.
 Used by:
 {{#each used_by}}
   - {{{crate.name}}} {{{crate.version}}}{{#if crate.repository}} ({{{crate.repository}}}){{/if}}
+{{#if (eq ../id "MPL-2.0")}}
+    Source code (MPL-2.0): https://crates.io/api/v1/crates/{{crate.name}}/{{crate.version}}/download
+{{/if}}
 {{/each}}
 
 {{{text}}}

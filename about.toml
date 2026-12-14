@@ -30,3 +30,13 @@ private = { ignore = true }
 
 # Crates whose licence files cargo-about can't read on its own.
 workarounds = ["ring", "rustls"]
+
+# Unmodified Markdown theme dependencies. about.hbs links to their exact sources.
+[cssparser]
+accepted = ["MPL-2.0"]
+
+[cssparser-macros]
+accepted = ["MPL-2.0"]
+
+[dtoa-short]
+accepted = ["MPL-2.0"]
