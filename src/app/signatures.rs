@@ -1272,6 +1272,23 @@ mod tests {
         app.toggle_tool_panel(tool_panel::Tab::Signatures);
         assert!(!app.prefs.dock.is_visible(dock::Tab::Signatures) && app.signatures.password.expose().is_empty());
     }
+    #[test]
+    fn split_dock_keeps_signature_forms_only_while_the_pane_is_visible() {
+        use dock::Tab::{Details, Signatures, Tools};
+        let (mut app, _) = super::super::tests::app_with_a_document();
+        app.show_tool_panel(Details);
+        app.change_dock(|d| { assert!(d.split(Signatures, Details, dock::Slot::Lower)); });
+        app.signatures.password = Secret::new("synthetic password".into());
+        app.signatures.create = Some(CreateForm::default());
+        app.signatures.identity = Some(info());
+        app.show_tool_panel(Tools);
+        assert!(app.prefs.dock.is_visible(Signatures) && app.prefs.dock.is_visible(Tools));
+        assert!(!app.signatures.password.expose().is_empty() && app.signatures.create.is_some());
+        app.toggle_tool_panel(Signatures);
+        assert!(app.prefs.dock.is_visible(Tools) && !app.prefs.dock.is_visible(Signatures));
+        assert!(app.signatures.password.expose().is_empty() && app.signatures.create.is_none());
+        assert!(app.signatures.identity.is_some());
+    }
     fn synthetic_trust() -> TrustReport {
         use crate::signing::trust::{TrustTimeBasis, TrustAnchorSource, RevocationMode, SigningTimeStatus};
         TrustReport { checked_at_utc: "2026-06-16T12:00:00Z".into(), time_basis: TrustTimeBasis::CurrentSystemTime,

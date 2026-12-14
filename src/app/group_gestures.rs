@@ -95,6 +95,7 @@ impl Viewer {
 #[test]
 fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
     let (mut app, ctx) = app_with_a_document();
+    app.show_tool_panel(super::dock::Tab::Details);
     app.zoom_mode = ZoomMode::Custom;
     app.zoom = 1.0;
     let doc = app.doc.as_mut().unwrap();
@@ -128,7 +129,10 @@ fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
             } else {
                 assert!(members.is_empty(), "{step}: {id:?} is still grouped");
             }
-            let Geometry::Line { a, b } = viewer.session().measures().get(id).unwrap().geometry else {
+            let markup = viewer.session().measures().get(id).unwrap();
+            assert_eq!(markup.style.label_colour, None, "{step}: labels must still follow their stroke");
+            assert_eq!(markup.style.width_unit, markup_model::markup::WidthUnit::Points, "{step}: changed width unit");
+            let Geometry::Line { a, b } = markup.geometry else {
                 panic!("{step}: {id:?} is no longer a line");
             };
             // Every endpoint must translate by the same PDF-space delta, so
@@ -186,6 +190,7 @@ fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
 #[test]
 fn continue_count_resumes_one_existing_marker_and_undo_removes_only_the_addition() {
     let (mut app, ctx) = app_with_a_document();
+    app.show_tool_panel(super::dock::Tab::Details);
     app.zoom_mode = ZoomMode::Custom;
     app.zoom = 1.0;
     let doc = app.doc.as_mut().unwrap();
@@ -208,7 +213,8 @@ fn continue_count_resumes_one_existing_marker_and_undo_removes_only_the_addition
     assert_eq!(updated.style, original.style);
     assert!(matches!(&updated.geometry, Geometry::Points { pts } if pts.len() == 2 && pts[0] == first && pts[1].dist(next) < 0.01));
     viewer.key(Key::Z);
-    assert_eq!(viewer.session().measures().get(id).unwrap().geometry, original.geometry);
+    assert_eq!(viewer.session().measures().get(id), Some(&original));
+    assert!(viewer.session().can_redo(), "rendering Details must not discard redo");
     viewer.chord(Modifiers::NONE, Key::Escape);
     viewer.click(viewer.at(next), PointerButton::Primary, Modifiers::NONE);
     assert_eq!(viewer.session().measures().len(), 2, "after Escape a new count starts");

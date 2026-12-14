@@ -385,11 +385,7 @@ impl App {
                     }
                 });
             });
-            {
-                let mut rgb = s.style.label_colour.unwrap_or(s.style.stroke);
-                colour_row(ui, "Colour", &mut rgb, mixed.label_colour);
-                s.style.label_colour = Some(rgb);
-            }
+            inherited_colour_row(ui, "Colour", &mut s.style.label_colour, s.style.stroke, mixed.label_colour);
             // In points on the page, as the file writes it, so it scales with the
             // drawing the way printed text does.
             slider_row(ui, "Size", &mut s.style.label_size, 4.0..=48.0, "pt", mixed.label_size);
@@ -705,17 +701,27 @@ fn row<R>(ui: &mut Ui, name: &str, control: impl FnOnce(&mut Ui) -> R) -> R {
     out.expect("the row draws its control")
 }
 
-fn colour_row(ui: &mut Ui, name: &str, rgb: &mut Rgb, mixed: bool) {
+// A displayed fallback is not an override. Only a picker edit breaks inheritance.
+fn inherited_colour_row(ui: &mut Ui, name: &str, colour: &mut Option<Rgb>, stroke: Rgb, mixed: bool) {
+    let mut rgb = colour.unwrap_or(stroke);
+    if colour_row(ui, name, &mut rgb, mixed) {
+        *colour = Some(rgb);
+    }
+}
+
+fn colour_row(ui: &mut Ui, name: &str, rgb: &mut Rgb, mixed: bool) -> bool {
     row(ui, name, |ui| {
         let mut colour = to_color32(*rgb);
-        if ui.color_edit_button_srgba(&mut colour).changed() {
+        let changed = ui.color_edit_button_srgba(&mut colour).changed();
+        if changed {
             *rgb = from_color32(colour);
         }
         ui.label(RichText::new(format!("#{:02X}{:02X}{:02X}", colour.r(), colour.g(), colour.b())).monospace().size(11.5).color(MUTED));
         if mixed {
             mixed_mark(ui);
         }
-    });
+        changed
+    })
 }
 
 /// No fill is a colour choice. Opacity and pattern settings stay available
@@ -726,9 +732,7 @@ fn fill_rows(ui: &mut Ui, settings: &mut ToolSettings, mixed: &Mixed) -> bool {
     opacity_row(ui, "Opacity", &mut style.fill_opacity, mixed.fill_opacity);
     pattern_row(ui, &mut style.pattern, mixed.pattern);
     if style.pattern.is_ruled() {
-        let mut rgb = style.pattern_colour.unwrap_or(style.stroke);
-        colour_row(ui, "Hatch", &mut rgb, mixed.pattern_colour);
-        style.pattern_colour = Some(rgb);
+        inherited_colour_row(ui, "Hatch", &mut style.pattern_colour, style.stroke, mixed.pattern_colour);
         opacity_row(ui, "Opacity", &mut style.pattern_opacity, mixed.pattern_opacity);
         slider_row(ui, "Size", &mut style.pattern_size, 2.0..=30.0, "pt", mixed.pattern_size);
     }
@@ -795,7 +799,7 @@ fn slider_row(ui: &mut Ui, name: &str, value: &mut f64, range: std::ops::RangeIn
         ui.scope(|ui| {
             ui.spacing_mut().interact_size.y = 16.0;
             ui.style_mut().visuals.widgets.inactive.bg_fill = INPUT_BORDER;
-            ui.add(egui::Slider::new(value, range).handle_shape(egui::style::HandleShape::Circle).suffix(format!(" {suffix}")).fixed_decimals(1));
+            ui.add(egui::Slider::new(value, range).clamping(egui::SliderClamping::Edits).handle_shape(egui::style::HandleShape::Circle).suffix(format!(" {suffix}")).fixed_decimals(1));
         });
         if mixed {
             mixed_mark(ui);
@@ -825,8 +829,9 @@ fn stroke_width_row(ui: &mut Ui, style: &mut Style, explicit_count: bool, mixed:
         }
         ui.label(RichText::new("Stroke thickness does not resize the symbol or its fills.").size(11.5).color(SUBTLE));
     } else {
-        style.width_unit = WidthUnit::ScreenPixels;
+        let before = style.width;
         slider_row(ui, "Thickness", &mut style.width, 0.5..=12.0, "px", mixed);
+        if style.width != before { style.width_unit = WidthUnit::ScreenPixels; }
     }
 }
 
@@ -1637,9 +1642,7 @@ fn creator_settings(ui: &mut Ui, settings: &mut ToolSettings, key: ToolKey, dept
                 }
             }
         });
-        let mut rgb = settings.style.label_colour.unwrap_or(settings.style.stroke);
-        colour_row(ui, "Colour", &mut rgb, false);
-        settings.style.label_colour = Some(rgb);
+        inherited_colour_row(ui, "Colour", &mut settings.style.label_colour, settings.style.stroke, false);
         slider_row(ui, "Size", &mut settings.style.label_size, 4.0..=48.0, "pt", false);
     }
 
@@ -2476,6 +2479,28 @@ mod tests {
         fn can_undo(&self) -> bool {
             self.app.doc.as_ref().unwrap().session.can_undo()
         }
+    }
+
+    #[test]
+    fn viewing_one_measurement_preserves_inherited_and_explicit_labels_and_history() {
+        let mut table = Table::named(&["Kerb"]);
+        let row = table.measure(0);
+        let RowId::Measure(id) = row else { unreachable!() };
+        table.app.pick(&[row]);
+        let original = table.app.row_settings(row).unwrap();
+        assert_eq!(original.style.label_colour, None);
+        let mut edited = original.clone();
+        edited.style.label_colour = Some([0.1, 0.2, 0.3]);
+        edited.style.width = 16.0; // Valid stored width outside the slider's editing range.
+        table.app.change_measurement(id, &edited);
+        table.details();
+        assert_eq!(table.app.row_settings(row).unwrap().style, edited.style);
+        assert!(table.app.doc.as_mut().unwrap().session.undo());
+        table.details();
+        assert_eq!(table.app.row_settings(row).unwrap().style, original.style);
+        assert!(!table.can_undo());
+        assert!(table.app.doc.as_mut().unwrap().session.redo());
+        assert_eq!(table.app.row_settings(row).unwrap().style, edited.style);
     }
 
     /// Several of one kind picked out share one form: showing it changes none

@@ -1904,6 +1904,8 @@ mod tests {
         let ctx = egui::Context::default();
         let cc = eframe::CreationContext::_new_kittest(ctx.clone());
         let mut app = App::new(&cc, None);
+        // Tests arrange visible or split panes explicitly, independent of the user's saved rails.
+        app.prefs.dock = dock::DockLayout::default();
         app.signatures = signatures::State::default(); // Never use a real remembered user ID in synthetic tests.
         let (replies, rx) = std::sync::mpsc::channel();
         let (tx, _) = std::sync::mpsc::channel();
