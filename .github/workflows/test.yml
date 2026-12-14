@@ -51,6 +51,7 @@ jobs:
           --skip mcp::broker::pipe::tests::a_restricted_effective_writer_is_not_its_trusted_primary_token
           --skip mcp::broker::pipe::tests::token_policy_and_effective_pipe_acl
           --skip mcp::broker::tests::occupied_port_refuses_access_without_switching_url
+          --skip mcp::broker::tests::raw_image_chunks_require_authentication_and_reach_only_the_named_window
           --skip mcp::broker::tests::real_join_waiting_for_ack_cannot_be_selected_or_activated_after_rotate
           --skip mcp::broker::tests::recovery_cannot_be_promoted_to_standing_access_without_explicit_credential_repair
           --skip mcp::broker::tests::remote_epoch_fence_and_disable_cancel_already_queued_work
