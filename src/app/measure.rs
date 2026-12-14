@@ -1,6 +1,6 @@
 //! Measurement, polygon, curve and split-path placement and rendering, including gradient fills.
 //! PATH: src/app/measure.rs
-//! CONSUMED BY: the viewer and app/control/markups.
+//! CONSUMED BY: the viewer, tool previews and app/control/markups.
 //!
 //! Clicks place anchors; Ctrl-drag bends incoming or closing edges opposite
 //! the drag. This also creates curved Line, Arrow and Pen strokes. Measurements
@@ -196,7 +196,7 @@ impl MeasureTool {
             MeasureTool::Length => "Click each end. Ctrl-click skips snapping; Ctrl-drag from the second end to bend the line opposite the drag.",
             MeasureTool::Polylength => "Click along the run. Ctrl-drag from a new point to bend the incoming segment opposite the drag. Double-click or press Enter to finish; Ctrl+Z or Backspace takes back a point.",
             MeasureTool::Polygon => "Click corners to draw without measuring. Ctrl-drag to bend an edge. Click the first corner, double-click or press Enter to finish.",
-            MeasureTool::Area => "Click around the area; Ctrl-drag a new point (or the first point to close) to bend the edge opposite the drag. Double-click or press Enter to finish.",
+            MeasureTool::Area => "Drag for a rectangle or Shift-drag for a square. Click around the area; Ctrl-drag a new point (or the first point to close) to bend the edge opposite the drag. Double-click or press Enter to finish.",
             MeasureTool::Cutout => "Click around a hole in a measured area. Ctrl-drag a new point or the first point to bend the edge opposite the drag.",
             MeasureTool::Split => "Click a path across markups, without selecting them. Double-click or press Enter to split; Esc cancels, Backspace takes back a point.",
             MeasureTool::Count => "Click each thing you're counting. They go together as one count; Esc starts a new one.",
@@ -834,7 +834,7 @@ impl App {
                 Hit::Vertex { index, .. } if kind == Some(MarkupKind::Clip) => self.drag = Some(Drag::ClipCorner { id, corner: index, sheet }),
                 _ => {
                     if let Some(from) = self.pdf_point(sheet, pos) {
-                        self.drag = Some(Drag::MovePicked { sheet, from });
+                        self.drag = Some(Drag::MovePicked { sheet, from, guides: None });
                     }
                 }
             }
@@ -860,7 +860,7 @@ impl App {
             }
             Hit::Edge { .. } | Hit::Inside => {
                 if let Some(from) = self.pdf_point(sheet, pos) {
-                    self.drag = Some(Drag::MovePicked { sheet, from });
+                    self.drag = Some(Drag::MovePicked { sheet, from, guides: None });
                 }
             }
         }
@@ -1500,10 +1500,18 @@ fn bounds_of(rings: &[Vec<Pos2>]) -> Option<Rect> {
 /// Texture coordinates follow the PDF-space shape, not its on-screen orientation.
 /// The existing triangles clip both concave outlines and holes without a CPU pixel mask.
 fn paint_gradient(painter: &egui::Painter, markup: &MeasureMarkup, triangles: &[[Pt; 3]], at: &impl Fn(Pt) -> Pos2) -> bool {
-    use markup_model::markup::Gradient;
-    let Some(g) = markup.style.gradient.as_ref().filter(|g| g.valid()) else { return false };
+    if triangles.is_empty() || markup.style.gradient.is_none() { return false; }
     let Some(b) = markup.geometry.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return false };
-    if triangles.is_empty() { return false; }
+    paint_gradient_mesh(painter, &markup.style, triangles.iter().flatten().map(|&p| {
+        let uv = pos2(((p.x - b.min.x) / b.width()) as f32, ((p.y - b.min.y) / b.height()) as f32);
+        (at(p), uv)
+    }))
+}
+
+/// Page shapes and tool previews supply triangles with bottom-left-origin UVs.
+pub(super) fn paint_gradient_mesh(painter: &egui::Painter, style: &markup_model::markup::Style, vertices: impl Iterator<Item = (Pos2, Pos2)>) -> bool {
+    use markup_model::markup::Gradient;
+    let Some(g) = style.gradient.as_ref().filter(|g| style.fill.is_some() && g.valid()) else { return false };
     type Cache = Vec<(Gradient, egui::TextureHandle)>;
     let key = Id::unique("gradient-textures");
     let ctx = painter.ctx();
@@ -1528,11 +1536,10 @@ fn paint_gradient(painter: &egui::Painter, markup: &MeasureMarkup, triangles: &[
         handle
     });
     let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
-    let color = Color32::WHITE.gamma_multiply(markup.style.fill_opacity);
-    for &p in triangles.iter().flatten() {
-        let uv = pos2(((p.x - b.min.x) / b.width()) as f32, ((p.y - b.min.y) / b.height()) as f32);
+    let color = Color32::WHITE.gamma_multiply(style.fill_opacity);
+    for (pos, uv) in vertices {
         mesh.indices.push(mesh.vertices.len() as u32);
-        mesh.vertices.push(egui::epaint::Vertex { pos: at(p), uv, color });
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color });
     }
     painter.add(Shape::mesh(mesh));
     true
@@ -2056,6 +2063,61 @@ mod tests {
         let key = ui.app.held_tool().unwrap();
         assert_eq!(key.stored(), "draw.polygon");
         assert!(key.fills() && !key.measures() && !key.takes_depth());
+        ui.app.undo_step(false);
+        assert!(ui.saved().is_empty());
+    }
+
+    #[test]
+    fn shift_constrains_rectangle_and_ellipse_live_and_on_release() {
+        use crate::domain::MarkupKind as Draw;
+        for (tool, kind, direction) in [(Draw::Rectangle, MarkupKind::Box, vec2(90., 35.)), (Draw::Ellipse, MarkupKind::Ellipse, vec2(-35., -90.))] {
+            let mut ui = Gesture::new(None);
+            ui.app.take_up_drawing(tool);
+            let start = ui.at(0.45, 0.32);
+            let end = start + direction;
+            ui.button(start, true, Modifiers::NONE);
+            ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(end)]);
+            let preview = |ui: &Gesture| {
+                let Some(Drag::Markup { markup, .. }) = &ui.app.drag else { panic!("expected a drawing") };
+                let [a, b] = markup.points[..] else { panic!("expected two corners") };
+                vec2(b[0] - a[0], b[1] - a[1])
+            };
+            let free = preview(&ui);
+            assert!((free.x.abs() - free.y.abs()).abs() > 1.0);
+            ui.run(Modifiers::SHIFT, vec![]);
+            let locked = preview(&ui);
+            assert!((locked.x.abs() - locked.y.abs()).abs() < 0.001);
+            assert!(locked.x * free.x > 0.0 && locked.y * free.y > 0.0);
+            ui.run(Modifiers::NONE, vec![]);
+            assert_eq!(preview(&ui), free);
+            ui.button(end, false, Modifiers::SHIFT);
+            let saved = ui.saved();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].0, kind);
+            let bounds = saved[0].1.bounds().unwrap();
+            assert!((bounds.width() - bounds.height()).abs() < 0.001);
+            assert!((bounds.width() - f64::from(locked.x.abs())).abs() < 0.001);
+        }
+    }
+
+    #[test]
+    fn area_shift_drag_constrains_the_preview_and_saved_area_without_moving_the_anchor() {
+        let mut ui = Gesture::new(Some(MeasureTool::Area));
+        let start = ui.at(0.55, 0.35);
+        let end = start + vec2(-35., 90.);
+        let anchor = ui.pdf(start);
+        ui.button(start, true, Modifiers::SHIFT);
+        ui.run(Modifiers::SHIFT, vec![egui::Event::PointerMoved(end)]);
+        let square = ui.app.placing_preview().unwrap().geometry;
+        let bounds = square.bounds().unwrap();
+        assert!((bounds.width() - bounds.height()).abs() < 0.001);
+        assert!((bounds.height() - (anchor.y - ui.pdf(end).y)).abs() < 0.001);
+        assert!(bounds.max.dist(anchor) < 0.001);
+        ui.run(Modifiers::NONE, vec![]);
+        let free = ui.app.placing_preview().unwrap().geometry.bounds().unwrap();
+        assert!(free.min.dist(ui.pdf(end)) < 0.001);
+        ui.button(end, false, Modifiers::SHIFT);
+        assert_eq!(ui.saved(), vec![(MarkupKind::Area, square)]);
         ui.app.undo_step(false);
         assert!(ui.saved().is_empty());
     }

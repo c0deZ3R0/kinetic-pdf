@@ -64,7 +64,12 @@ pub(super) fn markup_at(doc: &Doc, page: usize, rect: Rect, (x, y): (f32, f32)) 
 
 /// Follows the pointer to `point`: a pen stroke takes it once it's `spacing`
 /// points from the last; the other tools move their second corner or end.
-pub(super) fn follow(markup: &mut Markup, point: [f32; 2], spacing: f32) {
+pub(super) fn follow(markup: &mut Markup, mut point: [f32; 2], spacing: f32, shift: bool) {
+    // Recompute from the fixed corner and raw pointer every frame so Shift can
+    // be pressed or released mid-drag without moving the anchor.
+    if shift && matches!(markup.kind, MarkupKind::Rectangle | MarkupKind::Ellipse) {
+        point = super::drag::square_corner(markup.points[0].into(), point.into()).into();
+    }
     match markup.kind {
         MarkupKind::Pen => {
             if markup.points.last().is_none_or(|last| (last[0] - point[0]).hypot(last[1] - point[1]) >= spacing) {
@@ -198,7 +203,7 @@ impl App {
                     ui.separator();
                     self.measure_buttons(ui);
                     ui.separator();
-                    let hint = "Select — pick out markups, measurements and highlights (V or Esc)";
+                    let hint = "Select — pick out markups, measurements and highlights (V or Esc). Hold Ctrl while moving to snap edges, centres and equal gaps.";
                     if tool_button(ui, Icon::Select, Tone::Secondary, self.selecting()).on_hover_text(hint).clicked() {
                         self.take_up_select();
                     }
@@ -207,7 +212,8 @@ impl App {
                             let drag = if kind == MarkupKind::Pen { "draw freehand" } else { "draw straight" };
                             format!("{} — drag to {drag}; for a curve, click the first end on the bare page, then Ctrl-drag from the other end ({})", kind.label(), key.name())
                         } else {
-                            format!("{} — draw with the {} ({})", kind.label(), kind.label().to_lowercase(), key.name())
+                            let shape = if kind == MarkupKind::Ellipse { "circle" } else { "square" };
+                            format!("{} — drag to draw; hold Shift for a {shape} ({})", kind.label(), key.name())
                         };
                         if tool_button(ui, tool_icon(kind), Tone::Secondary, self.tool == Some(kind)).on_hover_text(hint).clicked() {
                             self.take_up_drawing(kind);

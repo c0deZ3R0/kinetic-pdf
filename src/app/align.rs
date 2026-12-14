@@ -1,7 +1,10 @@
 //! Align and space editable objects in displayed sheet axes, independent of zoom.
 //!
 //! PATH: src/app/align.rs
-//! CONSUMED BY: pages.rs selection context menu. Build one session batch per click.
+//! CONSUMED BY: pages.rs selection context menu and drag.rs smart guides.
+
+mod guides;
+pub(super) use guides::{snap_move, Guides};
 
 use super::*;
 use markup_model::{Pt, Rect as Bounds};
@@ -22,6 +25,28 @@ pub(super) struct Plan {
     page: Bounds,
     axes: [Pt; 2],
     key: Option<usize>,
+}
+
+fn markup_bounds(session: &Session, m: &markup_model::Markup) -> Option<Bounds> {
+    let mut b = m.geometry.bounds()?;
+    if let Some(marker) = session.measures().compiled_count_marker(m.id) {
+        let local = marker.bounds(m.style.width);
+        b = Bounds { min: b.min + local.min, max: b.max + local.max };
+    }
+    // Only grouped callouts move their arrow tip.
+    if m.group_id.is_some() {
+        if let Some(tip) = m.extras.text.as_ref().and_then(|t| t.callout) {
+            b = b.union(Bounds::from_corners(tip, tip));
+        }
+    }
+    Some(b)
+}
+
+fn drawing_bounds(m: &Markup) -> Option<Bounds> {
+    let corners = crate::markup::box_corners(m.kind, &m.points);
+    let points = corners.as_ref().map_or(m.points.as_slice(), |c| c.as_slice());
+    let pts: Vec<_> = points.iter().map(|&[x, y]| Pt::new(x.into(), y.into())).collect();
+    Bounds::around(&pts)
 }
 
 impl Plan {
@@ -52,26 +77,12 @@ impl Plan {
                 RowId::Measure(id) => {
                     let m = session.measures().get(id)?;
                     if m.page as usize != page || !session.layers().is_editable(m) { return None; }
-                    let mut b = m.geometry.bounds()?;
-                    if let Some(marker) = session.measures().compiled_count_marker(id) {
-                        let local = marker.bounds(m.style.width);
-                        b = Bounds { min: b.min + local.min, max: b.max + local.max };
-                    }
-                    // As in a selection drag, only grouped callouts move their arrow tip.
-                    if m.group_id.is_some() {
-                        if let Some(tip) = m.extras.text.as_ref().and_then(|t| t.callout) {
-                            b = b.union(Bounds::from_corners(tip, tip));
-                        }
-                    }
-                    (b, m.group_id)
+                    (markup_bounds(session, m)?, m.group_id)
                 }
                 RowId::Drawing(uid) => {
                     let m = &session.markup(uid)?.markup;
                     if m.page != page || m.key.is_some() { return None; }
-                    let corners = crate::markup::box_corners(m.kind, &m.points);
-                    let points = corners.as_ref().map_or(m.points.as_slice(), |c| c.as_slice());
-                    let pts: Vec<_> = points.iter().map(|&[x, y]| Pt::new(x.into(), y.into())).collect();
-                    (Bounds::around(&pts)?, None)
+                    (drawing_bounds(m)?, None)
                 }
                 RowId::Note(_) => return None,
             };

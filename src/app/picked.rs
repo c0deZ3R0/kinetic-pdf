@@ -482,7 +482,8 @@ impl App {
     /// picks out what is under the press -- unless that is picked out
     /// already, in which case everything picked out stays so that a drag
     /// moves it all -- and a press on bare page lets go of everything. With
-    /// Ctrl nothing changes yet: a click toggles, a drag adds a box.
+    /// Ctrl nothing changes yet: a click toggles, a drag moves an existing
+    /// selection with guides or adds a box elsewhere.
     pub(super) fn press_to_pick(&mut self, sheet: usize, pos: Pos2, ctrl: bool) {
         self.reshaping.pressed_picked = false;
         // A handle of the frame round what's picked out keeps it all picked.
@@ -567,8 +568,17 @@ impl App {
         if let Some(handle) = self.handle_at(sheet, pos) {
             return self.start_reshape(sheet, pos, handle);
         }
-        if !ctrl {
-            let hit = self.select_at(sheet, pos);
+        let hit = self.select_at(sheet, pos);
+        if ctrl {
+            // Ctrl may already be held at drag start. Keep additive marquee
+            // selection everywhere except on an already picked movable body.
+            if let Some(hit @ (SelectHit::Measure(..) | SelectHit::Drawing(_) | SelectHit::GroupBody(_))) = hit {
+                if self.picked_rows().contains(&hit.row()) {
+                    self.popup = None;
+                    return self.start_moving(sheet, pos);
+                }
+            }
+        } else {
             // A text box's arrow is pointed by its tip, which is off the box.
             if let Some(SelectHit::Tip(id)) = hit {
                 if self.is_grouped_markup(id) {
@@ -628,7 +638,7 @@ impl App {
             self.toast("Already saved into the file, so it stays where it is.".to_owned());
             return;
         }
-        self.drag = Some(Drag::MovePicked { sheet, from });
+        self.drag = Some(Drag::MovePicked { sheet, from, guides: None });
     }
 
     /// Moves everything picked out on the page sheet `sheet` shows as the
@@ -1333,11 +1343,40 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_move_snaps_then_returns_to_raw_pointer_and_undoes_once() {
+        let Page { mut app, drawn, .. } = page();
+        let RowId::Drawing(uid) = drawn else { unreachable!() };
+        app.viewer_rect = app.page_rects[&0];
+        app.pick(&[drawn]);
+        let start = at(325., 675.);
+        app.start_select_drag(0, start, true);
+        assert!(matches!(app.drag, Some(Drag::MovePicked { .. })));
+        let ctx = egui::Context::default();
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let mut drag = |pos, modifiers, pressed| {
+            let events = vec![egui::Event::ModifiersChanged(modifiers), egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers }];
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| app.update_drag(ui));
+            out.textures_delta.clear();
+            let [x, y] = app.doc.as_ref().unwrap().session.markup(uid).unwrap().markup.points[0];
+            pos2(x, y)
+        };
+        let pointer = at(222., 669.);
+        assert!(drag(pointer, ctrl, true).distance(pos2(200., 700.)) < 0.001);
+        assert!(drag(pointer, Modifiers::NONE, true).distance(pos2(197., 694.)) < 0.001);
+        assert!(drag(pointer, ctrl, true).distance(pos2(200., 700.)) < 0.001);
+        assert!(drag(at(213., 669.), ctrl, true).distance(pos2(188., 700.)) < 0.001);
+        assert!(drag(pointer, ctrl, false).distance(pos2(200., 700.)) < 0.001);
+        app.undo(false);
+        assert_eq!(app.doc.as_ref().unwrap().session.markup(uid).unwrap().markup.points[0], [300., 700.]);
+    }
+
+    #[test]
     fn everything_picked_out_moves_together_as_one_step() {
         let Page { mut app, length, drawn, highlight } = page();
         let (RowId::Measure(id), RowId::Drawing(uid), RowId::Note(note)) = (length, drawn, highlight) else { unreachable!() };
         app.pick(&[length, drawn, highlight]);
-        app.drag = Some(Drag::MovePicked { sheet: 0, from: (150.0, 700.0) });
+        app.drag = Some(Drag::MovePicked { sheet: 0, from: (150.0, 700.0), guides: None });
         app.move_picked(0, (150.0, 700.0), at(160.0, 710.0));
         app.move_picked(0, (160.0, 710.0), at(170.0, 720.0));
         app.doc.as_mut().unwrap().session.end_merge();

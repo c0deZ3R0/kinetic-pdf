@@ -332,7 +332,7 @@ enum Drag {
     /// See `picked.rs`.
     Pick { sheet: usize, start: (f32, f32), end: (f32, f32), adding: bool },
     /// Moving everything picked out, from where the pointer was last.
-    MovePicked { sheet: usize, from: (f32, f32) },
+    MovePicked { sheet: usize, from: (f32, f32), guides: Option<Box<align::Guides>> },
     /// Moving a vertex of a measurement.
     MeasureVertex { id: MarkupId, ring: usize, index: usize, sheet: usize },
     /// Setting or checking a page's scale: a line along a known dimension.

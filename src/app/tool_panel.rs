@@ -1,6 +1,6 @@
 //! Dock pane bodies and settings for held tools, selections and saved tools.
 //!
-//! Editable shapes share gradient controls; counts share symbol/interior controls and bounded SVG import.
+//! Shape previews share page gradient rendering; counts share symbol/interior controls and bounded SVG import.
 //!
 //! PATH: src/app/tool_panel.rs
 //! CONSUMED BY: dock view, toolbar and palette. The signature pane is usable
@@ -1098,16 +1098,32 @@ fn tool_preview(ui: &mut Ui, settings: &ToolSettings, size: f32) {
     paint_tool_preview(ui.painter(), rect, settings);
 }
 
+/// The sample outlines are convex. Composite translucent stops on white paper,
+/// not the panel background, and flip screen Y to match PDF gradient coordinates.
+fn preview_gradient(painter: &egui::Painter, points: &[Pos2], style: &Style) -> bool {
+    if style.fill.is_none() || !style.gradient.as_ref().is_some_and(|g| g.valid()) { return false; }
+    let bounds = Rect::from_points(points);
+    if !bounds.is_positive() { return false; }
+    painter.add(Shape::convex_polygon(points.to_vec(), Color32::WHITE, Stroke::NONE));
+    let vertices = points[1..].windows(2).flat_map(|edge| [points[0], edge[0], edge[1]]).map(|p| {
+        (p, pos2((p.x - bounds.left()) / bounds.width(), (bounds.bottom() - p.y) / bounds.height()))
+    });
+    measure::paint_gradient_mesh(painter, style, vertices)
+}
+
 pub(super) fn paint_tool_preview(painter: &egui::Painter, rect: Rect, settings: &ToolSettings) {
     let style = &settings.style;
     if style.count_marker.is_some() {
         paint_count_sample(painter, &[rect.center()], style, rect.width() - 2.0);
         return;
     }
+    let ring = vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
+    let gradient = preview_gradient(painter, &ring, style);
     if let Some(fill) = style.fill {
-        painter.rect_filled(rect, CornerRadius::same(3), to_color32(fill).gamma_multiply(style.fill_opacity));
+        if !gradient {
+            painter.rect_filled(rect, CornerRadius::same(3), to_color32(fill).gamma_multiply(style.fill_opacity));
+        }
         if style.pattern.is_ruled() {
-            let ring = vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
             let colour = to_color32(style.pattern_colour.unwrap_or(style.stroke)).gamma_multiply(style.pattern_opacity);
             let spacing = 4.0;
             for [from, to] in measure::hatch(std::slice::from_ref(&ring), rect, style.pattern, spacing) {
@@ -1123,9 +1139,9 @@ pub(super) fn paint_tool_preview(painter: &egui::Painter, rect: Rect, settings: 
         }
     }
     let stroke = Stroke::new(1.5, to_color32(style.stroke).gamma_multiply(style.opacity));
-    let ring = vec![rect.left_top(), rect.right_top(), rect.right_bottom(), rect.left_bottom()];
     if !line_style::paint_dashed(painter, &ring, true, stroke, &style.dash, 1.0) {
-        painter.rect_stroke(rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
+        let radius = if gradient { CornerRadius::ZERO } else { CornerRadius::same(3) };
+        painter.rect_stroke(rect, radius, stroke, StrokeKind::Inside);
     }
 }
 
@@ -1287,20 +1303,27 @@ fn creator_preview(ui: &mut Ui, key: ToolKey, settings: &ToolSettings, name: &st
     let polygon = match key {
         ToolKey::Measure(MeasureTool::Area | MeasureTool::Polygon | MeasureTool::Cutout) => Some(vec![at(0.10, 0.80), at(0.25, 0.20), at(0.77, 0.13), at(0.91, 0.68), at(0.55, 0.88)]),
         ToolKey::Draw(MarkupKind::Rectangle) => Some(vec![at(0.13, 0.20), at(0.86, 0.20), at(0.86, 0.80), at(0.13, 0.80)]),
-        ToolKey::Draw(MarkupKind::Ellipse) => Some((0..48).map(|i| {
-            let angle = i as f32 * std::f32::consts::TAU / 48.0;
-            at(0.5 + 0.35 * angle.cos(), 0.5 + 0.37 * angle.sin())
-        }).collect()),
+        ToolKey::Draw(MarkupKind::Ellipse) => {
+            // A preset stores style, not geometry. Keep its sample round at any panel width.
+            let radius = sample.width().min(sample.height()) * 0.5;
+            Some((0..64).map(|i| {
+                let angle = i as f32 * std::f32::consts::TAU / 64.0;
+                sample.center() + Vec2::angled(angle) * radius
+            }).collect())
+        }
         _ => None,
     };
     if let Some(points) = polygon {
         let patterned = line_style::is_dashed(&style.dash, 1.0);
-        painter.add(Shape::convex_polygon(points.clone(), fill.map_or(Color32::TRANSPARENT, |f| f.colour),
-            if patterned { Stroke::NONE } else { stroke }));
+        let gradient = preview_gradient(&painter, &points, style);
+        if !gradient {
+            painter.add(Shape::convex_polygon(points.clone(), fill.map_or(Color32::TRANSPARENT, |f| f.colour),
+                if patterned { Stroke::NONE } else { stroke }));
+        }
         if let Some(fill) = fill.filter(|f| f.pattern.is_ruled()) {
             measure::paint_pattern(&painter, &[points.clone()], fill, 1.0);
         }
-        if patterned { draw_line(points, true); }
+        if patterned || gradient { draw_line(points, true); }
     } else {
         match key {
             ToolKey::Pin => { icons::paint(&painter, Rect::from_center_size(sample.center(), vec2(48.0, 48.0)), Icon::Pin, ink); }
@@ -2268,6 +2291,40 @@ mod tests {
         session.undo();
         for old in counts { assert_eq!(session.measures().get(old.id).unwrap().style, old.style); }
         assert!(!session.can_undo());
+    }
+
+    #[test]
+    fn ellipse_creator_and_saved_swatch_share_gradient_and_opacity() {
+        use markup_model::markup::{ColourStop, Gradient};
+        let ctx = egui::Context::default();
+        let key = ToolKey::Draw(MarkupKind::Ellipse);
+        let mut settings = ToolSettings::new(key);
+        settings.style.fill_opacity = 0.6;
+        settings.style.gradient = Some(Gradient { radial: true, centre: [0.3, 0.8], angle: 0.0, stops: vec![
+            ColourStop { at: 0.0, colour: [1., 0., 0.], opacity: 1. },
+            ColourStop { at: 1.0, colour: [0., 0., 1.], opacity: 0.2 },
+        ] });
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            creator_preview(ui, key, &settings, "Ellipse", Icon::Ellipse);
+            tool_preview(ui, &settings, 16.0);
+        });
+        // Exclude the separate SVG icon drawn beside the creator sample.
+        let gradient_id = ctx.tex_manager().read().allocated().find(|(_, texture)| texture.name == "gradient").map(|(id, _)| *id);
+        output.textures_delta.clear();
+        let meshes: Vec<_> = output.shapes.iter().filter_map(|s| match &s.shape {
+            Shape::Mesh(mesh) if Some(mesh.texture_id) == gradient_id => Some(mesh),
+            _ => None,
+        }).collect();
+        assert_eq!(meshes.len(), 2);
+        assert_eq!(meshes[0].texture_id, meshes[1].texture_id);
+        assert!(meshes[0].vertices.len() > 6, "ellipse clipped to its outline");
+        let bounds = meshes[0].calc_bounds();
+        assert!((bounds.width() - bounds.height()).abs() < 0.01, "wide preview must not flatten the ellipse: {bounds:?}");
+        for mesh in meshes {
+            assert!(mesh.vertices.iter().all(|v| v.color == Color32::WHITE.gamma_multiply(0.6)));
+            let top = mesh.vertices.iter().min_by(|a, b| a.pos.y.total_cmp(&b.pos.y)).unwrap();
+            assert_eq!(top.uv.y, 1.0);
+        }
     }
 
     #[test]
