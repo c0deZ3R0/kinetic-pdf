@@ -50,6 +50,17 @@ pub(super) fn editable_group(session: &Session, id: MarkupId) -> Option<Vec<Mark
     members.iter().copied().all(editable).then_some(members)
 }
 
+/// Drags and alignment share the same translation. Only grouped callouts move the tip too.
+pub(super) fn translate(markup: &crate::domain::MeasureMarkup, delta: markup_model::Pt) -> Command {
+    let mut moved = markup.clone();
+    if markup.group_id.is_none() {
+        moved.geometry = moved.geometry.moved_by(delta);
+    } else {
+        moved.for_each_place_mut(|p| *p = *p + delta);
+    }
+    Command::ChangeMeasure(Box::new(moved))
+}
+
 impl App {
     pub(super) fn whole_count(&self) -> Option<MarkupId> {
         self.picked.whole_count.filter(|id| self.selecting() && self.active_measure == Some(*id))
@@ -643,15 +654,7 @@ impl App {
             match id {
                 RowId::Measure(id) => {
                     if let Some(markup) = doc.session.measures().get(id).filter(|m| m.page as usize == page) {
-                        let mut moved = markup.clone();
-                        if markup.group_id.is_none() {
-                            moved.geometry = moved.geometry.moved_by(delta);
-                        } else {
-                            // A callout tip stays pinned when its box is
-                            // moved alone, but moves with its group.
-                            moved.for_each_place_mut(|p| *p = *p + delta);
-                        }
-                        commands.push(Command::ChangeMeasure(Box::new(moved)));
+                        commands.push(translate(markup, delta));
                     }
                 }
                 RowId::Drawing(uid) => {
@@ -1139,6 +1142,26 @@ mod tests {
         app.drag_reshape(pos + vec2(50.0, 0.0), false, false);
         assert!(app.drag.is_none());
         assert_eq!(group_lines(&app, ids), before);
+    }
+
+    #[test]
+    fn alignment_moves_a_drawing_and_group_together_but_rejects_protected_members() {
+        let (Page { mut app, drawn, .. }, [a, b], layer) = grouped_page();
+        let doc = app.doc.as_mut().unwrap();
+        let rows = [drawn, RowId::Measure(a), RowId::Measure(b)];
+        let plan = |doc: &Doc| align::Plan::for_target(doc, 0, context::Target::Picked, &rows, None);
+        let RowId::Drawing(uid) = drawn else { unreachable!() };
+        let command = plan(doc).unwrap().command(&doc.session, 0, align::Operation::End, align::Reference::Page).unwrap();
+        doc.session.apply(command);
+        let positions = |doc: &Doc| (doc.session.markup(uid).unwrap().markup.points[0][0],
+            [a, b].map(|id| doc.session.measures().get(id).unwrap().geometry.bounds().unwrap().min.x));
+        assert_eq!(positions(doc), (550.0, [250.0, 550.0]));
+        assert!(doc.session.undo());
+        assert_eq!(positions(doc), (300.0, [100.0, 400.0]));
+        let mut layers = doc.session.layers().clone();
+        layers.set_locked(layer, true);
+        doc.session.apply(Command::SetLayers(layers));
+        assert!(plan(doc).is_none());
     }
 
     #[test]

@@ -212,6 +212,9 @@ impl App {
                         if tool_button(ui, tool_icon(kind), Tone::Secondary, self.tool == Some(kind)).on_hover_text(hint).clicked() {
                             self.take_up_drawing(kind);
                         }
+                        if kind == MarkupKind::Ellipse {
+                            self.path_tool_button(ui, MeasureTool::Polygon);
+                        }
                     }
                     let hint = "Highlighter — drag across text to highlight it, or hold Ctrl and drag a box round it (H)";
                     if tool_button(ui, Icon::Highlighter, Tone::Secondary, self.highlighting()).on_hover_text(hint).clicked() {

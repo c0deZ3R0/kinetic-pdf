@@ -577,6 +577,30 @@ fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_pag
 }
 
 #[test]
+fn grouping_by_selection_and_ungrouping_by_member_are_atomic() {
+    let mut app = setup();
+    let line = |page, y| item("draw.line", page, points(&[[60.0, y], [110.0, y]]));
+    let ids = place(&mut app, vec![line(1, 100.0), line(1, 150.0), line(2, 200.0)]);
+    assert!(run(&mut app, Request::Group { ids: ids.clone().into() }).is_err());
+    let original = measure(&app, &ids[0]);
+    run(&mut app, Request::Select { ids: ids[..2].to_vec().into(), reveal: false }).unwrap();
+    let group: Request = serde_json::from_value(serde_json::json!({"operation":"group", "ids":"current_selection"})).unwrap();
+    assert!(group.requires_target() && group.mutates());
+    assert!(matches!(run(&mut app, group), Ok(Reply::Grouped { ids }) if ids.len() == 2));
+    let grouped = measure(&app, &ids[0]);
+    assert!(grouped.group_id.is_some());
+    assert_eq!(grouped.group_id, measure(&app, &ids[1]).group_id);
+    let ungroup = || Request::Ungroup { ids: vec![ids[1].clone()].into() };
+    assert!(matches!(run(&mut app, ungroup()), Ok(Reply::Ungrouped { ids }) if ids.len() == 2));
+    assert_eq!(measure(&app, &ids[0]), original);
+    undo(&mut app);
+    assert_eq!(measure(&app, &ids[0]), grouped);
+    lock_active_layer(&mut app);
+    assert!(run(&mut app, ungroup()).is_err());
+    assert_eq!(measure(&app, &ids[0]), grouped);
+}
+
+#[test]
 fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
     let mut app = setup();
     let ids = place(&mut app, vec![

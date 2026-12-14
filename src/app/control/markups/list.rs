@@ -243,6 +243,7 @@ impl App {
             let entry = matching[at];
             let mut item = Item {
                 id: String::new(),
+                group_id: None,
                 page: page_of(entry.file_page()),
                 kind: entry.kind(),
                 tool: entry.tool(),
@@ -278,6 +279,7 @@ impl App {
                         }
                     }
                     item.id = m.id.to_nm();
+                    item.group_id = m.group_id.map(|group| group.to_nm());
                     item.item_code = m.meta.item_code.clone();
                     item.author = m.meta.author.clone();
                     item.depth_m = m.extras.depth_m;

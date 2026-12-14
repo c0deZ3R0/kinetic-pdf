@@ -1,4 +1,4 @@
-//! Image import — self-contained one-page PDF art for placed clips.
+//! Image import and adjustments — self-contained one-page PDF art for placed clips.
 //!
 //! Synchronous and bounded; callers run it off the UI thread. No file,
 //! network or font lookups. Raster samples are treated as sRGB (gray as
@@ -7,6 +7,7 @@
 //! PATH: src/image_import.rs
 //! CONSUMED BY: image insertion and replacement (desktop, clipboard and MCP)
 
+pub(crate) mod effects;
 mod jpeg;
 mod svg;
 

@@ -43,6 +43,7 @@ pub(super) enum Icon {
     Pen,
     Rectangle,
     Ellipse,
+    Polygon,
     Line,
     Arrow,
     /// Typing on the page: a box with a T in it.
@@ -119,7 +120,7 @@ pub(super) fn paint(painter: &egui::Painter, box_: Rect, icon: Icon, ink: Color3
         Icon::Down => material!("expand_more"),
         Icon::Right => material!("chevron_right"),
         Icon::Palette => material!("palette"),
-        Icon::Signature | Icon::Radius | Icon::Diameter | Icon::Split | Icon::Width(_) => None,
+        Icon::Polygon | Icon::Signature | Icon::Radius | Icon::Diameter | Icon::Split | Icon::Width(_) => None,
     };
     if let Some((name, bytes)) = asset {
         let (destination, pixels) = raster_icon_rect(square, painter.ctx().pixels_per_point());
@@ -145,6 +146,11 @@ pub(super) fn paint(painter: &egui::Painter, box_: Rect, icon: Icon, ink: Color3
     let stroke = Stroke::new((side * 0.06).clamp(1.0, 1.5), ink);
     let line = |a: (f32, f32), b: (f32, f32)| painter.line_segment([at(a.0, a.1), at(b.0, b.1)], stroke);
     match icon {
+        Icon::Polygon => {
+            let points = vec![at(0.12, 0.38), at(0.53, 0.10), at(0.90, 0.40), at(0.73, 0.85), at(0.25, 0.85)];
+            for &p in &points { painter.circle_filled(p, side * 0.08, ink); }
+            painter.add(egui::Shape::closed_line(points, stroke));
+        }
         Icon::Signature => {
             // Folded document plus seal/ribbons, distinct from the drawing pen.
             for (a, b) in [

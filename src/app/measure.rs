@@ -1,4 +1,4 @@
-//! Measurement, curve and split-path placement and rendering in the viewer.
+//! Measurement, polygon, curve and split-path placement and rendering, including gradient fills.
 //! PATH: src/app/measure.rs
 //! CONSUMED BY: the viewer and app/control/markups.
 //!
@@ -114,7 +114,7 @@ impl Placing {
     }
 
     fn closes_at(&self, at: Point, slack: f32) -> bool {
-        self.kind == MarkupKind::Area && self.points.len() >= 2 && points_near(self.points[0], at, slack)
+        matches!(self.kind, MarkupKind::Area | MarkupKind::Polygon) && self.points.len() >= 2 && points_near(self.points[0], at, slack)
     }
 
     fn repeats_at(&self, at: Point, slack: f32) -> bool {
@@ -146,6 +146,7 @@ impl MeasureTool {
             MeasureTool::Length => Some(MarkupKind::Length),
             MeasureTool::Polylength => Some(MarkupKind::Polylength),
             MeasureTool::Area | MeasureTool::Cutout => Some(MarkupKind::Area),
+            MeasureTool::Polygon => Some(MarkupKind::Polygon),
             MeasureTool::Count => Some(MarkupKind::Count),
             MeasureTool::Angle => Some(MarkupKind::Angle),
             MeasureTool::Radius => Some(MarkupKind::Radius),
@@ -159,6 +160,7 @@ impl MeasureTool {
             MeasureTool::Length => "Length",
             MeasureTool::Polylength => "Polylength",
             MeasureTool::Area => "Area",
+            MeasureTool::Polygon => "Polygon",
             MeasureTool::Cutout => "Cutout",
             MeasureTool::Split => "Split",
             MeasureTool::Count => "Count",
@@ -177,6 +179,7 @@ impl MeasureTool {
             MeasureTool::Length => icons::Icon::Length,
             MeasureTool::Polylength => icons::Icon::Polylength,
             MeasureTool::Area => icons::Icon::Area,
+            MeasureTool::Polygon => icons::Icon::Polygon,
             MeasureTool::Cutout => icons::Icon::Cutout,
             MeasureTool::Split => icons::Icon::Split,
             MeasureTool::Count => icons::Icon::Count,
@@ -192,6 +195,7 @@ impl MeasureTool {
         match self {
             MeasureTool::Length => "Click each end. Ctrl-click skips snapping; Ctrl-drag from the second end to bend the line opposite the drag.",
             MeasureTool::Polylength => "Click along the run. Ctrl-drag from a new point to bend the incoming segment opposite the drag. Double-click or press Enter to finish; Ctrl+Z or Backspace takes back a point.",
+            MeasureTool::Polygon => "Click corners to draw without measuring. Ctrl-drag to bend an edge. Click the first corner, double-click or press Enter to finish.",
             MeasureTool::Area => "Click around the area; Ctrl-drag a new point (or the first point to close) to bend the edge opposite the drag. Double-click or press Enter to finish.",
             MeasureTool::Cutout => "Click around a hole in a measured area. Ctrl-drag a new point or the first point to bend the edge opposite the drag.",
             MeasureTool::Split => "Click a path across markups, without selecting them. Double-click or press Enter to split; Esc cancels, Backspace takes back a point.",
@@ -209,7 +213,7 @@ impl MeasureTool {
 /// Points a measurement of this kind needs before it measures anything.
 pub(super) fn least_points(kind: MarkupKind) -> usize {
     match kind {
-        MarkupKind::Area | MarkupKind::Volume => 3,
+        MarkupKind::Area | MarkupKind::Polygon | MarkupKind::Volume => 3,
         MarkupKind::Angle => 3,
         MarkupKind::Count => 1,
         _ => 2,
@@ -230,7 +234,7 @@ pub(super) fn geometry_of(kind: MarkupKind, points: &[(f32, f32)]) -> Geometry {
     let pts: Vec<Pt> = points.iter().map(|&(x, y)| Pt::new(f64::from(x), f64::from(y))).collect();
     match kind {
         MarkupKind::Length | MarkupKind::Line | MarkupKind::Arrow | MarkupKind::Pen => Geometry::Line { a: pts.first().copied().unwrap_or_default(), b: pts.last().copied().unwrap_or_default() },
-        MarkupKind::Area => Geometry::Polygon { pts, holes: Vec::new() },
+        MarkupKind::Area | MarkupKind::Polygon => Geometry::Polygon { pts, holes: Vec::new() },
         MarkupKind::Count => Geometry::Points { pts },
         // A radius runs from the middle out, a diameter right across; either
         // way the line drawn is the line measured, and the circle it implies
@@ -261,7 +265,7 @@ fn path_geometry(kind: MarkupKind, points: &[Point], controls: &[Option<Point>],
     }
     let anchors = points.iter().copied().map(pdf_pt).collect();
     let mut controls: Vec<_> = controls.iter().map(|control| control.map(pdf_pt)).collect();
-    if kind == MarkupKind::Area {
+    if matches!(kind, MarkupKind::Area | MarkupKind::Polygon) {
         controls.push(closing.map(pdf_pt));
         Geometry::polygon_with_controls(anchors, controls, Vec::new(), Vec::new())
     } else {
@@ -315,13 +319,15 @@ impl App {
     /// The measurement tools in the tool row.
     pub(super) fn measure_buttons(&mut self, ui: &mut Ui) {
         for tool in super::tools::MEASURE_TOOLS {
-            let on = self.measure_tool == Some(tool);
-            // The name leads the hover text: a drawn measurement is not always
-            // obvious from its picture alone.
-            let hint = format!("{} — {}", tool.label(), tool.hint());
-            if tool_button(ui, tool.icon(), Tone::Secondary, on).on_hover_text(hint).clicked() {
-                self.set_measure_tool(if on { None } else { Some(tool) });
-            }
+            self.path_tool_button(ui, tool);
+        }
+    }
+
+    pub(super) fn path_tool_button(&mut self, ui: &mut Ui, tool: MeasureTool) {
+        let on = self.measure_tool == Some(tool);
+        let hint = format!("{} — {}", tool.label(), tool.hint());
+        if tool_button(ui, tool.icon(), Tone::Secondary, on).on_hover_text(hint).clicked() {
+            self.set_measure_tool(if on { None } else { Some(tool) });
         }
     }
 
@@ -356,7 +362,7 @@ impl App {
         let Some(placing) = &self.placing else { return false };
         let kind = placing.kind;
         let enabled = match kind {
-            MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Area => self.measure_tool.and_then(MeasureTool::kind) == Some(kind),
+            MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Area | MarkupKind::Polygon => self.measure_tool.and_then(MeasureTool::kind) == Some(kind),
             MarkupKind::Line | MarkupKind::Arrow | MarkupKind::Pen => curved_draw_kind(self.tool) == Some(kind),
             _ => false,
         };
@@ -434,7 +440,7 @@ impl App {
                         self.finish_measurement_with_closing(Some(control));
                         return;
                     }
-                    if placing.kind == MarkupKind::Area && placing.repeats_at(press.endpoint, press.slack) {
+                    if matches!(placing.kind, MarkupKind::Area | MarkupKind::Polygon) && placing.repeats_at(press.endpoint, press.slack) {
                         return;
                     }
                     placing.place(press.endpoint, Some(control));
@@ -624,7 +630,7 @@ impl App {
     fn finish_measurement_with_closing(&mut self, closing: Option<Point>) {
         let Some(mut placing) = self.placing.take() else { return };
         let len = placing.points.len();
-        let area = placing.kind == MarkupKind::Area;
+        let area = matches!(placing.kind, MarkupKind::Area | MarkupKind::Polygon);
         if len < least_points(placing.kind) && !(area && len == 2) {
             return;
         }
@@ -636,7 +642,7 @@ impl App {
             if !valid {
                 placing.press = None;
                 self.placing = Some(placing);
-                self.toast("An area needs a closed outline that encloses space without crossing itself.".to_owned());
+                self.toast("Draw a closed outline that encloses space without crossing itself.".to_owned());
                 return;
             }
         }
@@ -687,7 +693,8 @@ impl App {
             .measures()
             .iter()
             // An area given a depth is a volume, and still takes cutouts.
-            .filter(|(m, _)| m.page == page && matches!(m.kind, MarkupKind::Area | MarkupKind::Volume))
+            .filter(|(m, _)| m.page == page && matches!(m.kind, MarkupKind::Polygon | MarkupKind::Area | MarkupKind::Volume))
+            .filter(|(m, _)| doc.session.layers().is_editable(m))
             .filter(|(m, _)| m.geometry.flattened_polygon().is_some_and(|(outer, _)| markup_model::geom::point_in_ring(first, &outer)))
             .min_by(|a, b| {
                 let size = |m: &MeasureMarkup| m.geometry.bounds().map_or(f64::MAX, |bounds| bounds.area());
@@ -695,12 +702,13 @@ impl App {
             })
             .map(|(m, _)| m.clone());
         let Some(mut area) = smallest else {
-            self.toast("A cutout goes inside an area: draw the area first.".to_owned());
+            self.toast("Draw the cutout inside an editable area or polygon.".to_owned());
             return;
         };
         push_cutout(&mut area.geometry, cutout);
-        if matches!(area.geometry, Geometry::CurvedPolygon { .. }) && quantities(&area, None).is_err() {
-            self.toast("Keep the cutout inside the area and clear of other cutouts.".to_owned());
+        let valid = area.geometry.flattened_polygon().is_some_and(|(outer, holes)| markup_model::quantity::valid_rings(&outer, &holes).is_ok());
+        if !valid {
+            self.toast("Keep the cutout inside the outline and clear of other cutouts.".to_owned());
             return;
         }
         let id = area.id;
@@ -903,8 +911,9 @@ impl App {
         if let Some(Drag::AreaRectangle { sheet, start, end }) = self.drag {
             let page = self.doc.as_ref()?.sheet_page(sheet)?;
             let points = rectangle_points(start, end)?;
-            let geometry = geometry_of(MarkupKind::Area, &points);
-            return Some(Preview { page, kind: MarkupKind::Area, split: false, points, geometry });
+            let kind = self.placing.as_ref()?.kind;
+            let geometry = geometry_of(kind, &points);
+            return Some(Preview { page, kind, split: false, points, geometry });
         }
         if self.measure_tool == Some(MeasureTool::Count) && self.placing.is_none() {
             let doc = self.doc.as_ref()?;
@@ -928,7 +937,7 @@ impl App {
         let next = if let Some(press) = &placing.press {
             match press.control {
                 Some(control) if press.closing => return Some(placing.preview_edges(None, Some(control))),
-                Some(_) if placing.kind == MarkupKind::Area && placing.repeats_at(press.endpoint, press.slack) => None,
+                Some(_) if matches!(placing.kind, MarkupKind::Area | MarkupKind::Polygon) && placing.repeats_at(press.endpoint, press.slack) => None,
                 Some(control) => Some((press.endpoint, Some(control))),
                 None if drawing || placing.closes_at(press.straight, press.slack) => None,
                 None => Some((press.straight, None)),
@@ -1074,7 +1083,8 @@ pub(super) fn paint_measurements(painter: &egui::Painter, doc: &Doc, page: usize
                 }
             }
             _ => {
-                paint_shape(painter, &points, &triangles, closed, fill, if patterned { Stroke::NONE } else { stroke });
+                let gradient = closed && fill.is_some() && paint_gradient(painter, markup, &measured.triangles, &at);
+                paint_shape(painter, &points, &triangles, closed, fill.filter(|_| !gradient), if patterned { Stroke::NONE } else { stroke });
                 if patterned { line_style::paint_dashed(painter, &points, closed, stroke, dash, per_point); }
             }
         }
@@ -1201,18 +1211,18 @@ pub(super) fn paint_placing(painter: &egui::Painter, doc: &Doc, page: usize, rec
     }
     // The one being placed changes every frame anyway, so its triangles are
     // worked out here.
-    let placing_triangles: Vec<[Pos2; 3]> = if *kind == MarkupKind::Area {
+    let closed = matches!(kind, MarkupKind::Area | MarkupKind::Polygon);
+    let placing_triangles: Vec<[Pos2; 3]> = if closed {
         markup_model::geom::triangulate(&outline).into_iter().map(|t| t.map(at)).collect()
     } else {
         Vec::new()
     };
-    let closed = *kind == MarkupKind::Area;
     let patterned = line_style::is_dashed(how.dash, per_point);
     let fill = how.fill.filter(|_| !how.cutting_out);
     paint_shape(painter, &screen, &placing_triangles, closed, fill, if patterned { Stroke::NONE } else { stroke });
     if patterned { line_style::paint_dashed(painter, &screen, closed, stroke, how.dash, per_point); }
     // Ruled while it is being placed as well as once it is down.
-    if let (MarkupKind::Area, Some(fill)) = (*kind, fill.filter(|f| f.pattern.is_ruled())) {
+    if let Some(fill) = fill.filter(|f| closed && f.pattern.is_ruled()) {
         if !placing_triangles.is_empty() {
             paint_pattern(painter, std::slice::from_ref(&screen), fill, per_point);
         }
@@ -1440,6 +1450,8 @@ fn crossing(a: Pos2, b: Pos2, p: Pos2, q: Pos2) -> Option<f32> {
 pub(super) fn paint_pattern(painter: &egui::Painter, rings: &[Vec<Pos2>], fill: Fill, per_point: f32) {
     let colour = fill.ruling;
     let Some(within) = bounds_of(rings) else { return };
+    let clip = painter.clip_rect().expand(2.0);
+    if !within.intersects(clip) || colour == Color32::TRANSPARENT { return; }
     // The same cell the file's pattern repeats, in points on the page, so the
     // hatch here is the hatch there. Kept above a few pixels whatever the
     // zoom: below that it reads as a tint rather than a hatch, and the work
@@ -1447,13 +1459,31 @@ pub(super) fn paint_pattern(painter: &egui::Painter, rings: &[Vec<Pos2>], fill: 
     let spacing = (fill.cell as f32 * per_point).max(3.0);
     let stroke = Stroke::new(1.0, colour);
     if fill.pattern == FillPattern::Dots {
+        // One antialiased sprite mesh instead of a separate circle shape per dot.
+        // Keep the phase relative to each uncut run so panning never shifts it.
+        let ctx = painter.ctx();
+        let key = Id::unique("hatch-dot");
+        let texture = ctx.data_mut(|d| d.get_temp::<egui::TextureHandle>(key)).unwrap_or_else(|| {
+            let pixels = (0..256).map(|i| {
+                let distance = vec2((i % 16) as f32 - 7.5, (i / 16) as f32 - 7.5).length() / 4.0;
+                Color32::from_white_alpha(((1.6 - distance) * 255.0) as u8)
+            }).collect();
+            let texture = ctx.load_texture("hatch-dot", egui::ColorImage::new([16, 16], pixels), egui::TextureOptions::LINEAR);
+            ctx.data_mut(|d| d.insert_temp(key, texture.clone()));
+            texture
+        });
+        let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
+        let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
         for [from, to] in hatch(rings, within, FillPattern::Dots, spacing) {
-            let run = (to - from).length();
-            let steps = (run / spacing).floor() as i32;
-            for step in 0..=steps {
-                painter.circle_filled(from + (to - from).normalized() * (step as f32 * spacing), 1.1, colour);
+            if from.y < clip.top() || from.y > clip.bottom() { continue; }
+            let first = ((clip.left() - from.x) / spacing).ceil().max(0.0) as i32;
+            let last = ((to.x.min(clip.right()) - from.x) / spacing).floor() as i32;
+            for step in first..=last {
+                let center = from + vec2(step as f32 * spacing, 0.0);
+                mesh.add_rect_with_uv(Rect::from_center_size(center, vec2(4.0, 4.0)), uv, colour);
             }
         }
+        if !mesh.is_empty() { painter.add(Shape::mesh(mesh)); }
         return;
     }
     for [from, to] in hatch(rings, within, fill.pattern, spacing) {
@@ -1465,6 +1495,47 @@ fn bounds_of(rings: &[Vec<Pos2>]) -> Option<Rect> {
     let mut points = rings.iter().flatten();
     let first = *points.next()?;
     Some(points.fold(Rect::from_min_max(first, first), |b, &p| b.union(Rect::from_min_max(p, p))))
+}
+
+/// Texture coordinates follow the PDF-space shape, not its on-screen orientation.
+/// The existing triangles clip both concave outlines and holes without a CPU pixel mask.
+fn paint_gradient(painter: &egui::Painter, markup: &MeasureMarkup, triangles: &[[Pt; 3]], at: &impl Fn(Pt) -> Pos2) -> bool {
+    use markup_model::markup::Gradient;
+    let Some(g) = markup.style.gradient.as_ref().filter(|g| g.valid()) else { return false };
+    let Some(b) = markup.geometry.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0) else { return false };
+    if triangles.is_empty() { return false; }
+    type Cache = Vec<(Gradient, egui::TextureHandle)>;
+    let key = Id::unique("gradient-textures");
+    let ctx = painter.ctx();
+    let cached = ctx.data_mut(|d| d.get_temp_mut_or_default::<Cache>(key).iter().find(|(entry, _)| entry == g).map(|(_, t)| t.clone()));
+    let texture = cached.unwrap_or_else(|| {
+        const SIDE: usize = 128;
+        let ([x, y], [ex, ey]) = g.axis();
+        let (dx, dy) = (ex - x, ey - y);
+        let pixels = (0..SIDE * SIDE).map(|i| {
+            let u = (i % SIDE) as f32 / (SIDE - 1) as f32 - x;
+            let v = (i / SIDE) as f32 / (SIDE - 1) as f32 - y;
+            let t = if g.radial { u.hypot(v) / dx } else { (u * dx + v * dy) / (dx * dx + dy * dy) };
+            let sample = g.sample(t);
+            to_color32(sample.colour).gamma_multiply(sample.opacity)
+        }).collect();
+        let handle = ctx.load_texture("gradient", egui::ColorImage::new([SIDE, SIDE], pixels), egui::TextureOptions::LINEAR);
+        ctx.data_mut(|d| {
+            let cache = d.get_temp_mut_or_default::<Cache>(key);
+            if cache.len() >= 64 { drop(cache.remove(0)); }
+            cache.push((g.clone(), handle.clone()));
+        });
+        handle
+    });
+    let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
+    let color = Color32::WHITE.gamma_multiply(markup.style.fill_opacity);
+    for &p in triangles.iter().flatten() {
+        let uv = pos2(((p.x - b.min.x) / b.width()) as f32, ((p.y - b.min.y) / b.height()) as f32);
+        mesh.indices.push(mesh.vertices.len() as u32);
+        mesh.vertices.push(egui::epaint::Vertex { pos: at(p), uv, color });
+    }
+    painter.add(Shape::mesh(mesh));
+    true
 }
 
 fn paint_shape(painter: &egui::Painter, points: &[Pos2], triangles: &[[Pos2; 3]], area: bool, fill: Option<Fill>, stroke: Stroke) {
@@ -1969,6 +2040,24 @@ mod tests {
         assert!(ui.app.popup.is_none() && ui.app.placing.is_none());
         ui.key(Key::Z, ctrl);
         assert!(ui.app.doc.as_ref().unwrap().session.markups().is_empty(), "Ctrl+Z undoes the document edit");
+    }
+
+    #[test]
+    fn polygon_closes_curved_edges_without_measuring() {
+        let mut ui = Gesture::new(Some(MeasureTool::Polygon));
+        let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        let (a, b, c) = (ui.at(0.25, 0.18), ui.at(0.7, 0.18), ui.at(0.7, 0.45));
+        ui.click(a, Modifiers::NONE);
+        ui.button(b, true, ctrl);
+        ui.button(ui.at(0.92, 0.24), false, ctrl);
+        ui.click(c, Modifiers::NONE);
+        ui.click(a, Modifiers::NONE);
+        assert!(matches!(ui.saved().as_slice(), [(MarkupKind::Polygon, Geometry::CurvedPolygon { .. })]));
+        let key = ui.app.held_tool().unwrap();
+        assert_eq!(key.stored(), "draw.polygon");
+        assert!(key.fills() && !key.measures() && !key.takes_depth());
+        ui.app.undo_step(false);
+        assert!(ui.saved().is_empty());
     }
 
     #[test]

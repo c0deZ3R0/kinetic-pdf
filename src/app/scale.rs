@@ -54,6 +54,8 @@ pub(super) enum MeasureTool {
     Polylength,
     /// Measure an area, and the distance round it.
     Area,
+    /// Use the area gesture to draw a closed, unmeasured path.
+    Polygon,
     /// Cut a hole out of an area already measured.
     Cutout,
     /// Divide markups crossed by an open path.

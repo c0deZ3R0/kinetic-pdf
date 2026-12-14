@@ -2,7 +2,7 @@
 //! viewers can display them without interpreting /Vertices or /Measure.
 //! Open paths and closed rings publish curves as PDF cubic Béziers, and count
 //! symbols paint their shared vector geometry at each measured centre, with
-//! separate fill and stroke colours and opacity when configured.
+//! separate fill and stroke colours and opacity. Saved gradients clip native shadings.
 //!
 //! PATH: crates/pdf-io/src/appearance.rs
 //! CONSUMED BY: annotation writer, clip capture, and appearance tests
@@ -124,7 +124,7 @@ pub(crate) fn appearance_for_save(m: &Markup, label: Option<&str>, marker: Optio
     appearance_impl(m, label, marker, true)
 }
 
-fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCountMarker>, reuse_count_path: bool) -> Appearance {
+fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCountMarker>, for_save: bool) -> Appearance {
     let Style { stroke, fill, opacity, fill_opacity, pattern, pattern_colour, pattern_opacity, width, ref dash, label_size, label_colour, label_font, .. } = m.style;
     // A hatch is a pattern the viewer repeats, not lines written out one by
     // one; see `tiling`.
@@ -155,13 +155,13 @@ fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCoun
         ops.push_str(&format!("{} {} {} rg\n", n(fr), n(fg), n(fb)));
         if !pts.is_empty() {
             let paint = count_paths(marker, width, fill.is_some());
-            let paint_ops = if reuse_count_path { "/CountMark Do\n" } else { &paint };
+            let paint_ops = if for_save { "/CountMark Do\n" } else { &paint };
             for at in pts {
                 ops.push_str(&format!("q 1 0 0 1 {} {} cm\n", n(at.x), n(at.y)));
                 ops.push_str(paint_ops);
                 ops.push_str("Q\n");
             }
-            if reuse_count_path {
+            if for_save {
                 let mut resources = Dictionary::new();
                 if fill.is_some() && marker.has_fill() {
                     resources.set("ExtGState", dictionary! { "GSfill" => fill_graphics_state(fill_opacity) });
@@ -178,7 +178,11 @@ fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCoun
         match (closed, fill) {
             (true, Some([fr, fg, fb])) => {
                 let (fr, fg, fb) = (n(f64::from(fr)), n(f64::from(fg)), n(f64::from(fb)));
-                ops.push_str(&format!("q /GSfill gs {fr} {fg} {fb} rg f*\nQ\n"));
+                if let Some(b) = gradient_bounds(m).filter(|_| for_save) {
+                    ops.push_str(&format!("q W* n {} 0 0 {} {} {} cm /GSfill gs /Gradient sh Q\n", n(b.width()), n(b.height()), n(b.min.x), n(b.min.y)));
+                } else {
+                    ops.push_str(&format!("q /GSfill gs {fr} {fg} {fb} rg f*\nQ\n"));
+                }
                 if let Some(t) = &tile {
                     let [pr, pg, pb] = pattern_colour.unwrap_or(stroke).map(f64::from);
                     shape(&mut ops, m, circle, width);
@@ -258,6 +262,13 @@ fn appearance_impl(m: &Markup, label: Option<&str>, marker: Option<&CompiledCoun
         );
     }
     Appearance { content: ops.into_bytes(), resources, bbox, patterns: tile.into_iter().collect(), count_form }
+}
+
+pub(crate) fn gradient_bounds(m: &Markup) -> Option<Rect> {
+    m.style.fill?;
+    m.style.gradient.as_ref().filter(|g| g.valid())?;
+    if !matches!(m.geometry, Geometry::Polygon { .. } | Geometry::CurvedPolygon { .. } | Geometry::Ellipse { .. }) { return None; }
+    m.geometry.bounds().filter(|b| b.width() > 0.0 && b.height() > 0.0)
 }
 
 fn fill_graphics_state(opacity: f32) -> Dictionary {

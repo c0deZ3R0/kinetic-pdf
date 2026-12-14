@@ -1,11 +1,12 @@
 //! Dock pane bodies and settings for held tools, selections and saved tools.
 //!
-//! Count tools and selections share symbol/interior controls and bounded SVG import.
+//! Editable shapes share gradient controls; counts share symbol/interior controls and bounded SVG import.
 //!
 //! PATH: src/app/tool_panel.rs
 //! CONSUMED BY: dock view, toolbar and palette. The signature pane is usable
 //! without a PDF and on read-only documents; ordinary pane bodies remain gated.
 
+mod gradient;
 use std::io::Read;
 use std::path::Path;
 
@@ -46,7 +47,7 @@ impl Subject {
     /// Whether what it draws is measured. Only a measurement writes a
     /// quantity on the page, or is priced by a depth or a slope.
     fn measures(self) -> bool {
-        matches!(self.key(), ToolKey::Measure(_))
+        self.key().measures()
     }
 }
 
@@ -364,6 +365,7 @@ impl App {
             } else if key.fills() {
                 details_section(ui, "Fill");
                 fill_chosen = fill_rows(ui, &mut s, &mixed);
+                if !matches!(subject, Subject::Drawing { .. }) { gradient::rows(ui, &mut s.style, mixed.gradient); }
             }
         }
 
@@ -1283,7 +1285,7 @@ fn creator_preview(ui: &mut Ui, key: ToolKey, settings: &ToolSettings, name: &st
         cell: style.pattern_size,
     });
     let polygon = match key {
-        ToolKey::Measure(MeasureTool::Area | MeasureTool::Cutout) => Some(vec![at(0.10, 0.80), at(0.25, 0.20), at(0.77, 0.13), at(0.91, 0.68), at(0.55, 0.88)]),
+        ToolKey::Measure(MeasureTool::Area | MeasureTool::Polygon | MeasureTool::Cutout) => Some(vec![at(0.10, 0.80), at(0.25, 0.20), at(0.77, 0.13), at(0.91, 0.68), at(0.55, 0.88)]),
         ToolKey::Draw(MarkupKind::Rectangle) => Some(vec![at(0.13, 0.20), at(0.86, 0.20), at(0.86, 0.80), at(0.13, 0.80)]),
         ToolKey::Draw(MarkupKind::Ellipse) => Some((0..48).map(|i| {
             let angle = i as f32 * std::f32::consts::TAU / 48.0;
@@ -1387,6 +1389,7 @@ fn creator_preview(ui: &mut Ui, key: ToolKey, settings: &ToolSettings, name: &st
     icons::paint(&painter, icon_rect, icon, MUTED);
     if let ToolKey::Measure(tool) = key {
         let text = match tool {
+            MeasureTool::Polygon => return,
             MeasureTool::Area | MeasureTool::Cutout => "12.4 m²",
             MeasureTool::Count => "3",
             MeasureTool::Angle => "42°",
@@ -1463,6 +1466,7 @@ fn move_creator_selection(selected: &mut usize, len: usize, up: bool, down: bool
 struct TextMixed {
     font: bool,
     size: bool,
+    tracking: bool,
     bold: bool,
     italic: bool,
     underline: bool,
@@ -1475,6 +1479,7 @@ impl TextMixed {
         TextMixed {
             font: differ(|a, b| a.font == b.font),
             size: differ(|a, b| a.size == b.size),
+            tracking: differ(|a, b| a.tracking == b.tracking),
             bold: differ(|a, b| a.bold == b.bold),
             italic: differ(|a, b| a.italic == b.italic),
             underline: differ(|a, b| a.underline == b.underline),
@@ -1530,6 +1535,24 @@ fn text_rows(ui: &mut Ui, s: &mut ToolSettings, arrow: bool, mixed: &TextMixed) 
             for valign in markup_model::VAlign::ALL {
                 ui.selectable_value(&mut t.valign, valign, valign.label());
             }
+        });
+    });
+    ui.collapsing("Spacing and lists", |ui| {
+        use markup_model::text::ListStyle;
+        row(ui, "Tracking", |ui| {
+            ui.add(egui::DragValue::new(&mut t.format.tracking).range(-0.1..=1.0).clamp_existing_to_range(false).speed(0.005).suffix(" em"));
+            if mixed.tracking { mixed_mark(ui); }
+        });
+        row(ui, "Lines", |ui| ui.add(egui::DragValue::new(&mut t.flow.line_spacing).range(0.5..=4.0).speed(0.01).suffix(" ×")));
+        row(ui, "After", |ui| ui.add(egui::DragValue::new(&mut t.flow.paragraph_spacing).range(0.0..=1000.0).speed(0.2).suffix(" pt")))
+            .on_hover_text("Space between paragraphs");
+        row(ui, "Indent", |ui| ui.add(egui::DragValue::new(&mut t.flow.indent).range(0.0..=1000.0).speed(0.2).suffix(" pt")));
+        row(ui, "List", |ui| {
+            egui::ComboBox::from_id_salt("list-style").selected_text(format!("{:?}", t.flow.list)).show_ui(ui, |ui| {
+                for style in [ListStyle::None, ListStyle::Bullets, ListStyle::Numbered] {
+                    ui.selectable_value(&mut t.flow.list, style, format!("{style:?}"));
+                }
+            });
         });
     });
     slider_row(ui, "Padding", &mut t.padding, 0.0..=36.0, "pt", false);
@@ -1631,8 +1654,9 @@ fn creator_settings(ui: &mut Ui, settings: &mut ToolSettings, key: ToolKey, dept
     } else if key.fills() {
         details_section(ui, "Fill");
         fill_rows(ui, settings, &Mixed::default());
+        gradient::rows(ui, &mut settings.style, false);
     }
-    if matches!(key, ToolKey::Measure(_)) {
+    if key.measures() {
         ui.add_space(10.0);
         section(ui, "Quantity label");
         row(ui, "Face", |ui| {

@@ -5,7 +5,7 @@
 //! worker reports up front, asks for pixels and text only for the pages in
 //! view, and draws highlights and search matches itself on top of the
 //! rendered pages. Explicit assistant reads can also render off screen.
-//! Window drops open documents or insert images through `insert_image`.
+//! `insert_image` handles dropped images and the raster adjustment editor.
 //!
 //! PATH: src/app/mod.rs
 //! CONSUMED BY: main window and app feature modules; locks document mutations
@@ -41,6 +41,7 @@ mod about;
 mod actions;
 mod files;
 mod print;
+mod align;
 mod arrange;
 mod clip;
 mod compare;
@@ -565,6 +566,7 @@ pub struct App {
     /// What the last right-click landed on, kept while its menu is open: the
     /// pointer leaves whatever was clicked as it moves onto the menu.
     context_target: Option<(usize, context::Target)>,
+    align_key: Option<RowId>,
     /// The layer being renamed in the layers panel, and what it is being
     /// renamed to so far.
     layer_rename: Option<(markup_model::LayerId, String)>,
@@ -633,6 +635,7 @@ pub struct App {
     copying: copying::Copying,
     /// A file or clipboard image being imported off the UI thread.
     image_job: Option<insert_image::Job>,
+    image_editor: Option<insert_image::Editor>,
     /// The text tool in hand: `Some(true)` for a box with an arrow.
     text_tool: Option<bool>,
     callout_placing: Option<(usize, (f32, f32))>,
@@ -758,6 +761,7 @@ impl App {
             sheet_drag: None,
             tools: tools::Tools::load(),
             context_target: None,
+            align_key: None,
             layer_rename: None,
             layers_folded: HashSet::new(),
             pacer: Default::default(),
@@ -790,6 +794,7 @@ impl App {
             clipping: clip::Clipping::default(),
             copying: copying::Copying::default(),
             image_job: None,
+            image_editor: None,
             text_tool: None,
             callout_placing: None,
             pins: pins::State::default(),
@@ -1308,7 +1313,7 @@ impl App {
             if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) { self.cancel_signature_placement(); }
             return;
         }
-        if self.signature_modal() || self.signature_signing() || self.show_settings || self.insert_sheet.is_some() || self.tool_creator.is_some() || self.print_options.is_some() || self.new_document.is_some() || self.printing {
+        if self.signature_modal() || self.signature_signing() || self.show_settings || self.insert_sheet.is_some() || self.tool_creator.is_some() || self.image_editor.is_some() || self.print_options.is_some() || self.new_document.is_some() || self.printing {
             return;
         }
         // The palette answers first, and keeps the keyboard while it is up:
@@ -1498,7 +1503,7 @@ impl eframe::App for App {
         // background thumbnail in the page view.
         self.handle_input(&ctx);
         self.clip_results(&ctx);
-        if !self.signature_modal() && !self.signature_signing() && !self.signature_drawing() { self.copy_paste_keys(&ctx); }
+        if self.image_editor.is_none() && !self.signature_modal() && !self.signature_signing() && !self.signature_drawing() { self.copy_paste_keys(&ctx); }
         let taking = std::time::Instant::now();
         self.receive_shapes(&ctx);
         self.pacer.mark("shapes in");
@@ -1568,6 +1573,7 @@ impl eframe::App for App {
         self.whats_new_dialog(&ctx);
         self.show_palette(&ctx);
         self.show_tool_creator(&ctx);
+        self.show_image_editor(&ctx);
         self.signature_dialogs(&ctx);
         self.pacer.ui_done();
     }

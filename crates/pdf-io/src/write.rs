@@ -1,7 +1,7 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
-//! /KPDF retains exact anchors, controls, count marker style and group metadata.
+//! /KPDF retains exact anchors, controls, gradients, count marker style and group metadata.
 //! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
@@ -22,6 +22,25 @@ use crate::measure::measure_dict;
 use crate::values::{name, pdf_date, points, real, reals, text};
 use crate::Error;
 
+/// Matching colour and luminosity shadings in a unit square. A stitching function
+/// maps each adjacent pair of stops to its own linear interpolation interval.
+fn shading(g: &markup_model::markup::Gradient, alpha: bool) -> Dictionary {
+    let (a, b) = g.axis();
+    let coords = if g.radial { reals([a[0], a[1], 0.0, a[0], a[1], b[0] - a[0]].map(f64::from)) }
+        else { reals([a[0], a[1], b[0], b[1]].map(f64::from)) };
+    let value = |s: &markup_model::markup::ColourStop| if alpha { reals([f64::from(s.opacity)]) } else { reals(s.colour.map(f64::from)) };
+    let functions: Vec<Object> = g.stops.windows(2).map(|p| dictionary! {
+        "FunctionType" => 2, "Domain" => reals([0.0, 1.0]), "C0" => value(&p[0]), "C1" => value(&p[1]), "N" => 1,
+    }.into()).collect();
+    let bounds: Vec<Object> = g.stops[1..g.stops.len() - 1].iter().map(|s| real(s.at.into())).collect();
+    let encode: Vec<Object> = functions.iter().flat_map(|_| [0.into(), 1.into()]).collect();
+    dictionary! {
+        "ShadingType" => if g.radial { 3 } else { 2 }, "ColorSpace" => if alpha { "DeviceGray" } else { "DeviceRGB" },
+        "Coords" => coords, "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        "Function" => dictionary! { "FunctionType" => 3, "Domain" => reals([0.0, 1.0]), "Functions" => functions, "Bounds" => bounds, "Encode" => encode },
+    }
+}
+
 /// The annotation subtype a kind is written as, and the ISO measurement
 /// intent where the standard has one.
 ///
@@ -40,7 +59,7 @@ fn subtype(kind: MarkupKind, geometry: &Geometry) -> Result<(&'static str, Optio
         (MarkupKind::Radius | MarkupKind::Diameter, Geometry::Line { .. }) => Ok(("Line", None)),
         (MarkupKind::Radius | MarkupKind::Diameter, Geometry::Ellipse { .. }) => Ok(("Circle", None)),
         (MarkupKind::Radius | MarkupKind::Diameter, _) => Ok(("PolyLine", None)),
-        (MarkupKind::Count, _) => Ok(("Polygon", None)),
+        (MarkupKind::Count | MarkupKind::Polygon, _) => Ok(("Polygon", None)),
         // A clip is a drawing placed on the page, which is what a stamp is:
         // any viewer shows it from its appearance.
         (MarkupKind::Clip, _) => Ok(("Stamp", None)),
@@ -204,7 +223,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 
 fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Markup, page: ObjectId, now_ms: i64) -> Result<Dictionary, Error> {
     let fallback = curve::fallback(m.kind, &m.geometry)?;
-    if matches!(m.kind, MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume) {
+    if matches!(m.kind, MarkupKind::Area | MarkupKind::Polygon | MarkupKind::Perimeter | MarkupKind::Volume) {
         if let Geometry::Polygon { pts, holes } = &m.geometry {
             if pts.len() < 3 || holes.iter().any(|h| h.len() < 3) {
                 return Err(Error::Invalid("a straight polygon ring needs at least three vertices".into()));
@@ -242,6 +261,19 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
     let compiled_marker = count::compile_markup(m);
     let look = appearance_for_save(m, quantity.as_deref(), compiled_marker.as_ref());
     let mut dict = form_dict(&look);
+    if let Some(g) = m.style.gradient.as_ref().filter(|_| crate::appearance::gradient_bounds(m).is_some()) {
+        let resources = dict.get_mut(b"Resources")?.as_dict_mut()?;
+        resources.set("Shading", dictionary! { "Gradient" => shading(g, false) });
+        if g.stops.iter().any(|s| s.opacity < 1.0) {
+            let mask = update.new_document.add_object(Stream::new(dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => reals([0.0, 0.0, 1.0, 1.0]),
+                "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceGray", "I" => true },
+                "Resources" => dictionary! { "Shading" => dictionary! { "Alpha" => shading(g, true) } },
+            }, b"/Alpha sh\n".to_vec()));
+            resources.get_mut(b"ExtGState")?.as_dict_mut()?.get_mut(b"GSfill")?.as_dict_mut()?
+                .set("SMask", dictionary! { "S" => "Luminosity", "G" => mask });
+        }
+    }
     // A tiling pattern has to be an object of its own, so it is added here and
     // named in the form's resources.
     if !look.patterns.is_empty() {
@@ -506,6 +538,9 @@ pub(crate) fn kpdf(
     // annotation's, so a fill fainter than its outline has nowhere standard to
     // go. Written only when they differ from the line, so a plain shape costs
     // nothing.
+    if let Some(g) = m.style.gradient.as_ref().filter(|g| g.valid()) {
+        if let Ok(json) = serde_json::to_string(g) { k.set("Gradient", text(&json)); }
+    }
     if (m.style.fill_opacity - m.style.opacity).abs() > f32::EPSILON {
         k.set("FillOpacity", real(f64::from(m.style.fill_opacity)));
     }

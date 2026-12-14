@@ -196,7 +196,7 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
             // outline stroked as well as filled, the letters leant over.
             let bold = if word.fake_bold { format!(" 2 Tr {} w {colour} RG", n(f64::from(word.size) * 0.03)) } else { String::new() };
             let lean = if word.fake_italic { 0.21 } else { 0.0 };
-            let _ = writeln!(ops, "BT /F{at} {} Tf {colour} rg{bold} 1 0 {lean} 1 {} {} Tm <{codes}> Tj ET", n(word.size.into()), n(x), n(y));
+            let _ = writeln!(ops, "BT /F{at} {} Tf {} Tc {colour} rg{bold} 1 0 {lean} 1 {} {} Tm <{codes}> Tj ET", n(word.size.into()), n(word.tracking.into()), n(x), n(y));
             if word.underline {
                 let face = &word.face;
                 let (offset, thickness) = (f64::from(face.underline_offset * word.size), f64::from(face.underline_thickness * word.size));

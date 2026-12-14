@@ -1,6 +1,6 @@
 //! The page viewer: what's in view, asking for pages and zoomed-in squares,
 //! keeping source-page textures within budget, drawing markup overlays, and routing
-//! page gestures including open split paths and a selected clip's crop draft.
+//! page gestures including alignment, open split paths and a selected clip's crop draft.
 //!
 //! PATH: src/app/pages.rs
 //! CONSUMED BY: app viewport. Signature-box input uses this frame's page rect
@@ -446,7 +446,7 @@ impl App {
         let signature_caption = self.signature_preview_caption();
         let signature_signing = self.signature_signing();
         let signature_modal = self.signature_modal() || self.show_settings || self.new_document.is_some()
-            || self.print_options.is_some() || self.tool_creator.is_some() || self.discarding.is_some();
+            || self.print_options.is_some() || self.tool_creator.is_some() || self.image_editor.is_some() || self.discarding.is_some();
         let signature_paused = signature_modal || self.lifecycle.status() != Status::Idle || self.printing
             || self.signature_working();
         let focused = ctx.input(|i| i.focused);
@@ -562,6 +562,7 @@ impl App {
         // What a right-click asked for, acted on once the pages are drawn:
         // the document is borrowed for drawing. See `context.rs`.
         let mut chose: Option<context::Action> = None;
+        let mut alignment = None;
         let remembered = self.context_target;
         let mut right_clicked = None;
         let mut context_pick = None;
@@ -1329,7 +1330,7 @@ impl App {
                     match pass {
                         measure::Pass::Clips => clip::paint_clips_with_draft(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet))),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
-                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, editing, &items),
+                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, editing, &items, settling),
                     }
                 }
                 if !drawings_done {
@@ -1537,6 +1538,7 @@ impl App {
                             }
                         }
                     }
+                    self.align_key = hit.map(SelectHit::row);
                     right_clicked = Some((page, target));
                 }
                 let target = match (response.context_menu_opened(), remembered) {
@@ -1549,7 +1551,7 @@ impl App {
                     double_clicked = true;
                 }
                 if crop.is_none() && !self.clipping.crop_capture {
-                    context_menus.push((response, target));
+                    context_menus.push((response, target, sheet));
                 }
             }
 
@@ -1581,7 +1583,7 @@ impl App {
         // Resolve dynamic menu items after releasing the mutable document
         // borrow: image actions depend on both the session and window state.
         if let Some(doc) = self.doc.as_ref() {
-            for (response, target) in context_menus {
+            for (response, target, sheet) in context_menus {
                 let mut items = target.items_for(self);
             if let context::Target::Measurement(id) = target {
                 let count = picked::editable_count_len(&doc.session, id);
@@ -1598,6 +1600,12 @@ impl App {
                 if items.is_empty() { continue; }
                 response.context_menu(|ui| {
                     ui.set_min_width(190.0);
+                    let rows = context_pick.as_deref().unwrap_or(&picked);
+                    if let Some(plan) = align::Plan::for_target(doc, sheet, target, rows, self.align_key) {
+                        if let Some(command) = plan.menu(ui, &doc.session, response.secondary_clicked()) {
+                            alignment = Some(command);
+                        }
+                    }
                     let grouping = (target == context::Target::Picked).then(|| {
                         context::picked_group_item(&doc.session, context_pick.as_deref().unwrap_or(&picked))
                     }).flatten();
@@ -1635,6 +1643,9 @@ impl App {
                     }
                 });
             }
+        }
+        if let (Some(command), Some(doc)) = (alignment, self.doc.as_mut()) {
+            doc.session.apply(command);
         }
         if let Some(rows) = context_pick { self.pick(&rows); }
         if right_clicked.is_some() {
@@ -1702,7 +1713,7 @@ impl App {
             } else {
                 match self.drag_starts(ctrl) {
                     DragStart::Nothing => {
-                        if matches!(self.measure_tool, Some(MeasureTool::Area | MeasureTool::Cutout)) {
+                        if matches!(self.measure_tool, Some(MeasureTool::Area | MeasureTool::Polygon | MeasureTool::Cutout)) {
                             let page = self.doc.as_ref().and_then(|doc| doc.sheet_page(sheet));
                             let start = self.placing.as_ref().and_then(|placing| {
                                 (Some(placing.page) == page && placing.points.len() == 1).then_some(placing.points[0])

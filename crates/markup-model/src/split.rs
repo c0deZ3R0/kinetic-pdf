@@ -49,7 +49,7 @@ pub fn split_markup(markup: &Markup, cutter: &[Pt]) -> SplitResult {
                 Err(()) => return SplitResult::Unsupported,
             }
         }
-        (Kind::Area | Kind::Perimeter | Kind::Volume, CurvedPolygon { pts, controls, holes, hole_controls }) => {
+        (Kind::Polygon | Kind::Area | Kind::Perimeter | Kind::Volume, CurvedPolygon { pts, controls, holes, hole_controls }) => {
             // Don't tessellate every curved region on the page for a local gesture.
             if markup.geometry.bounds().is_some_and(|bounds| !cutter.pts.windows(2).any(|w| Rect::from_corners(w[0], w[1]).intersects(&bounds))) {
                 return SplitResult::Miss;
@@ -60,7 +60,7 @@ pub fn split_markup(markup: &Markup, cutter: &[Pt]) -> SplitResult {
             }
         }
         (Kind::Pen, Ink { strokes }) => cut_ink(strokes, &cutter),
-        (Kind::Area | Kind::Perimeter | Kind::Volume, Polygon { pts, holes }) => {
+        (Kind::Polygon | Kind::Area | Kind::Perimeter | Kind::Volume, Polygon { pts, holes }) => {
             match cut_polygon(pts, holes, &cutter) {
                 Ok(geometries) => geometries,
                 Err(()) => return SplitResult::Unsupported,
