@@ -47,6 +47,8 @@ pub enum Request {
         #[serde(default)]
         shrink_wide: Option<bool>,
     },
+    /// Use the current saved PDF as a template for an untitled copy. Never edits the template. Poll the open operation, then set_fields with reset:true for a fresh project.
+    NewFromTemplate { #[serde(default)] validate_only: bool },
     /// Create a blank PDF and open it untitled (save it with `save_as`). Refused
     /// while the open document has unsaved work. Returns an operation to poll.
     NewPdf {
@@ -178,6 +180,7 @@ pub enum Reply {
     Deleted { preset: PresetRef },
     /// A blank PDF is being opened; poll the operation.
     Creating { pages: u16 },
+    TemplateCopy { validate_only: bool },
     Selected,
 }
 

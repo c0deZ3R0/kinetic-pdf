@@ -21,7 +21,7 @@ const SPLIT: Split = Split {
         "kinetic_markups",
         "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, copy specified live properties, edit or reshape them by id, align (including distribute_horizontal or distribute_vertical), group or ungroup by ids or current_selection, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Place text.markdown with source in label and opposite corners; style with settings.markdown_theme {name, css?}, edit with markdown_source. Use link_markdown with ordered ids (empty destinations), unlink_markdown or continue_markdown with automatic:true to add pages. Use apply_theme on frames or a document, save_theme only when asked to change the user profile. Reshape an ungrouped clip with set_crop using [left, bottom, right, top] in source points; this hides art without deleting it. Pass the latest target. Never saves the PDF.",
     ),
-    reads: &["list", "markdown_flow", "list_themes", "measure_text", "properties", "quantities"],
+    reads: &["list", "document_automation", "markdown_flow", "list_themes", "measure_text", "properties", "quantities"],
 };
 
 pub(super) fn tools() -> Vec<Tool> {
@@ -51,15 +51,15 @@ mod tests {
     fn each_tool_lists_only_its_own_operations() {
         let [read, write]: [Tool; 2] = tools().try_into().ok().unwrap();
         assert_eq!(read.annotations.as_ref().and_then(|a| a.read_only_hint), Some(true));
-        assert_eq!(operations(&read), ["list", "markdown_flow", "list_themes", "measure_text", "properties", "quantities"]);
+        assert_eq!(operations(&read), ["list", "markdown_flow", "document_automation", "list_themes", "measure_text", "properties", "quantities"]);
         let writes = operations(&write);
         assert!(writes.contains(&"place".to_owned()) && writes.contains(&"commit".to_owned()));
         assert!(!writes.contains(&"list".to_owned()));
         assert!(writes.contains(&"group".to_owned()) && writes.contains(&"ungroup".to_owned()));
         assert!(writes.contains(&"align".to_owned()));
         assert!(writes.contains(&"apply_theme".to_owned()) && writes.contains(&"save_theme".to_owned()));
-        for op in ["link_markdown", "unlink_markdown", "continue_markdown"] { assert!(writes.contains(&op.to_owned())); }
-        assert_eq!(writes.len() + 6, 26, "every operation is on exactly one tool");
+        for op in ["apply_master", "set_fields", "link_markdown", "unlink_markdown", "continue_markdown"] { assert!(writes.contains(&op.to_owned())); }
+        assert_eq!(writes.len() + operations(&read).len(), 29, "every operation is on exactly one tool");
         let delete = serde_json::json!({"request": {"operation": "delete", "ids": ["1"]}});
         refuses_write_on_read_tool::<control::markups::Request>(&SPLIT, delete);
     }

@@ -187,7 +187,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         }
         let annot = match m.kind {
             MarkupKind::Clip => clip_annotation(&mut update, m, page, now_ms)?,
-            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, &mut by_page.entry(page).or_default().search)?,
+            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, pages.len(), &mut by_page.entry(page).or_default().search)?,
             _ => annotation(&mut update, &mut measures, m, page, now_ms)?,
         };
         let mut annot = annot;

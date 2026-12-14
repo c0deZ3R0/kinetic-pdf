@@ -51,6 +51,41 @@ fn place(app: &mut App, items: Vec<Placement>) -> Vec<String> {
     }
 }
 
+#[test]
+fn automation_fields_masters_mixed_rotations_detach_and_undo() {
+    use markup_model::automation as model;
+    let mut app = setup();
+    app.doc.as_mut().unwrap().geometry[1] = Some(PageGeometry { rotation: 1, bounds: PdfBox { left: 20., bottom: 100., right: 620., top: 900. } });
+    let mut text = item("text.markdown", 1, points(&[[50., 70.], [210., 140.]]));
+    text.label = "{{Project}} {{page}}/{{pages}}".into();
+    let id = place(&mut app, vec![text]).remove(0);
+    let fields = |dry| Request::SetFields { ids: vec![id.clone()], values: [("Project".into(), "Road".into())].into(), reset: false, validate_only: dry };
+    run(&mut app, fields(true)).unwrap();
+    assert!(model::fields(&measure(&app, &id)).is_none());
+    run(&mut app, fields(false)).unwrap();
+    let master = |dry| Request::ApplyMaster { id: id.clone(), name: "Footer".into(), sheets: vec![2], detach: false, validate_only: dry };
+    run(&mut app, master(true)).unwrap();
+    assert_eq!(measures(&app), 1);
+    let Reply::Edited { ids } = run(&mut app, master(false)).unwrap() else { panic!() };
+    let copy = measure(&app, &ids[1]);
+    let bounds = copy.geometry.bounds().unwrap();
+    assert!((bounds.min.x - 530.).abs() < 0.01 && (bounds.min.y - 120.).abs() < 0.01, "{bounds:?}");
+    assert_eq!(model::resolve(&copy, copy.extras.text.as_ref().unwrap(), 1, 2).unwrap().text(), "Road 2/2");
+    let Reply::DocumentAutomation { values, bound, masters } = run(&mut app, Request::DocumentAutomation).unwrap() else { panic!() };
+    assert_eq!(values["Project"], "Road");
+    assert_eq!(bound.len(), 2);
+    assert_eq!(masters["Footer"].len(), 2);
+    run(&mut app, Request::SetFields { ids: vec![], values: Default::default(), reset: true, validate_only: false }).unwrap();
+    assert_eq!(model::fields(&measure(&app, &ids[1])).unwrap()["Project"], "");
+    undo(&mut app);
+    run(&mut app, Request::ApplyMaster { id: ids[1].clone(), name: String::new(), sheets: vec![], detach: true, validate_only: false }).unwrap();
+    assert!(model::master(&measure(&app, &ids[1])).is_none());
+    undo(&mut app);
+    assert_eq!(model::master(&measure(&app, &ids[1])), Some("Footer"));
+    undo(&mut app);
+    assert_eq!(measures(&app), 1);
+}
+
 fn measures(app: &App) -> usize {
     app.doc.as_ref().unwrap().session.measures().len()
 }

@@ -1329,7 +1329,7 @@ impl App {
                     match pass {
                         measure::Pass::Clips => clip::paint_clips_with_draft(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet))),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
-                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, self.text_editing.as_ref(), &items, settling),
+                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, (sheet, doc.arrange.sheets().len()), individual, &picked_measures, self.text_editing.as_ref(), &items, settling),
                     }
                 }
                 if !drawings_done {

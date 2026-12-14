@@ -91,6 +91,7 @@ mod whats_new;
 mod tool_panel;
 mod text;
 mod themes;
+mod automation;
 mod stories;
 mod tools;
 
@@ -451,6 +452,7 @@ pub struct App {
     control: control::Control,
     temporary_documents: Vec<tempfile::TempDir>,
     new_document: Option<files::NewPdfDialog>,
+    automation_dialog: Option<automation::Dialog>,
     signatures: signatures::State,
     print_options: Option<print::PrintDialog>,
     print_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -697,6 +699,7 @@ impl App {
             control: control::Control::new(&cc.egui_ctx),
             temporary_documents: Vec::new(),
             new_document: None,
+            automation_dialog: None,
             print_options: None,
             print_cancel: None,
             print_progress: None,
@@ -1571,6 +1574,7 @@ impl eframe::App for App {
         self.show_toast(&ctx);
         self.discard_dialog(&ctx);
         self.new_pdf_dialog(&ctx);
+        self.show_automation(&ctx);
         self.settings_dialog(&ctx);
         self.print_dialog(&ctx);
         self.print_progress_dialog(&ctx);

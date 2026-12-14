@@ -29,6 +29,9 @@ fn checked(doc: &Doc, ordered: &[MarkupId], write: bool) -> Result<Vec<MeasureMa
         if write && (!doc.session.can_edit() || !doc.session.layers().is_editable(m) || m.group_id.is_some()) {
             return Err("Every frame must be editable, visible and ungrouped".into());
         }
+        if write && (markup_model::automation::fields(m).is_some() || markup_model::automation::master(m).is_some()) {
+            return Err("Use standalone Markdown frames for fields and masters".into());
+        }
         if let Some(link) = &words.link {
             let story = link.story.as_ref().ok_or("Incomplete story — link metadata is missing")?;
             if link.index != i || !ordered.starts_with(&story.frames.iter().map(|s| s.id).collect::<Vec<_>>()) {

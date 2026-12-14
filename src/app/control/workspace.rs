@@ -81,6 +81,13 @@ impl App {
             R::Preferences => self.workspace_preferences(),
             R::SetPreferences { units, author } => self.set_preferences(units, author)?,
             R::SetLayout { side_by_side, shrink_wide } => self.set_layout(side_by_side, shrink_wide),
+            R::NewFromTemplate { validate_only } => {
+                self.control_may_replace_document()?;
+                self.control.operation_slot()?;
+                self.template_copy(validate_only).map_err(invalid)?;
+                if !validate_only { started = Some(self.control.begin(operations::Wait::Open, self.generation)); }
+                Reply::TemplateCopy { validate_only }
+            }
             R::NewPdf { size, pages } => {
                 started = Some(self.new_blank_pdf(size, pages)?);
                 Reply::Creating { pages }
@@ -268,6 +275,26 @@ mod tests {
         run(&mut app, R::SetLayout { side_by_side: None, shrink_wide: Some(true) }).unwrap();
         assert!(app.side_by_side && app.shrink_wide, "only what is given changes");
         assert_eq!(app.control_state().document, before, "the document is untouched");
+    }
+
+    #[test]
+    fn automation_template_uses_a_private_copy_of_the_saved_snapshot() {
+        let (mut app, _) = app_with_a_document();
+        let page = pdf_io::markdown::Page::new("Reusable cover", [400., 600.], 32.).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("Template.pdf");
+        std::fs::write(&path, page.bytes()).unwrap();
+        let doc = app.doc.as_mut().unwrap();
+        doc.path = path.clone();
+        doc.snapshot = crate::document::Snapshot::new(page.bytes().to_vec());
+        run(&mut app, R::NewFromTemplate { validate_only: true }).unwrap();
+        assert!(app.temporary_documents.is_empty());
+        run(&mut app, R::NewFromTemplate { validate_only: false }).unwrap();
+        let copy = app.temporary_documents.last().unwrap().path().join("Untitled.pdf");
+        assert!(app.is_untitled(&copy));
+        assert_eq!(std::fs::read(&copy).unwrap(), page.bytes());
+        std::fs::write(copy, b"changed project").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), page.bytes());
     }
 
     #[test]

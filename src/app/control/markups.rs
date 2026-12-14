@@ -146,6 +146,24 @@ impl App {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
+            R::DocumentAutomation => {
+                self.control_measurements_ready()?;
+                let (values, bound, masters) = automation::inspect(self.control_document()?).map_err(invalid)?;
+                Reply::DocumentAutomation { values, bound, masters }
+            }
+            R::SetFields { ids, values, reset, validate_only } => {
+                self.control_measurements()?;
+                if ids.len() > 512 { return Err(invalid("Bind at most 512 frames")); }
+                let targets = ids.iter().map(|id| self.editable_measure(id).map(|m| m.id)).collect::<Result<Vec<_>, _>>()?;
+                let ids = automation::set_fields(self.doc.as_mut().unwrap(), &targets, values, reset, validate_only).map_err(invalid)?;
+                if validate_only { checks(ids.len(), &[]) } else { Reply::Edited { ids } }
+            }
+            R::ApplyMaster { id, name, sheets, detach, validate_only } => {
+                self.control_measurements()?;
+                let id = self.editable_measure(&id)?.id;
+                let ids = automation::apply_master(self.doc.as_mut().unwrap(), id, &name, &sheets, detach, validate_only).map_err(invalid)?;
+                if validate_only { checks(ids.len(), &[]) } else { Reply::Edited { ids } }
+            }
             R::MarkdownFlow { id } => {
                 self.control_measurements_ready()?;
                 let id = MarkupId::from_nm(&id).ok_or_else(|| invalid("Expected Markdown frame id"))?;

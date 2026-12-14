@@ -97,6 +97,17 @@ pub enum Request {
     },
     /// Inspect any Markdown frame: ordered IDs, source owner first, and unresolved overflow.
     MarkdownFlow { id: String },
+    /// Named document fields, bound text frame IDs and master name to ordered member IDs.
+    DocumentAutomation,
+    /// Bind optional additional standalone text/Markdown frame IDs and update all bound frames atomically. Use {{key}}, {{page}} and {{pages}} in source. reset clears prior values before applying the patch.
+    SetFields {
+        #[serde(default)] ids: Vec<String>,
+        #[serde(default)] values: std::collections::BTreeMap<String, String>,
+        #[serde(default)] reset: bool,
+        #[serde(default)] validate_only: bool,
+    },
+    /// Publish a named master from one editable markup ID to additional one-based sheets and refresh existing members. Keep physical size and nearest-edge margins. detach:true detaches only the given member.
+    ApplyMaster { id: String, #[serde(default)] name: String, #[serde(default)] sheets: Vec<u32>, #[serde(default)] detach: bool, #[serde(default)] validate_only: bool },
     /// Link in explicit reading order. Include the head first and all existing members, followed by empty text.markdown frames on the same or later sheets. Insert <!-- pagebreak --> on a line by itself for a new sheet.
     LinkMarkdown { ids: Vec<String>, #[serde(default)] validate_only: bool },
     /// Detach the entire chain. Keep its full source on the first frame, leaving empty continuation boxes.
@@ -204,7 +215,8 @@ impl Request {
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::ListThemes | Request::MarkdownFlow { .. } => false,
+            Request::DocumentAutomation | Request::ListThemes | Request::MarkdownFlow { .. } => false,
+            Request::SetFields { validate_only, .. } | Request::ApplyMaster { validate_only, .. } |
             Request::LinkMarkdown { validate_only, .. } | Request::UnlinkMarkdown { validate_only, .. } | Request::ContinueMarkdown { validate_only, .. } |
             Request::SaveTheme { validate_only, .. } | Request::ApplyTheme { validate_only, .. } |
             Request::Align { validate_only, .. } | Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
@@ -669,6 +681,7 @@ pub struct Preview {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
     MarkdownFlow { ids: Vec<String>, overflow: bool, new_pages: usize, validate_only: bool },
+    DocumentAutomation { values: std::collections::BTreeMap<String, String>, bound: Vec<String>, masters: std::collections::BTreeMap<String, Vec<String>> },
     Themes { themes: std::collections::BTreeMap<String, String>, default: String },
     ThemeSaved { name: String, make_default: bool },
     TextMeasured {

@@ -37,13 +37,15 @@ pub(crate) struct Embedded {
 const TAG: &[u8] = b"KPDFFont";
 
 /// A text box as a FreeText annotation, on page `page`.
-pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut Embedded, m: &Markup, page: ObjectId, now_ms: i64, search: &mut Vec<(String, ObjectId)>) -> Result<Dictionary, Error> {
+pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut Embedded, m: &Markup, page: ObjectId, now_ms: i64, pages: usize, search: &mut Vec<(String, ObjectId)>) -> Result<Dictionary, Error> {
     let words = m.extras.text.as_ref().ok_or_else(|| Error::Invalid("a text box without its text".into()))?;
     let Geometry::Polygon { pts: corners, .. } = &m.geometry else {
         return Err(Error::Invalid("a text box whose geometry isn't its corners".into()));
     };
     let frame = Frame::of(corners).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
-    let drawn = drawing(words, m, &frame);
+    let resolved = markup_model::automation::resolve(m, words, m.page as usize, pages);
+    let display = resolved.as_ref().unwrap_or(words);
+    let drawn = drawing(display, m, &frame);
 
     // Each face's font, as the appearance names it.
     let mut fonts = Dictionary::new();
@@ -100,7 +102,7 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
         "NM" => text(&m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm())),
         "T" => text(&m.meta.author),
         "Subj" => text(if m.meta.subject.is_empty() { "Text box" } else { &m.meta.subject }),
-        "Contents" => text(&words.text()),
+        "Contents" => text(&display.text()),
         "CreationDate" => pdf_date(created),
         "M" => pdf_date(m.meta.modified_ms.unwrap_or(now_ms)),
         // Printed.

@@ -77,6 +77,7 @@ impl Editing {
 #[derive(Default)]
 pub(super) struct Fonts {
     loaded: HashSet<std::path::PathBuf>,
+    fields: HashMap<MarkupId, FieldPreview>,
     laid: HashMap<MarkupId, (TextBox, f64, f64, Arc<Laid>)>,
     markdown: HashMap<MarkupId, (text_layout::markdown::Document, text_layout::markdown::Theme)>,
     /// Each box's words as egui last laid them out to draw, kept while the
@@ -86,6 +87,26 @@ pub(super) struct Fonts {
     /// starts its glyphs again when the screen's scale changes, a font comes
     /// in or they fill up, and galleys kept from before would draw the old.
     sentinel: Option<Arc<egui::Galley>>,
+}
+
+/// A zoom or pan does not change page numbers or substitute field values again.
+struct FieldPreview {
+    source: TextBox,
+    bindings: markup_model::markup::RawValue,
+    numbering: (usize, usize),
+    display: Option<Arc<TextBox>>,
+}
+
+impl Fonts {
+    fn fields(&mut self, m: &markup_model::Markup, words: &TextBox, numbering: (usize, usize)) -> Option<Arc<TextBox>> {
+        let bindings = m.extras.raw_kpdf.get(markup_model::automation::FIELDS)?;
+        if let Some(old) = self.fields.get(&m.id) {
+            if old.numbering == numbering && &old.bindings == bindings && &old.source == words { return old.display.clone(); }
+        }
+        let display = markup_model::automation::resolve(m, words, numbering.0, numbering.1).map(Arc::new);
+        self.fields.insert(m.id, FieldPreview { source: words.clone(), bindings: bindings.clone(), numbering, display: display.clone() });
+        display
+    }
 }
 
 /// A box's words laid out by egui, ready to be put where the box is.
@@ -256,7 +277,7 @@ fn placed(corners: &[Pt], at: &impl Fn(Pt) -> Pos2) -> Option<Placed> {
 /// to drag, and the one being typed into without its text, which the editor
 /// over it shows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, active: Option<MarkupId>, picked: &[MarkupId], editor: Option<&Editing>, items: &[measure::Stacked], zoom_settling: bool) {
+pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, (sheet, total): (usize, usize), active: Option<MarkupId>, picked: &[MarkupId], editor: Option<&Editing>, items: &[measure::Stacked], zoom_settling: bool) {
     let editing = editor.map(|e| e.id);
     let ctx = painter.ctx().clone();
     let at = screen(rect, g);
@@ -280,6 +301,8 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
         let inline = editor.and_then(|e| e.inline).is_some_and(|(id, _)| id == m.id);
         if !inline && (words.markdown || editing != Some(m.id)) && clip.is_positive() {
             let pad = words.padding.max(0.0);
+            let resolved = fonts.fields(m, words, (sheet, total));
+            let words = resolved.as_deref().unwrap_or(words);
             let preview = words.link.as_ref().and_then(|link| {
                 let draft = editor?.theme_editor.as_ref()?;
                 let projected = draft.preview.link.as_ref()?;
@@ -1095,7 +1118,7 @@ mod tests {
                 let app = &mut table.app;
                 let doc = app.doc.as_ref().unwrap();
                 let items = measure::stack_runs(doc, 0).into_iter().flat_map(|(_, items)| items).collect::<Vec<_>>();
-                paint_text_boxes(&ui.ctx().layer_painter(LayerId::background()), &mut app.text_fonts, rect, &g, None, &[], None, &items, settling);
+                paint_text_boxes(&ui.ctx().layer_painter(LayerId::background()), &mut app.text_fonts, rect, &g, (0, 1), None, &[], None, &items, settling);
                 first = app.text_fonts.drawn.get(&m.id).and_then(|d| d.words.first()).map(|w| Arc::clone(&w.galley));
             });
             output.textures_delta.clear();

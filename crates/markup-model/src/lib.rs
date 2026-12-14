@@ -45,6 +45,7 @@ pub mod snap;
 pub mod spatial;
 pub mod split;
 pub mod store;
+pub mod automation;
 pub mod story;
 pub mod text;
 pub mod transform;

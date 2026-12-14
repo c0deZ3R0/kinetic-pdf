@@ -64,6 +64,10 @@ impl App {
             self.menu_action(ui, Action::NewPdf, false);
             self.menu_action(ui, Action::Open, false);
             self.recent_menu(ui);
+            if ui.add_enabled(self.doc.is_some(), egui::Button::new("Document automation…")).clicked() {
+                ui.close();
+                self.open_automation();
+            }
             self.menu_action(ui, Action::Save, false);
             self.menu_action(ui, Action::SaveAs, false);
             self.menu_action(ui, Action::Print, false);
