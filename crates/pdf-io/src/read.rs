@@ -43,7 +43,7 @@ const ANNOT_KEYS: &[&[u8]] = &[
 
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
-    b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
+    b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Gradient", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
     b"Corners", b"Crop", b"Source", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
     count::KEY, curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
@@ -200,7 +200,7 @@ fn is_measurement(doc: &Document, dict: &Dictionary) -> bool {
 fn kind_from(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>) -> Option<MarkupKind> {
     use MarkupKind::*;
     if let Some(kind) = kpdf.and_then(|k| read_name(doc, k, b"Kind")) {
-        let all = [Length, Polylength, Area, Perimeter, Count, Angle, Radius, Diameter, Volume, Text, Cloud, Highlight, Pen, Box, Ellipse, Line, Arrow, Clip];
+        let all = [Length, Polylength, Area, Perimeter, Count, Angle, Radius, Diameter, Volume, Text, Cloud, Highlight, Pen, Box, Ellipse, Polygon, Line, Arrow, Clip];
         return all.into_iter().find(|k| kind_name(*k).as_bytes() == kind);
     }
     match read_name(doc, dict, b"IT")? {
@@ -306,7 +306,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
     let points_of = |key: &[u8]| dict.get(key).ok().and_then(|o| read_points(doc, o));
     let geometry = match kind {
         MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Line | MarkupKind::Arrow => open_path_geometry(doc, dict, kpdf, kind)?,
-        MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => polygon_geometry(doc, dict, kpdf)?,
+        MarkupKind::Polygon | MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => polygon_geometry(doc, dict, kpdf)?,
         MarkupKind::Count => {
             // A count's marks are its own, in /KPDF; /Vertices carries them too
             // for anything that only knows the standard.
@@ -390,6 +390,8 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         // The inside's own transparency and pattern have no place in the
         // standard annotation, so they live in /KPDF. A file without them
         // fills as solidly as its line does, which is how it looked.
+        gradient: kpdf.and_then(|k| read_text(doc, k, b"Gradient")).filter(|s| s.len() <= 4096)
+            .and_then(|s| serde_json::from_str::<markup_model::markup::Gradient>(&s).ok()).filter(|g| g.valid()),
         fill_opacity: kpdf
             .and_then(|k| number(doc, k, b"FillOpacity"))
             .map_or_else(|| number(doc, dict, b"CA").map_or(1.0, |v| v as f32), |v| v as f32),

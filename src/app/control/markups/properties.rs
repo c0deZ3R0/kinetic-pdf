@@ -27,6 +27,9 @@ macro_rules! fields {
 fields! {
     Depth = "depth_m", Slope = "slope_degrees",
     Align = "settings.text.align", Valign = "settings.text.valign",
+    Tracking = "settings.text.format.tracking", Lines = "settings.text.flow.line_spacing",
+    After = "settings.text.flow.paragraph_spacing", Indent = "settings.text.flow.indent", List = "settings.text.flow.list",
+    Gradient = "settings.style.gradient",
     Padding = "settings.text.padding", Fit = "settings.text.fit",
     Stroke = "settings.style.stroke", Opacity = "settings.style.opacity",
     Width = "settings.style.width", WidthUnit = "settings.style.width_unit", Dash = "settings.style.dash",
@@ -190,10 +193,18 @@ impl App {
                     props.add(Valign, json!(t.valign));
                     props.add(Padding, json!(t.padding));
                     props.add(Fit, json!(t.fit));
+                    props.add(Lines, json!(t.flow.line_spacing));
+                    props.add(After, json!(t.flow.paragraph_spacing));
+                    props.add(Indent, json!(t.flow.indent));
+                    props.add(List, json!(t.flow.list));
+                    let tracking = t.format().tracking;
+                    let value = t.paragraphs.iter().flat_map(|p| &p.runs).all(|r| r.format.tracking == tracking).then(|| json!(tracking));
+                    props.entries.push(Property { field: Tracking, value, editable: true });
                 }
                 if m.kind != Kind::Clip {
-                    let fills = matches!(m.kind, Kind::Area | Kind::Volume | Kind::Box | Kind::Ellipse | Kind::Text | Kind::Cloud);
+                    let fills = matches!(m.kind, Kind::Area | Kind::Volume | Kind::Polygon | Kind::Box | Kind::Ellipse | Kind::Text | Kind::Cloud);
                     props.add_style(&m.style, fills, true);
+                    if fills && m.kind != Kind::Text { props.add(Gradient, json!(m.style.gradient)); }
                 }
             }
         }

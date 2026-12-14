@@ -91,6 +91,9 @@ fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
             if let Some(text) = &m.extras.text {
                 let mut updated = settings.text.apply(text);
                 if patch.pointer("/text/align").is_some() { updated = updated.aligned(settings.text.align); }
+                if patch.pointer("/text/format/tracking").is_some() {
+                    for run in updated.paragraphs.iter_mut().flat_map(|p| &mut p.runs) { run.format.tracking = settings.text.format.tracking; }
+                }
                 restyled.extras.text = Some(updated);
             }
         }

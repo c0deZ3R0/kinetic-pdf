@@ -82,6 +82,7 @@ const ACTIONS: &[(&str, Exposure)] = &[
     ("Draw(Pen)", Mapped("markups place with kind draw.pen")),
     ("Draw(Rectangle)", Mapped("markups place with kind draw.rectangle")),
     ("Draw(Ellipse)", Mapped("markups place with kind draw.ellipse")),
+    ("Measure(Polygon)", Mapped("markups place with kind draw.polygon")),
     ("Draw(Line)", Mapped("markups place with kind draw.line")),
     ("Draw(Arrow)", Mapped("markups place with kind draw.arrow")),
     ("Measure(Calibrate)", Mapped("verify_page_scale, set_page_scale")),

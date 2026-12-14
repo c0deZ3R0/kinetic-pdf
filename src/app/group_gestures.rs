@@ -1,6 +1,6 @@
 //! Group markup gesture regression through the production App frame.
 //!
-//! Drives selection, group transforms, context menus and history without a native
+//! Drives selection, alignment, group transforms, context menus and history without a native
 //! window. Reopens a saved takeoff to check group geometry and the Quantities dock.
 //!
 //! PATH: src/app/group_gestures.rs
@@ -93,8 +93,52 @@ impl Viewer {
 }
 
 #[test]
+fn right_clicked_key_object_stays_fixed_when_aligning_from_the_menu() {
+    let (mut app, ctx) = app_with_a_document();
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0.0, bottom: 0.0, right: 600.0, top: 800.0 } });
+    let rows = [(120.0, 680.0), (310.0, 550.0)].map(|(x, y)| {
+        let line = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(x, y), b: Pt::new(x + 80.0, y) });
+        let row = RowId::Measure(line.id);
+        doc.session.apply(Command::AddMeasure(Box::new(line)));
+        row
+    });
+    app.pick(&rows);
+    let mut viewer = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..3 { viewer.frame(Modifiers::NONE, []); }
+    viewer.click(viewer.at(Pt::new(350.0, 550.0)), PointerButton::Secondary, Modifiers::NONE);
+    let label = |viewer: &mut Viewer, name: &str| {
+        (0..6).find_map(|_| viewer.frame(Modifiers::NONE, []).shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == name => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        })).unwrap_or_else(|| panic!("missing {name}"))
+    };
+    let menu = label(&mut viewer, "Align and distribute");
+    viewer.frame(Modifiers::NONE, [Event::PointerMoved(menu)]);
+    let key = label(&mut viewer, "Key object");
+    viewer.click(key, PointerButton::Primary, Modifiers::NONE);
+    let selection = label(&mut viewer, "Selection");
+    // Locate the left-align icon by its vertical guide below the reference controls.
+    let frame = viewer.frame(Modifiers::NONE, []);
+    let left = frame.shapes.iter().filter_map(|s| match &s.shape {
+        Shape::LineSegment { points: [a, b], .. } if a.x == b.x && (b.y - a.y - 18.0).abs() < 0.1
+            && a.y > selection.y && a.y < selection.y + 60.0 && (a.x - selection.x).abs() < 100.0 => Some(a.lerp(*b, 0.5)),
+        _ => None,
+    }).min_by(|a, b| a.x.total_cmp(&b.x)).expect("align left guide");
+    viewer.click(left + vec2(9.0, 0.0), PointerButton::Primary, Modifiers::NONE);
+    let positions = |v: &Viewer| rows.map(|row| {
+        let RowId::Measure(id) = row else { unreachable!() };
+        v.session().measures().get(id).unwrap().geometry.bounds().unwrap().min.x
+    });
+    assert_eq!(positions(&viewer), [310.0, 310.0]);
+    viewer.key(Key::Z);
+    assert_eq!(positions(&viewer), [120.0, 310.0]);
+}
+
+#[test]
 fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
     let (mut app, ctx) = app_with_a_document();
+    app.show_tool_panel(super::dock::Tab::Details);
     app.zoom_mode = ZoomMode::Custom;
     app.zoom = 1.0;
     let doc = app.doc.as_mut().unwrap();
@@ -128,7 +172,10 @@ fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
             } else {
                 assert!(members.is_empty(), "{step}: {id:?} is still grouped");
             }
-            let Geometry::Line { a, b } = viewer.session().measures().get(id).unwrap().geometry else {
+            let markup = viewer.session().measures().get(id).unwrap();
+            assert_eq!(markup.style.label_colour, None, "{step}: labels must still follow their stroke");
+            assert_eq!(markup.style.width_unit, markup_model::markup::WidthUnit::Points, "{step}: changed width unit");
+            let Geometry::Line { a, b } = markup.geometry else {
                 panic!("{step}: {id:?} is no longer a line");
             };
             // Every endpoint must translate by the same PDF-space delta, so
@@ -186,6 +233,7 @@ fn group_from_selection_menu_moves_as_one_and_ungroups_with_history() {
 #[test]
 fn continue_count_resumes_one_existing_marker_and_undo_removes_only_the_addition() {
     let (mut app, ctx) = app_with_a_document();
+    app.show_tool_panel(super::dock::Tab::Details);
     app.zoom_mode = ZoomMode::Custom;
     app.zoom = 1.0;
     let doc = app.doc.as_mut().unwrap();
@@ -208,7 +256,8 @@ fn continue_count_resumes_one_existing_marker_and_undo_removes_only_the_addition
     assert_eq!(updated.style, original.style);
     assert!(matches!(&updated.geometry, Geometry::Points { pts } if pts.len() == 2 && pts[0] == first && pts[1].dist(next) < 0.01));
     viewer.key(Key::Z);
-    assert_eq!(viewer.session().measures().get(id).unwrap().geometry, original.geometry);
+    assert_eq!(viewer.session().measures().get(id), Some(&original));
+    assert!(viewer.session().can_redo(), "rendering Details must not discard redo");
     viewer.chord(Modifiers::NONE, Key::Escape);
     viewer.click(viewer.at(next), PointerButton::Primary, Modifiers::NONE);
     assert_eq!(viewer.session().measures().len(), 2, "after Escape a new count starts");

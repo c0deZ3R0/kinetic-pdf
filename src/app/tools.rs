@@ -40,9 +40,10 @@ pub(super) const MEASURE_TOOLS: [MeasureTool; 9] = [
 ];
 
 /// Cutout and Split edit existing markups; neither is a tool to keep.
-pub(super) const SAVABLE_MEASURE_TOOLS: [MeasureTool; 7] = [
+pub(super) const SAVABLE_MEASURE_TOOLS: [MeasureTool; 8] = [
     MeasureTool::Length, MeasureTool::Polylength, MeasureTool::Area,
     MeasureTool::Count, MeasureTool::Angle, MeasureTool::Radius, MeasureTool::Diameter,
+    MeasureTool::Polygon,
 ];
 
 /// The text tools: a box, and a box with an arrow out of it.
@@ -65,6 +66,7 @@ impl ToolKey {
     pub fn stored(self) -> String {
         match self {
             ToolKey::Pin => "pin".to_owned(),
+            ToolKey::Measure(MeasureTool::Polygon) => "draw.polygon".to_owned(),
             ToolKey::Measure(tool) => format!("measure.{}", tool.label().to_lowercase()),
             ToolKey::Draw(kind) => format!("draw.{}", kind.label().to_lowercase()),
             ToolKey::Highlight => "highlight".to_owned(),
@@ -119,6 +121,7 @@ impl ToolKey {
             MeasureKind::Diameter => MeasureTool::Diameter,
             MeasureKind::Text => return Some(ToolKey::Text { arrow: false }),
             // What the drawing tools make.
+            MeasureKind::Polygon => MeasureTool::Polygon,
             MeasureKind::Box => return Some(ToolKey::Draw(MarkupKind::Rectangle)),
             MeasureKind::Ellipse => return Some(ToolKey::Draw(MarkupKind::Ellipse)),
             MeasureKind::Line => return Some(ToolKey::Draw(MarkupKind::Line)),
@@ -129,6 +132,10 @@ impl ToolKey {
         Some(ToolKey::Measure(tool))
     }
 
+    pub fn measures(self) -> bool {
+        matches!(self, ToolKey::Measure(tool) if tool.kind().is_some_and(|kind| kind.is_measurement()))
+    }
+
     /// Whether a depth makes sense: an area with a depth is a volume.
     pub fn takes_depth(self) -> bool {
         matches!(self, ToolKey::Measure(MeasureTool::Area))
@@ -136,7 +143,7 @@ impl ToolKey {
 
     /// Whether it fills what it draws.
     pub fn fills(self) -> bool {
-        matches!(self, ToolKey::Measure(MeasureTool::Area) | ToolKey::Draw(MarkupKind::Rectangle | MarkupKind::Ellipse))
+        matches!(self, ToolKey::Measure(MeasureTool::Area | MeasureTool::Polygon) | ToolKey::Draw(MarkupKind::Rectangle | MarkupKind::Ellipse))
     }
 }
 
@@ -182,6 +189,8 @@ pub(super) struct ToolSettings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct TextSettings {
     pub format: markup_model::RunFormat,
+    #[serde(default)]
+    pub flow: markup_model::text::Flow,
     pub align: markup_model::HAlign,
     pub valign: markup_model::VAlign,
     /// Points between the box's edge and its text.
@@ -192,14 +201,14 @@ pub(super) struct TextSettings {
 
 impl Default for TextSettings {
     fn default() -> Self {
-        TextSettings { format: markup_model::RunFormat::default(), align: markup_model::HAlign::Left, valign: markup_model::VAlign::Top, padding: 4.0, fit: true }
+        TextSettings { flow: Default::default(), format: markup_model::RunFormat::default(), align: markup_model::HAlign::Left, valign: markup_model::VAlign::Top, padding: 4.0, fit: true }
     }
 }
 
 impl TextSettings {
     /// A box's, as it's set now.
     pub fn of(text: &markup_model::TextBox) -> TextSettings {
-        TextSettings { format: text.format(), align: text.align(), valign: text.valign, padding: text.padding, fit: text.fit }
+        TextSettings { flow: text.flow, format: text.format(), align: text.align(), valign: text.valign, padding: text.padding, fit: text.fit }
     }
 
     /// Box `text` set this way, its words and arrow as they were. Where its
@@ -211,7 +220,7 @@ impl TextSettings {
         let end = text.char_len().max(1);
         let restyled = if own == self.format { text.clone() } else { text.restyled_range(0..end, |f| f.carry(&own, &self.format)) };
         let aligned = if text.align() == self.align { restyled } else { restyled.aligned(self.align) };
-        markup_model::TextBox { valign: self.valign, padding: self.padding, fit: self.fit, ..aligned }
+        markup_model::TextBox { flow: self.flow, valign: self.valign, padding: self.padding, fit: self.fit, ..aligned }
     }
 }
 
@@ -395,6 +404,7 @@ each_setting! {
     dash: style.dash;
     fill: style.fill;
     fill_opacity: style.fill_opacity;
+    gradient: style.gradient;
     pattern: style.pattern;
     pattern_colour: style.pattern_colour;
     pattern_opacity: style.pattern_opacity;
@@ -413,6 +423,11 @@ each_setting! {
     slope: slope;
     text_font: text.format.font;
     text_size: text.format.size;
+    text_tracking: text.format.tracking;
+    text_lines: text.flow.line_spacing;
+    text_spacing: text.flow.paragraph_spacing;
+    text_indent: text.flow.indent;
+    text_list: text.flow.list;
     text_bold: text.format.bold;
     text_italic: text.format.italic;
     text_underline: text.format.underline;
@@ -429,13 +444,14 @@ each_setting! {
 #[allow(dead_code)]
 fn each_setting_is_listed(s: ToolSettings) {
     let ToolSettings { style, defaults, depth_m: _, slope: _, text } = s;
-    let TextSettings { format, align: _, valign: _, padding: _, fit: _ } = text;
-    let markup_model::RunFormat { font: _, size: _, bold: _, italic: _, underline: _, colour: _ } = format;
+    let TextSettings { format, flow: _, align: _, valign: _, padding: _, fit: _ } = text;
+    let markup_model::RunFormat { font: _, size: _, tracking: _, bold: _, italic: _, underline: _, colour: _ } = format;
     let Style {
         stroke: _,
         fill: _,
         opacity: _,
         fill_opacity: _,
+        gradient: _,
         pattern: _,
         pattern_colour: _,
         pattern_opacity: _,
@@ -749,6 +765,7 @@ const SCHEMA: &str = r##"{
           "draw.pen",
           "draw.rectangle",
           "draw.ellipse",
+          "draw.polygon",
           "draw.line",
           "draw.arrow",
           "highlight",
@@ -778,6 +795,11 @@ const SCHEMA: &str = r##"{
                 "default": null,
                 "description": "Interior colour for fills, including closed count symbols. Null leaves built-in count symbols unfilled and keeps imported SVG fills in the stroke colour."
               },
+              "gradient": { "description": "Optional gradient over a non-null fill on boxes, ellipses and areas. Stops in increasing order from 0 to 1. Angle in degrees; centre in unit bounds from bottom left.",
+                "oneOf": [{"type":"null"}, {"type":"object", "required":["radial","angle","centre","stops"], "additionalProperties":false,
+                  "properties":{"radial":{"type":"boolean"},"angle":{"type":"number"},"centre":{"type":"array","minItems":2,"maxItems":2,"items":{"$ref":"#/$defs/fraction"}},
+                  "stops":{"type":"array","minItems":2,"maxItems":8,"items":{"type":"object","required":["at","colour","opacity"],"additionalProperties":false,
+                  "properties":{"at":{"$ref":"#/$defs/fraction"},"colour":{"$ref":"#/$defs/colour"},"opacity":{"$ref":"#/$defs/fraction"}}}}}}]},
               "fill_opacity": { "$ref": "#/$defs/fraction", "default": 1, "description": "The inside's own transparency, apart from the line's." },
               "pattern": {
                 "enum": ["Solid", "Diagonal", "Cross", "Horizontal", "Vertical", "Dots"],
@@ -857,8 +879,14 @@ const SCHEMA: &str = r##"{
               "valign": {"enum": ["Top", "Middle", "Bottom"]},
               "padding": {"type":"number", "minimum":0, "maximum":1000},
               "fit": {"type":"boolean"},
+              "flow": {"type":"object", "additionalProperties":false, "properties": {
+                "line_spacing":{"type":"number","minimum":0.5,"maximum":4},
+                "paragraph_spacing":{"type":"number","minimum":0,"maximum":1000},
+                "indent":{"type":"number","minimum":0,"maximum":1000}, "list":{"enum":["None","Bullets","Numbered"]}
+              }},
               "format": {"type":"object", "additionalProperties":false, "properties": {
                 "font":{"type":"string"}, "size":{"type":"number", "minimum":0.1, "maximum":1000},
+                "tracking":{"type":"number","minimum":-0.1,"maximum":1,"description":"Letter spacing in ems"},
                 "bold":{"type":"boolean"}, "italic":{"type":"boolean"}, "underline":{"type":"boolean"},
                 "colour":{"$ref":"#/$defs/colour"}
               }}

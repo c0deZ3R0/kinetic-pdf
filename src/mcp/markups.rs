@@ -1,7 +1,7 @@
 //! MCP tools for the markups area: `kinetic_read_markups` (read-only) and `kinetic_markups`.
 //!
 //! `kinetic_read_markups` measures proposed text, lists markups with quantities and reads the Quantities
-//! table and live properties by ID/selection; `kinetic_markups` copies selected properties and places, replaces, edits, reshapes, deletes and selects them,
+//! table and live properties by ID/selection; `kinetic_markups` copies selected properties and places, replaces, groups, edits, reshapes, deletes and selects them,
 //! previews and commits single shapes, and exports the table as CSV. Maps
 //! `{target, request}` onto `control::Command::Markups` through `area::Split`;
 //! placement from vector outlines or symbol matches waits while the page's vectors are read.
@@ -19,7 +19,7 @@ const SPLIT: Split = Split {
     ),
     write: (
         "kinetic_markups",
-        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, copy specified live properties, edit or reshape them by id, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Reshape an ungrouped clip with set_crop using [left, bottom, right, top] in source points; this hides art without deleting it. Pass the latest target. Never saves the PDF.",
+        "Place many markups, measurements or highlights as one undoable edit (validate_only checks without editing), replace old ids with a new batch and compare totals, copy specified live properties, edit or reshape them by id, group or ungroup by ids or current_selection, delete, select or copy them, preview and commit one shape, or export the Quantities table as CSV. Reshape an ungrouped clip with set_crop using [left, bottom, right, top] in source points; this hides art without deleting it. Pass the latest target. Never saves the PDF.",
     ),
     reads: &["list", "measure_text", "properties", "quantities"],
 };
@@ -55,7 +55,8 @@ mod tests {
         let writes = operations(&write);
         assert!(writes.contains(&"place".to_owned()) && writes.contains(&"commit".to_owned()));
         assert!(!writes.contains(&"list".to_owned()));
-        assert_eq!(writes.len() + 4, 16, "every operation is on exactly one tool");
+        assert!(writes.contains(&"group".to_owned()) && writes.contains(&"ungroup".to_owned()));
+        assert_eq!(writes.len() + 4, 18, "every operation is on exactly one tool");
         let delete = serde_json::json!({"request": {"operation": "delete", "ids": ["1"]}});
         refuses_write_on_read_tool::<control::markups::Request>(&SPLIT, delete);
     }

@@ -1,4 +1,4 @@
-//! Markups area - read, place, edit, reshape, delete and select markups and measurements.
+//! Markups area - read, place, group, edit, reshape, delete and select markups and measurements.
 //!
 //! Runs `control::markups::Request` on the UI thread through the same Session
 //! commands and guards as the UI: edits need an editable document, refuse items on
@@ -148,6 +148,8 @@ impl App {
             R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(self.resolve_markup_ids(ids)), validate_only)?,
             R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
             R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
+            R::Group { ids } => self.group_markups(self.resolve_markup_ids(ids), true)?,
+            R::Ungroup { ids } => self.group_markups(self.resolve_markup_ids(ids), false)?,
             R::Delete { ids } => self.delete_markups(self.resolve_markup_ids(ids))?,
             R::Select { ids, reveal } => self.select_markups(self.resolve_markup_ids(ids), reveal)?,
             R::Copy { ids } => self.copy_markups(self.resolve_markup_ids(ids))?,

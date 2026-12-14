@@ -1,5 +1,6 @@
 //! Text boxes on the page: putting one down, typing into it where it is,
 //! resizing it by its corners, and drawing straight or curved callouts.
+//! During zoom, reuse scaled glyphs without changing the PDF-space layout.
 //!
 //! A box is drawn from the same layout its appearance in the file is written
 //! from (`text_layout`), in the same fonts -- each loaded into egui the first
@@ -132,7 +133,7 @@ impl Fonts {
                     let colour = to_color32(word.colour);
                     let underline = if word.underline { Stroke::new((size * 0.06).max(1.0), colour) } else { Stroke::NONE };
                     let mut job = LayoutJob::default();
-                    job.append(word.text.trim_end(), 0.0, TextFormat { font_id: FontId::new(size, family), color: colour, italics: word.fake_italic, underline, ..Default::default() });
+                    job.append(word.text.trim_end(), 0.0, TextFormat { font_id: FontId::new(size, family), extra_letter_spacing: word.tracking * per_point, color: colour, italics: word.fake_italic, underline, ..Default::default() });
                     let galley = ctx.fonts_mut(|f| f.layout_job(job));
                     // Placed by its baseline, which is where the layout put it.
                     let ascent = galley.rows.first().and_then(|r| r.row.glyphs.first().map(|g| r.pos.y + g.pos.y)).unwrap_or(size * 0.8);
@@ -214,7 +215,7 @@ fn placed(corners: &[Pt], at: &impl Fn(Pt) -> Pos2) -> Option<Placed> {
 /// to drag, and the one being typed into without its text, which the editor
 /// over it shows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, active: Option<MarkupId>, picked: &[MarkupId], editing: Option<MarkupId>, items: &[measure::Stacked]) {
+pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, active: Option<MarkupId>, picked: &[MarkupId], editing: Option<MarkupId>, items: &[measure::Stacked], zoom_settling: bool) {
     let ctx = painter.ctx().clone();
     let at = screen(rect, g);
     let mut checked = false;
@@ -231,20 +232,29 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
         if let Some(fill) = style.fill {
             painter.add(Shape::convex_polygon(corners.clone(), to_color32(fill).gamma_multiply(style.fill_opacity), Stroke::NONE));
         }
-        if editing != Some(m.id) {
+        let clip = Rect::from_points(&corners).intersect(painter.clip_rect());
+        if editing != Some(m.id) && clip.is_positive() {
             let pad = words.padding.max(0.0);
             let laid = fonts.laid(m.id, words, w - 2.0 * pad, h - 2.0 * pad);
-            let clip = Rect::from_points(&corners).intersect(painter.clip_rect());
             let painter = painter.with_clip_rect(clip);
             let (sin, cos) = box_.angle.sin_cos();
-            for word in &fonts.drawn(&ctx, m.id, &laid, box_.per_point, pad, h).words {
+            // Rasterizing every intermediate size repeatedly doubles egui's glyph atlas.
+            // Scale a few reusable sizes in motion, then use exact glyphs at rest.
+            let raster = if zoom_settling { box_.per_point.log2().ceil().exp2().clamp(0.5, 4.0) } else { box_.per_point };
+            let scale = box_.per_point / raster;
+            for word in &fonts.drawn(&ctx, m.id, &laid, raster, pad, h).words {
                 let baseline = at(box_.frame.to_user(word.at.0, word.at.1));
-                let top_left = baseline - vec2(-word.ascent * sin, word.ascent * cos);
-                painter.add(TextShape::new(top_left, Arc::clone(&word.galley), Color32::PLACEHOLDER).with_angle(box_.angle));
+                let mut shape = TextShape::new(Pos2::ZERO, Arc::clone(&word.galley), Color32::PLACEHOLDER).with_angle(box_.angle);
+                if scale != 1.0 {
+                    shape.transform(egui::emath::TSTransform::from_scaling(scale));
+                }
+                shape.pos = baseline - vec2(-sin, cos) * (word.ascent * scale);
                 // A bold the font hasn't got, drawn twice a hair apart.
                 if let Some(apart) = word.bold {
-                    painter.add(TextShape::new(top_left + vec2(cos, sin) * apart, Arc::clone(&word.galley), Color32::PLACEHOLDER).with_angle(box_.angle));
+                    painter.add(shape.clone());
+                    shape.pos += vec2(cos, sin) * (apart * scale);
                 }
+                painter.add(shape);
             }
         }
 
@@ -740,7 +750,7 @@ fn job_of(ctx: &egui::Context, fonts: &mut Fonts, words: &TextBox, typing: Optio
         let (font_id, slant) = fonts.font(ctx, f, size);
         let colour = to_color32(f.colour);
         let underline = if f.underline { Stroke::new((size * 0.06).max(1.0), colour) } else { Stroke::NONE };
-        TextFormat { font_id, color: colour, italics: slant, underline, ..Default::default() }
+        TextFormat { font_id, extra_letter_spacing: size * f.tracking.clamp(-0.1, 1.0), color: colour, italics: slant, underline, ..Default::default() }
     };
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
@@ -902,29 +912,33 @@ mod tests {
         table.app.text_editing = None;
         let ctx = table.ctx.clone();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0));
-        let mut frame = |zoom: f32| {
+        let mut frame = |zoom: f32, page_zoom: f32, settling: bool| {
             ctx.set_zoom_factor(zoom);
+            let rect = Rect::from_min_size(rect.min, rect.size() * page_zoom);
             let mut first = None;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 let app = &mut table.app;
                 let doc = app.doc.as_ref().unwrap();
                 let items = measure::stack_runs(doc, 0).into_iter().flat_map(|(_, items)| items).collect::<Vec<_>>();
-                paint_text_boxes(&ui.ctx().layer_painter(LayerId::background()), &mut app.text_fonts, rect, &g, None, &[], None, &items);
+                paint_text_boxes(&ui.ctx().layer_painter(LayerId::background()), &mut app.text_fonts, rect, &g, None, &[], None, &items, settling);
                 first = app.text_fonts.drawn.get(&m.id).and_then(|d| d.words.first()).map(|w| Arc::clone(&w.galley));
             });
             output.textures_delta.clear();
             first.expect("the box's words laid out")
         };
         // The first frames load the font; then the same galleys each frame.
-        frame(1.0);
-        frame(1.0);
-        let (a, b) = (frame(1.0), frame(1.0));
+        frame(1.0, 1.0, false);
+        frame(1.0, 1.0, false);
+        let (a, b) = (frame(1.0, 1.0, false), frame(1.0, 1.0, false));
         assert!(Arc::ptr_eq(&a, &b), "laid out once, drawn again");
         // The screen's scale changed, egui starts its glyphs again: laid
         // out again, not drawn from glyphs that have gone.
-        frame(2.0);
-        let c = frame(2.0);
+        frame(2.0, 1.0, false);
+        let c = frame(2.0, 1.0, false);
         assert!(!Arc::ptr_eq(&b, &c));
+        let moving = frame(2.0, 1.25, true);
+        assert!(Arc::ptr_eq(&moving, &frame(2.0, 1.5, true)));
+        assert!(!Arc::ptr_eq(&moving, &frame(2.0, 1.5, false)), "exact glyphs at rest");
     }
 
     #[test]

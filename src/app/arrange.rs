@@ -277,7 +277,7 @@ impl App {
                     match pass {
                         super::measure::Pass::Clips => super::clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, view, None, &[], now, &items),
                         super::measure::Pass::Shapes => super::measure::paint_measurements(painter, doc, page, rect, &g, &idle, &items),
-                        super::measure::Pass::Text => super::text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, None, &[], None, &items),
+                        super::measure::Pass::Text => super::text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, None, &[], None, &items, false),
                     }
                 }
                 if !drawings_done {

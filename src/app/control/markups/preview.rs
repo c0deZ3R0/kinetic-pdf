@@ -127,7 +127,7 @@ fn paint_guide(painter: &egui::Painter, kind: &str, points: Vec<Pos2>, stroke: e
     let boxed = matches!(kind, "draw.rectangle" | "draw.ellipse");
     if boxed && points.len() == 2 {
         painter.rect_stroke(Rect::from_two_pos(points[0], points[1]), 0.0, stroke, egui::StrokeKind::Middle);
-    } else if kind == "measure.area" {
+    } else if matches!(kind, "measure.area" | "draw.polygon") {
         painter.add(egui::Shape::closed_line(points, stroke));
     } else if matches!(kind, "pin" | "measure.count") {
         for point in points {

@@ -50,6 +50,7 @@ pub(super) enum Action {
     Delete(Target),
     Group,
     Ungroup,
+    AdjustImage(MarkupId),
     SwapImage(MarkupId),
     CropImage(MarkupId),
     /// Forward or back within its layer; see `layers.rs`.
@@ -75,7 +76,8 @@ impl Target {
         let mut items = self.items();
         if let Self::Measurement(id) = self {
             if app.image_ui_ready() && app.can_replace_image(id) {
-                items.insert(0, Item { label: "Swap image…", action: Action::SwapImage(id), apart: false });
+                items.insert(0, Item { label: "Adjust image and mask…", action: Action::AdjustImage(id), apart: false });
+                items.insert(1, Item { label: "Swap image…", action: Action::SwapImage(id), apart: false });
                 if app.can_crop(id) {
                     items.insert(1, Item { label: "Crop image", action: Action::CropImage(id), apart: false });
                 }
@@ -153,6 +155,7 @@ impl App {
     /// pages, which borrows the document.
     pub(super) fn act_on_context(&mut self, action: Action) {
         match action {
+            Action::AdjustImage(id) => self.adjust_image(id),
             Action::SwapImage(id) => self.pick_image_file(Some(id)),
             Action::CropImage(id) => {
                 if self.can_crop(id) { self.start_crop(id); }

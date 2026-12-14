@@ -200,6 +200,9 @@ fn validate_settings(s: &ToolSettings) -> std::result::Result<(), Error> {
     {
         return Err(invalid("Colours must be RGB values between 0 and 1"));
     }
+    if style.gradient.as_ref().is_some_and(|g| !g.valid()) {
+        return Err(invalid("Use 2–8 increasing gradient stops from 0 to 1 with colours, opacity and centre in 0..1"));
+    }
     for opacity in [style.opacity, style.fill_opacity, style.pattern_opacity] {
         if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
             return Err(invalid("Opacity must be between 0 and 1"));
@@ -210,6 +213,7 @@ fn validate_settings(s: &ToolSettings) -> std::result::Result<(), Error> {
         || !(0.1..=1000.0).contains(&style.label_size)
         || !(0.1..=10000.0).contains(&style.pattern_size)
         || !(0.1..=1000.0).contains(&s.text.format.size)
+        || !s.text.flow.valid() || !(-0.1..=1.0).contains(&s.text.format.tracking)
         || !(0.0..=1000.0).contains(&s.text.padding)
         || style.dash.len() > 32
         || style

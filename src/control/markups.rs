@@ -1,4 +1,4 @@
-//! Markup contract - read, place, edit, reshape and delete markups and measurements.
+//! Markup contract - read, place, group, edit, reshape and delete markups and measurements.
 //!
 //! Plain request and reply data for one area: live property reads and selective copies,
 //! and everything drawn over a page (measurements,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Filter aliases: `kind` reports item names; tool names filter by how an
 /// item was drawn. Both discovery and validation use this table.
-pub const FILTER_KINDS: &[&str] = &["length", "polylength", "area", "perimeter", "count", "angle", "radius", "diameter", "volume", "text", "cloud", "highlight", "pen", "box", "ellipse", "line", "arrow", "clip", "drawing", "pin", "measure.length", "measure.polylength", "measure.area", "measure.count", "measure.angle", "measure.radius", "measure.diameter", "text.box", "text.callout", "draw.pen", "draw.rectangle", "draw.ellipse", "draw.line", "draw.arrow"];
+pub const FILTER_KINDS: &[&str] = &["length", "polylength", "area", "perimeter", "count", "angle", "radius", "diameter", "volume", "text", "cloud", "highlight", "pen", "box", "ellipse", "polygon", "line", "arrow", "clip", "drawing", "pin", "measure.length", "measure.polylength", "measure.area", "measure.count", "measure.angle", "measure.radius", "measure.diameter", "text.box", "text.callout", "draw.pen", "draw.rectangle", "draw.ellipse", "draw.polygon", "draw.line", "draw.arrow"];
 
 #[cfg(feature = "mcp")]
 fn kinds_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -131,6 +131,10 @@ pub enum Request {
         #[serde(default)]
         validate_only: bool,
     },
+    /// Group editable same-page markups as one undoable edit. Includes all members of touched groups.
+    Group { ids: Ids },
+    /// Dissolve each touched group, keeping members editable, in place and in order.
+    Ungroup { ids: Ids },
     /// Delete up to 500 items by id, any kind `list` gives, as one undoable edit.
     Delete { ids: Ids },
     /// Pick out up to 500 items for the user, as clicking them would; not a document
@@ -175,7 +179,7 @@ impl Request {
     pub fn mutates(&self) -> bool {
         match self {
             Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
-            Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
+            Request::Group { .. } | Request::Ungroup { .. } | Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
             Request::MeasureText { .. } | Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
@@ -465,6 +469,9 @@ pub struct Item {
     /// `KPDF-…` for measurements, shapes and text boxes; a number for highlights
     /// and drawings held the older way.
     pub id: String,
+    /// Structural group shared by members on the same page, not a markup target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
     /// First displayed sheet showing it; absent when no sheet does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
@@ -651,6 +658,8 @@ pub enum Reply {
     Replaced { removed: Vec<String>, ids: Vec<String>, names: Vec<String>, traced: Vec<Traced>, old: ReplacementTotal, new: ReplacementTotal, validate_only: bool },
     Edited { ids: Vec<String> },
     Reshaped { ids: Vec<String> },
+    Grouped { ids: Vec<String> },
+    Ungrouped { ids: Vec<String> },
     Deleted { ids: Vec<String> },
     /// The ids picked out, after skipping any on hidden or locked layers.
     Selected { ids: Vec<String> },
