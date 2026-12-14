@@ -181,7 +181,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         let page = page_id(m.page)?;
         let annot = match m.kind {
             MarkupKind::Clip => clip_annotation(&mut update, m, page, now_ms)?,
-            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms)?,
+            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, &mut by_page.entry(page).or_default().search)?,
             _ => annotation(&mut update, &mut measures, m, page, now_ms)?,
         };
         let mut annot = annot;
@@ -598,6 +598,7 @@ pub(crate) fn kpdf(
 /// existing slot; all other additions keep their original append behavior.
 #[derive(Default)]
 struct AnnotationChanges<'a> {
+    search: Vec<(String, ObjectId)>,
     removed: HashSet<&'a str>,
     added: Vec<Option<Object>>,
     replacements: HashMap<String, Option<usize>>,
@@ -606,6 +607,7 @@ struct AnnotationChanges<'a> {
 impl AnnotationChanges<'_> {
     fn apply(mut self, update: &mut IncrementalDocument, page: ObjectId) -> Result<(), Error> {
         update.opt_clone_object_to_new_document(page)?;
+        crate::markdown::search::apply(update, page, &self.removed, self.search)?;
         let dict = update.new_document.get_dictionary(page)?;
         let own_object = dict.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
         let entries: &[Object] = match own_object {

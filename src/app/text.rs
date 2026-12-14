@@ -5,8 +5,8 @@
 //! A box is drawn from the same layout its appearance in the file is written
 //! from (`text_layout`), in the same fonts -- each loaded into egui the first
 //! time a box is set in it -- so what's on screen is what the file shows.
-//! While a box is being typed into, an editor stands over it in its place,
-//! at the zoom in view, its text shrunk as the box would shrink it.
+//! Rich text edits in place. Markdown stays rendered on the sheet while its
+//! source is edited in a separate pane (text/markdown.rs).
 //!
 //! PATH: src/app/text.rs
 //! CONSUMED BY: page rendering, drag handling and the text tools
@@ -27,6 +27,8 @@ use text_layout::{catalogue, layout, Face, Laid};
 use super::*;
 use crate::domain::MeasureMarkup;
 
+mod markdown;
+
 /// A box put down with a click rather than dragged out: points across and
 /// down the sheet.
 const CLICKED_BOX: (f32, f32) = (180.0, 48.0);
@@ -42,6 +44,8 @@ const CLICKED_ARROW: (f32, f32) = (36.0, 36.0);
 pub(super) struct Editing {
     pub(super) id: MarkupId,
     pub(super) text: String,
+    /// Present only for the Markdown source pane; used to cancel an edit.
+    markdown_original: Option<String>,
     /// Put down to be typed into: gone again if nothing is.
     fresh: bool,
     /// Whether anything has been typed since it opened.
@@ -60,7 +64,7 @@ pub(super) struct Editing {
 impl Editing {
     fn new(id: MarkupId, text: String, fresh: bool) -> Editing {
         let end = text.chars().count();
-        Editing { id, text, fresh, typed: false, focus: true, selection: end..end, pending: None, screen: Rect::NOTHING }
+        Editing { id, text, markdown_original: None, fresh, typed: false, focus: true, selection: end..end, pending: None, screen: Rect::NOTHING }
     }
 }
 
@@ -71,6 +75,7 @@ impl Editing {
 pub(super) struct Fonts {
     loaded: HashSet<std::path::PathBuf>,
     laid: HashMap<MarkupId, (TextBox, f64, f64, Arc<Laid>)>,
+    markdown: HashMap<MarkupId, text_layout::markdown::Document>,
     /// Each box's words as egui last laid them out to draw, kept while the
     /// box and the zoom stay as they are.
     drawn: HashMap<MarkupId, Drawn>,
@@ -155,8 +160,16 @@ impl Fonts {
         }
         if self.laid.len() > 2000 {
             self.laid.clear();
+            self.markdown.clear();
         }
-        let laid = Arc::new(layout(words, width.max(1.0) as f32, height.max(1.0) as f32, catalogue()));
+        let laid = Arc::new(if words.markdown {
+            // Dragging a resize handle only changes layout, not the parsed source.
+            if !self.laid.get(&id).is_some_and(|(was, ..)| was == words) { self.markdown.remove(&id); }
+            let parsed = self.markdown.entry(id).or_insert_with(|| text_layout::markdown::parse(&words.text()));
+            parsed.layout(width.max(1.) as f32, catalogue())
+        } else {
+            layout(words, width.max(1.0) as f32, height.max(1.0) as f32, catalogue())
+        });
         self.laid.insert(id, (words.clone(), width, height, Arc::clone(&laid)));
         laid
     }
@@ -233,9 +246,18 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
             painter.add(Shape::convex_polygon(corners.clone(), to_color32(fill).gamma_multiply(style.fill_opacity), Stroke::NONE));
         }
         let clip = Rect::from_points(&corners).intersect(painter.clip_rect());
-        if editing != Some(m.id) && clip.is_positive() {
+        if (words.markdown || editing != Some(m.id)) && clip.is_positive() {
             let pad = words.padding.max(0.0);
             let laid = fonts.laid(m.id, words, w - 2.0 * pad, h - 2.0 * pad);
+            if words.markdown && (editing == Some(m.id) || active == Some(m.id)) {
+                let overflow = laid.overflows((w - 2. * pad) as f32, (h - 2. * pad) as f32);
+                let colour = if overflow { DANGER } else { ACCENT };
+                painter.add(Shape::closed_line(corners.clone(), Stroke::new(1.0, colour)));
+                if overflow {
+                    let pos = Rect::from_points(&corners).right_bottom();
+                    painter.text(pos, Align2::RIGHT_TOP, "Overflow", FontId::proportional(12.), DANGER);
+                }
+            }
             let painter = painter.with_clip_rect(clip);
             let (sin, cos) = box_.angle.sin_cos();
             // Rasterizing every intermediate size repeatedly doubles egui's glyph atlas.
@@ -395,7 +417,8 @@ impl App {
         let Some(doc) = self.doc.as_ref() else { return };
         let Some(page) = doc.sheet_page(sheet) else { return };
         let (start, end) = (Pt::new(f64::from(start.0), f64::from(start.1)), Pt::new(f64::from(end.0), f64::from(end.1)));
-        let (clicked_w, clicked_h) = (f64::from(CLICKED_BOX.0), f64::from(CLICKED_BOX.1));
+        let markdown = self.markdown_tool && !arrow;
+        let (clicked_w, clicked_h) = if markdown { (320., 200.) } else { (f64::from(CLICKED_BOX.0), f64::from(CLICKED_BOX.1)) };
         let (origin, width, height, tip) = if arrow {
             // The box beside where the drag ended, on the far side from the
             // tip, a usual size.
@@ -426,7 +449,9 @@ impl App {
         let settings = self.tools.settings(key);
         let mut markup = MeasureMarkup::new(page as u32, MeasureKind::Text, Geometry::Polygon { pts: corners, holes: Vec::new() });
         settings.apply(&mut markup);
-        if let Some(text) = markup.extras.text.as_mut() {
+        if markdown {
+            markup.extras.text = Some(TextBox::markdown(""));
+        } else if let Some(text) = markup.extras.text.as_mut() {
             text.callout = tip;
             text.callout_control = tip.and(control).map(|(x, y)| Pt::new(f64::from(x), f64::from(y)));
         }
@@ -439,16 +464,24 @@ impl App {
         markup.layer = doc.session.layer_for_new(&settings.defaults.layer, settings.defaults.layer_colour);
         doc.session.apply(Command::AddMeasure(Box::new(markup)));
         self.pick(&[RowId::Measure(id)]);
-        self.text_editing = Some(Editing::new(id, String::new(), true));
+        let mut editing = Editing::new(id, String::new(), true);
+        if markdown {
+            editing.markdown_original = Some(String::new());
+            self.markdown_tool = false;
+            self.text_tool = None;
+        }
+        self.text_editing = Some(editing);
     }
 
     /// Opens text box `id` to be typed into.
     pub(super) fn edit_text(&mut self, id: MarkupId) {
-        let text = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).and_then(|m| m.extras.text.as_ref()).map(TextBox::text);
+        let text = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).and_then(|m| m.extras.text.as_ref());
         if let Some(text) = text {
+            let mut editing = Editing::new(id, text.text(), false);
+            if text.markdown { editing.markdown_original = Some(editing.text.clone()); }
             self.finish_text_edit();
             self.pick(&[RowId::Measure(id)]);
-            self.text_editing = Some(Editing::new(id, text, false));
+            self.text_editing = Some(editing);
         }
     }
 
@@ -532,6 +565,7 @@ impl App {
     /// undo. Esc, Ctrl+Enter, or a press on the page elsewhere closes it;
     /// the details panel, or Ctrl+B, I or U, styles what's picked out in it.
     pub(super) fn text_editor(&mut self, ctx: &egui::Context) {
+        if self.text_editing.as_ref().is_some_and(|e| e.markdown_original.is_some()) { return; }
         let Some((id, words)) = self.edited_box() else {
             self.text_editing = None;
             return;
@@ -832,6 +866,37 @@ mod tests {
 
     fn boxes(app: &App) -> Vec<MeasureMarkup> {
         app.doc.as_ref().unwrap().session.measures().iter().filter(|(m, _)| m.kind == MeasureKind::Text).map(|(m, _)| m.clone()).collect()
+    }
+
+    #[test]
+    fn markdown_pane_previews_edits_and_reopens_the_source_with_undo() {
+        let mut table = upright();
+        let app = &mut table.app;
+        app.take_up_text(false);
+        app.markdown_tool = true;
+        app.put_down_text(0, (100., 700.), (350., 620.), false);
+        let id = boxes(app)[0].id;
+        let frame = |app: &mut App, events| {
+            let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 800.))), ..Default::default() };
+            let mut output = table.ctx.run_ui(raw, |ui| app.markdown_panel(ui));
+            output.textures_delta.clear();
+        };
+        frame(app, vec![]);
+        frame(app, vec![egui::Event::Text("# Site".into())]);
+        frame(app, vec![egui::Event::Text(" report".into())]);
+        let source = |app: &App| boxes(app)[0].extras.text.as_ref().unwrap().text();
+        assert_eq!(source(app), "# Site report");
+        app.finish_text_edit();
+        app.edit_text(id);
+        assert_eq!(app.text_editing.as_ref().unwrap().text, "# Site report");
+        frame(app, vec![]);
+        frame(app, vec![egui::Event::Text("!".into())]);
+        app.finish_text_edit();
+        assert_ne!(source(app), "# Site report");
+        app.undo(false);
+        assert_eq!(source(app), "# Site report");
+        app.undo(true);
+        assert_ne!(source(app), "# Site report");
     }
 
     #[test]

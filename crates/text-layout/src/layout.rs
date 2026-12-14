@@ -2,13 +2,13 @@
 //! at what size. The screen and the PDF both draw from this, so they break
 //! lines in the same places and put every word in the same spot.
 //!
-//! Tracking, hanging lists and paragraph spacing participate in fitting and line breaks. A word
-//! wider than the box stays whole on a line of its own. With the box's `fit`
+//! Tracking, hanging lists and paragraph spacing participate in fitting and line breaks.
+//! Markdown wraps long tokens; ordinary boxes keep them whole. With the box's `fit`
 //! set, the text is made as big as fits -- all of it together, its sizes
 //! kept in proportion -- so a few words fill the box, and more shrink it.
 //!
 //! PATH: crates/text-layout/src/layout.rs
-//! CONSUMED BY: viewer, PDF appearances and MCP text measurement
+//! CONSUMED BY: viewer, PDF appearances, Markdown blocks and MCP text measurement
 
 use std::sync::Arc;
 
@@ -28,6 +28,12 @@ pub struct Laid {
     pub top: f32,
     /// How tall the text is, in points.
     pub height: f32,
+}
+
+impl Laid {
+    pub fn overflows(&self, width: f32, height: f32) -> bool {
+        self.height > height + 0.01 || self.lines.iter().flat_map(|line| &line.words).any(|w| w.x + w.width > width + 0.01)
+    }
 }
 
 /// One line of text.
@@ -88,6 +94,7 @@ struct Piece {
 /// it tries scales by breaking lines alone, and sets it once.
 pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Laid {
     let width = width.max(1.0);
+    if text.markdown { return crate::markdown::parse(&text.text()).layout(width, fonts); }
     let paragraphs = prepare(text, fonts);
     // Nothing typed yet has no size to fill the box with.
     let typed = text.paragraphs.iter().flat_map(|p| &p.runs).any(|r| !r.text.trim().is_empty());
@@ -174,6 +181,72 @@ fn prepare(text: &TextBox, fonts: &Catalogue) -> Vec<Prepared> {
             Prepared { pieces, align: paragraph.align, empty, indent, marker, spacing: flow.line_spacing, after }
         })
         .collect()
+}
+
+/// Structured blocks never auto-fit. Every hard break keeps the same hanging indent,
+/// but only the first line gets a list marker. Plain text box behaviour is unchanged.
+pub(crate) fn structured<'a>(blocks: impl Iterator<Item = (&'a crate::markdown::Block, Vec<markup_model::Paragraph>)>, width: f32, fonts: &Catalogue) -> Laid {
+    let width = width.max(1.0);
+    let mut prepared = Vec::new();
+    for (block, paragraphs) in blocks {
+        let mut marker = block.marker.as_ref().and_then(|label| {
+            let prefix = markup_model::Run { text: label.clone(), format: Default::default() };
+            pieces(&markup_model::Paragraph { runs: vec![prefix], align: HAlign::Left }, fonts).pop()
+        });
+        let indent = block.quotes as f32 * 16.0 + block.depth as f32 * 20.0
+            + marker.as_ref().map_or(0.0, |m| (m.advance - 20.0).max(0.0));
+        let count = paragraphs.len();
+        for (index, paragraph) in paragraphs.into_iter().enumerate() {
+            let mut parts: Vec<Piece> = Vec::new();
+            let available = (width - indent).max(1.0);
+            let mut unbroken = 0.0;
+            for part in pieces(&paragraph, fonts) {
+                // A single token can cross several emphasis or code runs. Only
+                // allow breaking at a style boundary when it cannot fit intact.
+                if unbroken + part.width > available {
+                    if let Some(previous) = parts.last_mut() { previous.breaks = true; }
+                    unbroken = 0.0;
+                }
+                wrap_long_piece(part, available, &mut parts);
+                if let Some(last) = parts.last() {
+                    unbroken = if last.breaks { 0.0 } else { unbroken + last.advance };
+                }
+            }
+            let empty = paragraph.runs.first().map_or(12., |r| r.format.size as f32);
+            prepared.push(Prepared {
+                pieces: parts, align: paragraph.align, empty, indent, marker: marker.take(), spacing: 1.15,
+                after: if index + 1 == count { 6.0 } else { 0.0 },
+            });
+        }
+    }
+    if let Some(last) = prepared.last_mut() { last.after = 0.0; }
+    set(prepared, width, 1.0)
+}
+
+/// Give oversized code tokens break opportunities without remeasuring or losing glyphs.
+fn wrap_long_piece(mut piece: Piece, width: f32, out: &mut Vec<Piece>) {
+    if piece.width <= width { out.push(piece); return; }
+    let text = std::mem::take(&mut piece.text);
+    let glyphs = std::mem::take(&mut piece.glyphs);
+    piece.width = 0.;
+    piece.advance = 0.;
+    for (ch, glyph) in text.chars().zip(glyphs) {
+        let advance = glyph.1 * piece.size;
+        if !piece.text.is_empty() && ch != ' ' && piece.advance + advance > width {
+            out.push(Piece {
+                face: Arc::clone(&piece.face), text: std::mem::take(&mut piece.text), glyphs: std::mem::take(&mut piece.glyphs),
+                breaks: true, ..piece
+            });
+            piece.width = 0.;
+            piece.advance = 0.;
+        }
+        piece.text.push(ch);
+        piece.glyphs.push(glyph);
+        piece.advance += advance;
+        if ch != ' ' { piece.width = piece.advance; }
+        piece.advance += piece.tracking * piece.size;
+    }
+    out.push(piece);
 }
 
 /// How tall the text is set `width` wide, at the sizes set.

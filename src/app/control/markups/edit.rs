@@ -185,6 +185,13 @@ impl App {
         if let Some(patch) = &item.settings {
             m = patched(&m, patch)?;
         }
+        if let Some(source) = &item.markdown_source {
+            checked_text(source, "markdown_source")?;
+            let Some(words) = m.extras.text.as_mut().filter(|t| t.markdown) else {
+                return Err(invalid("markdown_source requires an existing Markdown box"));
+            };
+            *words = words.retyped(source);
+        }
         if let Some(label) = &item.label {
             checked_text(label, "label")?;
             m.meta.label = label.clone();

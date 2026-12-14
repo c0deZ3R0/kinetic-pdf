@@ -185,6 +185,22 @@ impl App {
     }
 
     fn tool_body(&mut self, ui: &mut Ui, subject: Subject) {
+        // Rich-text formatting controls cannot style Markdown source.
+        if self.markdown_tool && matches!(subject, Subject::Tool(ToolKey::Text { .. })) {
+            details_section(ui, "Markdown");
+            empty_note(ui, "Drag a frame on the page to start writing Markdown. Resize the frame to reflow the text.");
+            return;
+        }
+        if let Subject::Measurement { id, .. } = subject {
+            if self.doc.as_ref().and_then(|d| d.session.measures().get(id)).is_some_and(|m| m.extras.text.as_ref().is_some_and(|t| t.markdown)) {
+                details_section(ui, "Markdown");
+                if !self.text_editing.as_ref().is_some_and(|e| e.id == id) && styled_button(ui, "Edit source", Tone::Secondary, false).clicked() {
+                    self.edit_text(id);
+                }
+                empty_note(ui, "Double-click the frame to edit its source. Drag a corner to reflow the text.");
+                return;
+            }
+        }
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::hover());
             icons::paint(ui.painter(), rect.shrink(6.0), self.key_icon(subject.key()), ACCENT_TEXT);
@@ -2161,6 +2177,8 @@ impl App {
                 self.tool = None;
                 self.highlighter = false;
                 self.text_tool = None;
+                self.markdown_tool = false;
+                self.finish_text_edit();
             }
             ToolKey::Draw(kind) => self.take_up_drawing(kind),
             ToolKey::Highlight => self.take_up_highlighter(),

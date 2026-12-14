@@ -356,6 +356,9 @@ pub struct Edit {
     /// and `layer` for those, not this.
     #[serde(default)]
     pub settings: Option<serde_json::Value>,
+    /// Replace an existing Markdown box's source, without altering its frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_source: Option<String>,
     /// Description column, the text a takeoff is priced by.
     #[serde(default)]
     pub label: Option<String>,
@@ -472,6 +475,9 @@ pub struct Item {
     /// Structural group shared by members on the same page, not a markup target.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group_id: Option<String>,
+    /// Original, unrendered text for editable Markdown boxes only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_source: Option<String>,
     /// First displayed sheet showing it; absent when no sheet does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,

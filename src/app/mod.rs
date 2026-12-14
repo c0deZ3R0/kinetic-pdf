@@ -638,6 +638,8 @@ pub struct App {
     image_editor: Option<insert_image::Editor>,
     /// The text tool in hand: `Some(true)` for a box with an arrow.
     text_tool: Option<bool>,
+    /// Markdown uses the same drag gesture as a plain text box.
+    markdown_tool: bool,
     callout_placing: Option<(usize, (f32, f32))>,
     pins: pins::State,
     /// The text box being typed into.
@@ -796,6 +798,7 @@ impl App {
             image_job: None,
             image_editor: None,
             text_tool: None,
+            markdown_tool: false,
             callout_placing: None,
             pins: pins::State::default(),
             text_editing: None,
@@ -1535,6 +1538,7 @@ impl eframe::App for App {
             // quantities, and along the bottom of the window without them.
             self.status_bar(ui);
             self.dock_ui(ui, false);
+            self.markdown_panel(ui);
         } else if self.prefs.dock.is_visible(dock::Tab::Signatures) {
             // Identity management does not depend on a usable document worker
             // and remains reachable from the menu while Compare is open.

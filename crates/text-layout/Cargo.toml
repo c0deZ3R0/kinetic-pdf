@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 markup-model = { path = "../markup-model" }
+pulldown-cmark = { version = "0.13", default-features = false }
 # Glyphs, advances and metrics from TrueType and OpenType fonts, as gpu-lines
 # reads them. Pure Rust.
 skrifa = "0.47"

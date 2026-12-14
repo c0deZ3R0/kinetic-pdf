@@ -27,6 +27,7 @@ fn refuse_measure_fields(item: &Edit) -> Result<(), Error> {
         ("layer", item.layer.is_some()),
         ("depth_m", item.depth_m.is_some()),
         ("slope_degrees", item.slope_degrees.is_some()),
+        ("markdown_source", item.markdown_source.is_some()),
     ];
     match measure_only.iter().find(|(_, given)| *given) {
         Some((field, _)) => Err(Error::new(ErrorCode::Unsupported, format!("Highlights and older drawings have no {field}"))),
@@ -207,7 +208,7 @@ mod tests {
     }
 
     fn edit(id: &str) -> Edit {
-        Edit { id: id.into(), preset: None, settings: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
+        Edit { id: id.into(), preset: None, settings: None, markdown_source: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
     }
 
     fn edit_one(app: &mut App, item: Edit) -> Result<Reply, Error> {

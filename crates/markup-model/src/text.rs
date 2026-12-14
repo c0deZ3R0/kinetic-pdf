@@ -42,6 +42,9 @@ impl Flow {
 /// A text box's words and how they're set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextBox {
+    /// In a Markdown frame these paragraphs are the editable source, not the rendered text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub markdown: bool,
     pub paragraphs: Vec<Paragraph>,
     #[serde(default)]
     pub flow: Flow,
@@ -235,7 +238,11 @@ impl VAlign {
 impl TextBox {
     /// A box holding `text`, one paragraph a line of it, all in `format`.
     pub fn plain(text: &str, format: &RunFormat, align: HAlign) -> TextBox {
-        TextBox { paragraphs: paragraphs_of(text, format, align), flow: Flow::default(), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None, callout_control: None }
+        TextBox { markdown: false, paragraphs: paragraphs_of(text, format, align), flow: Flow::default(), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None, callout_control: None }
+    }
+
+    pub fn markdown(source: &str) -> Self {
+        Self { markdown: true, fit: false, ..Self::plain(source, &RunFormat::default(), HAlign::Left) }
     }
 
     /// Its words, a line to a paragraph.

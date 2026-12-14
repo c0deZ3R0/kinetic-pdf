@@ -48,6 +48,7 @@ pub(super) enum Icon {
     Arrow,
     /// Typing on the page: a box with a T in it.
     TextBox,
+    Markdown,
     /// A box of text with an arrow out of it.
     Callout,
     /// The document's layers: a stack of three sheets.
@@ -111,6 +112,7 @@ pub(super) fn paint(painter: &egui::Painter, box_: Rect, icon: Icon, ink: Color3
         Icon::Line => material!("horizontal_rule"),
         Icon::Arrow => material!("north_east"),
         Icon::TextBox => material!("text_fields"),
+        Icon::Markdown => material!("markdown"),
         Icon::Callout => material!("add_comment"),
         Icon::Layers => material!("layers"),
         Icon::Eye => material!("visibility"),

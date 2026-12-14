@@ -342,6 +342,7 @@ impl App {
         }
         self.measure_tool = tool;
         self.text_tool = None;
+        self.markdown_tool = false;
         self.callout_placing = None;
         self.finish_text_edit();
         if tool == Some(MeasureTool::Split) {

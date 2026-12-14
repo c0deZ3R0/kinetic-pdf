@@ -461,6 +461,25 @@ fn a_highlight_from_two_corners_previews_as_its_band() {
  * ------------------------------------------------------------------ */
 
 #[test]
+fn markdown_source_can_be_read_validated_and_changed_without_moving_its_box() {
+    let mut app = setup();
+    let mut m = Markup::new(0, Kind::Text, Geometry::Polygon { pts: vec![
+        Pt::new(70., 70.), Pt::new(280., 70.), Pt::new(280., 210.), Pt::new(70., 210.),
+    ], holes: vec![] });
+    m.extras.text = Some(markup_model::TextBox::markdown("# Before"));
+    let (id, geometry) = (m.id.to_nm(), m.geometry.clone());
+    app.doc.as_mut().unwrap().session.apply(Command::AddMeasure(Box::new(m)));
+    let request = |validate_only| Request::Edit { items: vec![Edit { markdown_source: Some("# After\n\n*Done*".into()), ..edit(&id) }], validate_only };
+    run(&mut app, request(true)).unwrap();
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# Before"));
+    run(&mut app, request(false)).unwrap();
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# After\n\n*Done*"));
+    assert_eq!(measure(&app, &id).geometry, geometry);
+    app.undo(false);
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# Before"));
+}
+
+#[test]
 fn listing_filters_measures_reports_problems_and_totals_by_preset() {
     let mut app = setup();
     run_ok(&mut app, api::Command::SetUnverifiedPageScale { page: 1, horizontal: 100.0, vertical: None });
@@ -622,7 +641,7 @@ fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
 }
 
 fn edit(id: &str) -> Edit {
-    Edit { id: id.into(), preset: None, settings: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
+    Edit { id: id.into(), preset: None, settings: None, markdown_source: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
 }
 
 #[test]

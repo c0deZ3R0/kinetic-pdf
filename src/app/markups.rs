@@ -230,9 +230,13 @@ impl App {
                         (false, Icon::TextBox, "Text box — drag a box, or click, and type (T)"),
                         (true, Icon::Callout, "Text box with arrow — drag from what it points at to where the box goes, and type (Shift+T)"),
                     ] {
-                        if tool_button(ui, icon, Tone::Secondary, self.text_tool == Some(arrow)).on_hover_text(hint).clicked() {
+                        if tool_button(ui, icon, Tone::Secondary, !self.markdown_tool && self.text_tool == Some(arrow)).on_hover_text(hint).clicked() {
                             self.take_up_text(arrow);
                         }
+                    }
+                    if tool_button(ui, Icon::Markdown, Tone::Secondary, self.markdown_tool).on_hover_text("Markdown — drag a frame, then edit source beside the page").clicked() {
+                        self.take_up_text(false);
+                        self.markdown_tool = true;
                     }
                     // The quick way to set a colour or a thickness: what the
                     // details panel does one setting at a time, in one click,
