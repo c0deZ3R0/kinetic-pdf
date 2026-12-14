@@ -93,7 +93,8 @@ impl App {
     /// Whether the view is far enough out that sheets are picked rather than
     /// read.
     pub(super) fn sheet_mode(&self) -> bool {
-        self.doc.is_some() && self.zoom <= SHEET_ZOOM + 1e-4
+        // An active drawing tool must still receive gestures at overview scale.
+        self.selecting() && self.doc.is_some() && self.zoom <= SHEET_ZOOM + 1e-4
     }
 
     /// Lays out and draws the sheets in view, and answers clicks, drags and
@@ -202,6 +203,17 @@ impl App {
         let painter = ui.painter();
         let shadow = Shadow { offset: [0, 2], blur: 10, spread: 0, color: Color32::from_black_alpha(30) };
 
+        let view = viewport.translate(origin.to_vec2());
+        let idle = super::measure::Painting {
+            active: None, picked: &[], cutting_out: false, active_vertex: None, placing: None,
+            colour: self.markup_color, opacity: 1., width: self.markup_width, dash: &[], count_marker: None, fill: None,
+            label: super::measure::Label { colour: to_color32(self.markup_color), font: Default::default(), size: 10. },
+        };
+        let mut layers = scratchpad::Layers { fonts: &mut self.text_fonts, gpu: self.gpu.as_ref(), drawings: &mut self.clipping.drawings, now, view, settling: false };
+        self.canvas.prepare(doc, layout, origin, content_w, view, self.side_by_side);
+        for (sheet, rect, clip) in self.canvas.regions() {
+            layers.paint(&painter.with_clip_rect(clip), doc, sheet, rect, &idle);
+        }
         for sheet in first..=last {
             let size = sizes[sheet] * layout.scales[sheet];
             let rect = Rect::from_min_size(origin + vec2(layout.x(content_w, sheet), tops[sheet]), size);
@@ -242,6 +254,9 @@ impl App {
             // own drawing: highlights, measurements, text, clips and the
             // shapes drawn here are all the app's to draw.
             if let (Some(page), Some(g)) = (doc.sheet_page(sheet), doc.sheet_geometry(sheet)) {
+                // Overview changes sheet gestures, not the visible working area.
+                let workspace = super::layout::workspace(rect, view, sheet, n, self.side_by_side);
+                let painter = &painter.with_clip_rect(workspace);
                 super::clip::paint_erasures(painter, doc, page, rect, &g);
                 for e in doc.session.highlights().iter().filter(|e| e.hl.page == page) {
                     for q in &e.hl.quads {
@@ -251,38 +266,7 @@ impl App {
                         }
                     }
                 }
-                let view = viewport.translate(origin.to_vec2());
-                // Nothing is picked out or being placed on a sheet in this view.
-                let idle = super::measure::Painting {
-                    active: None,
-                    picked: &[],
-                    cutting_out: false,
-                    active_vertex: None,
-                    placing: None,
-                    colour: self.markup_color,
-                    opacity: 1.0,
-                    width: self.markup_width,
-                    dash: &[],
-                    count_marker: None,
-                    fill: None,
-                    label: super::measure::Label { colour: to_color32(self.markup_color), font: Default::default(), size: 10.0 },
-                };
-                // The same stack as the page view draws, back to front, with the
-                // shapes drawn the older way where that view puts them.
-                let mut drawings_done = false;
-                for (pass, items) in super::measure::stack_runs(doc, page) {
-                    if pass != super::measure::Pass::Clips && !std::mem::replace(&mut drawings_done, true) {
-                        super::markups::paint_markups(painter, doc, page, rect, &g, &[], None);
-                    }
-                    match pass {
-                        super::measure::Pass::Clips => super::clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, view, None, &[], now, &items),
-                        super::measure::Pass::Shapes => super::measure::paint_measurements(painter, doc, page, rect, &g, &idle, &items),
-                        super::measure::Pass::Text => super::text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, (sheet, doc.arrange.sheets().len()), None, &[], None, &items, false),
-                    }
-                }
-                if !drawings_done {
-                    super::markups::paint_markups(painter, doc, page, rect, &g, &[], None);
-                }
+                layers.paint(painter, doc, sheet, rect, &idle);
                 super::pins::paint(painter, doc, page, rect, &g, self.pins.selected.as_deref());
             }
             if picked {

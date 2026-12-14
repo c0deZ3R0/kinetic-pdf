@@ -21,6 +21,8 @@ pub fn paginate(document: &Document, theme: &Theme, slots: &[(u32, f32, f32)], f
 }
 
 impl Document {
+    pub fn has_tables(&self) -> bool { self.blocks.iter().any(|b| matches!(b.kind, super::Kind::Cell { .. })) }
+    pub fn needs_pagination(&self) -> bool { self.has_page_break() || self.has_tables() || !self.drawings.is_empty() }
     pub fn has_page_break(&self) -> bool { self.blocks.iter().any(|b| b.kind == super::Kind::PageBreak) }
     pub fn single_frame(&self, width: f32, height: f32, fonts: &Catalogue, theme: &Theme) -> Laid {
         crate::layout::flow(self, theme, &[(0, width, height)], fonts).pop().unwrap()
@@ -64,6 +66,35 @@ mod tests {
     use crate::markdown::Kind;
 
     fn text(laid: &Laid) -> String { laid.lines.iter().flat_map(|l| &l.words).map(|w| w.text.as_str()).collect() }
+
+    #[test]
+    fn table_fragments_repeat_headers_but_not_finished_cells_and_keep_alignment() {
+        let body = (0..65).map(|i| format!("z{i:03}")).collect::<Vec<_>>();
+        let doc = parse(&format!("Start\n\n| Item | Count |\n| :--- | ---: |\n| {} | 123 |\n| Finish | 999 |\n\nEnd", body.join(" ")));
+        assert!(doc.warnings.is_empty());
+        let slots = (0..32).map(|i| (i, if i%2==0 { 192. } else { 240. }, 125.)).collect::<Vec<_>>();
+        let theme = Theme::compile("th { color: #123456; } td { font-size: 11pt; }").unwrap();
+        let result = paginate(&doc, &theme, &slots, catalogue());
+        assert!(!result.overflow);
+        let mut tables = 0;
+        let mut all = String::new();
+        for (laid, &(_, w,h)) in result.frames.iter().zip(&slots) {
+            assert!(!laid.overflows(w,h));
+            let content = text(laid);
+            if !laid.cells.is_empty() {
+                tables += 1;
+                assert_eq!(content.matches("Item").count(), 1);
+                assert!(laid.cells.iter().all(|c| c.top + c.height <= h + 0.01));
+                assert!(laid.cells.iter().any(|c| c.row > 0));
+                let count = laid.lines.iter().flat_map(|l| &l.words).find(|v| v.text == "Count").unwrap();
+                assert!((count.x + count.width - (w-4.)).abs() < 0.1);
+            }
+            all.push_str(&content);
+        }
+        assert!(tables > 2);
+        for token in body.iter().map(String::as_str).chain(["123", "999", "Finish", "End"]) { assert_eq!(all.matches(token).count(), 1, "{token}: {all}"); }
+        assert!(paginate(&doc, &theme, &slots[..1], catalogue()).overflow);
+    }
 
     #[test]
     fn heading_moves_with_its_first_line_and_overset_is_reported_only_on_the_tail() {

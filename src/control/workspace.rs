@@ -167,6 +167,8 @@ pub enum Reply {
         /// Empty when new work is signed "me".
         author: String,
         side_by_side: bool,
+        /// Off-paper work is available in single-column view only.
+        scratchpad: bool,
         shrink_wide: bool,
         /// Most recent first; open one with `open`.
         recent_files: Vec<String>,

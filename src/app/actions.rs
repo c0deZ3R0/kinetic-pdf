@@ -340,10 +340,7 @@ impl App {
             Action::FitWidth => self.request_fit(ZoomMode::FitWidth),
             Action::FitPage => self.request_fit(ZoomMode::FitPage),
             Action::ShrinkWide => self.set_shrink_wide(!self.shrink_wide),
-            Action::SideBySide => {
-                self.hold_still(None);
-                self.side_by_side = !self.side_by_side;
-            }
+            Action::SideBySide => self.set_side_by_side(!self.side_by_side),
             Action::GoToPage => self.page_box_focus = true,
             Action::FirstPage => self.go_to_page(0),
             Action::LastPage => self.go_to_end(),

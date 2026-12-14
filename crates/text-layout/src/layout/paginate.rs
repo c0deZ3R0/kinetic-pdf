@@ -7,8 +7,33 @@ use super::*;
 use crate::markdown::{Document, Kind, Theme};
 use std::collections::VecDeque;
 
+mod table;
+
+fn append(out: &mut Laid, part: Laid, x: f32, y: f32) {
+    out.line_count += part.line_count;
+    for mut line in part.lines {
+        line.baseline += y;
+        for word in &mut line.words { word.x += x; }
+        out.lines.push(line);
+    }
+    for mut cell in part.cells {
+        cell.top += y;
+        cell.left += x;
+        out.cells.push(cell);
+    }
+}
+
+fn flush(out: &mut Laid, taken: &mut Vec<Prepared>, width: f32) {
+    if taken.is_empty() { return; }
+    let part = set(std::mem::take(taken), width.max(1.), 1.);
+    let top = out.height;
+    out.height += part.height;
+    append(out, part, 0., top);
+}
+
 struct Pending {
     kind: Kind,
+    table: Option<Box<table::Table>>,
     paragraph: Option<Prepared>,
     width: f32,
 }
@@ -53,20 +78,50 @@ pub(crate) fn flow(doc: &Document, theme: &Theme, slots: &[(u32, f32, f32)], fon
     let mut queue = VecDeque::new();
     for block in doc.styled(theme) {
         let kind = block.block.kind;
-        if kind == Kind::PageBreak { queue.push_back(Pending { kind, paragraph: None, width: 0. }); continue; }
+        if kind == Kind::PageBreak { queue.push_back(Pending { kind, table: None, paragraph: None, width: 0. }); continue; }
         let after = block.after;
         let mut paragraphs = structured_paragraphs(std::iter::once(block), f32::MAX, fonts);
+        if let Kind::Cell { table, row, .. } = kind {
+            if !queue.back().is_some_and(|p| matches!(p.kind, Kind::Cell { table: t, .. } if t == table)) {
+                queue.push_back(Pending { kind, table: Some(Box::default()), paragraph: None, width: 0. });
+            }
+            let cell = paragraphs.pop().or_else(|| Some(Prepared { pieces: vec![], align: HAlign::Left, marker: None,
+                empty: 12., indent: 0., spacing: 1., after: 0. }));
+            queue.back_mut().unwrap().table.as_mut().unwrap().push(row, cell);
+            continue;
+        }
         if let Some(last) = paragraphs.last_mut() { last.after = after; }
-        queue.extend(paragraphs.into_iter().map(|p| Pending { kind, paragraph: Some(p), width: 0. }));
+        queue.extend(paragraphs.into_iter().map(|p| Pending { kind, table: None, paragraph: Some(p), width: 0. }));
     }
     let mut skip = None;
     let mut output = Vec::with_capacity(slots.len());
     for &(page, width, height) in slots {
         let mut taken = Vec::new();
+        let mut out = set(Vec::new(), width, 1.);
         let mut room = height;
         if skip != Some(page) {
             skip = None;
             while let Some(front) = queue.front() {
+                if let Kind::Drawing(index) = front.kind {
+                    flush(&mut out, &mut taken, width);
+                    let block_height = (width * 0.6).min(240.).min(height);
+                    if block_height < 12. || out.height + block_height > height + 0.01 { break; }
+                    out.drawings.push(Drawing { name: doc.drawings[index].clone(), top: out.height, width, height: block_height });
+                    out.line_count += 1;
+                    out.height += block_height;
+                    queue.pop_front();
+                    if !queue.is_empty() { out.height = (out.height + 6.).min(height); }
+                    room = height - out.height;
+                    continue;
+                }
+                if front.table.is_some() {
+                    flush(&mut out, &mut taken, width);
+                    if !queue[0].table.as_mut().unwrap().fill(&mut out, width, height) { break; }
+                    queue.pop_front();
+                    if !queue.is_empty() && out.height + 6. < height { out.height += 6.; }
+                    room = height - out.height;
+                    continue;
+                }
                 if front.kind == Kind::PageBreak {
                     queue.pop_front();
                     skip = Some(page);
@@ -88,7 +143,8 @@ pub(crate) fn flow(doc: &Document, theme: &Theme, slots: &[(u32, f32, f32)], fon
             }
         }
         if let Some(last) = taken.last_mut() { last.after = 0.; }
-        output.push(set(taken, width.max(1.), 1.));
+        flush(&mut out, &mut taken, width);
+        output.push(out);
     }
     if let Some(last) = output.last_mut() { last.overflow = !queue.is_empty(); }
     output

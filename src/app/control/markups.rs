@@ -1,4 +1,4 @@
-//! Markups area - markup operations, measurement edits and named Markdown themes.
+//! Markup operations, measurements, document automation, reports and linked views.
 //!
 //! Runs `control::markups::Request` on the UI thread through the same Session
 //! commands and guards as the UI: edits need an editable document, refuse items on
@@ -141,10 +141,44 @@ impl App {
 
     pub(super) fn control_markups(&mut self, request: contract::Request) -> std::result::Result<api::Data, Error> {
         use contract::Request as R;
+        let place_frame = matches!(&request, R::PlaceFrame { .. });
         let reply = match request {
             R::List { page, region, layer, kinds, preset, label, vertices, totals, offset, limit } => {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
+            }
+            R::DrawingFrames => {
+                self.control_measurements_ready()?;
+                let doc = self.control_document()?;
+                let mut names = std::collections::BTreeMap::new();
+                let mut views = std::collections::BTreeMap::new();
+                let mut references = std::collections::BTreeSet::new();
+                for (m,_) in doc.session.measures().iter() {
+                    for name in markup_model::frames::names(m) { names.insert(name.to_owned(),m.id.to_nm()); }
+                    if let Some(source) = markup_model::frames::source(m) { views.insert(m.id.to_nm(),source.to_nm()); }
+                    if let Some(words) = markup_model::story::words(m) {
+                        let text = words.text();
+                        if text.contains("#frame=") { references.extend(text_layout::markdown::parse(&text).drawings); }
+                    }
+                }
+                let mut missing: Vec<_> = references.into_iter().filter(|name| !names.contains_key(name)).collect();
+                missing.extend(views.iter().filter(|(_,id)| !names.values().any(|n| n == *id)).map(|(view,_)| view.clone()));
+                Reply::DrawingFrames { ready: self.frames_ready(), names, views, missing }
+            }
+            R::DefineFrame { id, name, validate_only } | R::PlaceFrame { id, name, validate_only } => {
+                self.control_measurements()?;
+                let target = self.editable_measure(&id)?.id;
+                if place_frame && !self.frames_ready() { return Err(Error::new(ErrorCode::Busy, "Drawing frames are refreshing")); }
+                let doc = self.doc.as_mut().unwrap();
+                if place_frame { frames::place(doc, &name, target, validate_only) } else { frames::define(doc, target, &name, validate_only) }.map_err(invalid)?;
+                if validate_only { checks(1,&[]) } else { Reply::Edited { ids: vec![id] } }
+            }
+            R::DetachFrame { id, validate_only } => {
+                self.control_measurements()?;
+                let target = self.editable_measure(&id)?.id;
+                if !self.frames_ready() { return Err(Error::new(ErrorCode::Busy, "Drawing frames are refreshing")); }
+                frames::detach(self.doc.as_mut().unwrap(), target, validate_only).map_err(invalid)?;
+                if validate_only { checks(1,&[]) } else { Reply::Edited { ids: vec![id] } }
             }
             R::DocumentAutomation => {
                 self.control_measurements_ready()?;
@@ -168,6 +202,17 @@ impl App {
                 self.control_measurements_ready()?;
                 let id = MarkupId::from_nm(&id).ok_or_else(|| invalid("Expected Markdown frame id"))?;
                 flow_reply(stories::inspect(self.control_document()?, id), false)?
+            }
+            R::MarkdownReport { source, after, size, margin, theme, css, validate_only } => {
+                self.control_measurements()?;
+                let name = theme.unwrap_or_else(|| themes::DEFAULT.into());
+                let css = themes::resolve(&name, css).map_err(invalid)?;
+                let doc = self.doc.as_mut().unwrap();
+                let after = after.unwrap_or_else(|| doc.arrange.sheets().len());
+                let plan = stories::report::Plan::build(doc, &source, after, size.unwrap_or([595.,842.]), margin.unwrap_or(48.), &name, &css).map_err(invalid)?;
+                let (sheets, warnings) = (plan.sheets.clone(), plan.warnings.clone());
+                let ids = if validate_only { Vec::new() } else { plan.insert(doc) };
+                Reply::MarkdownReport { ids, sheets, warnings, validate_only }
             }
             R::LinkMarkdown { ids, validate_only } => {
                 self.control_measurements()?;

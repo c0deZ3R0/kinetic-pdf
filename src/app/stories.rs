@@ -3,6 +3,8 @@
 //! PATH: src/app/stories.rs
 //! CONSUMED BY: Markdown dock and MCP. Plan all geometry and overflow before any sheet or session edit.
 
+pub(super) mod report;
+
 use super::*;
 use crate::domain::MeasureMarkup;
 use markup_model::{story, Geometry, MarkupKind, Pt, TextBox};

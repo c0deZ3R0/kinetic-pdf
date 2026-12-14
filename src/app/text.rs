@@ -5,8 +5,8 @@
 //! A box is drawn from the same layout its appearance in the file is written
 //! from (`text_layout`), in the same fonts -- each loaded into egui the first
 //! time a box is set in it -- so what's on screen is what the file shows.
-//! Rich text edits in place. Markdown stays rendered on the sheet while its
-//! source is edited in the dock or directly over a frame (text/markdown.rs).
+//! Markdown, tables and drawing embeds share native layout. Dock edits keep
+//! the live preview; inline edits replace it with source (text/markdown.rs).
 //!
 //! PATH: src/app/text.rs
 //! CONSUMED BY: page rendering, drag handling and the text tools
@@ -26,6 +26,14 @@ use text_layout::{catalogue, layout, Face, Laid};
 
 use super::*;
 use crate::domain::MeasureMarkup;
+
+/// Keep Escape with the editor instead of letting egui drop focus before
+/// the app can finish the edit or restore the original Markdown source.
+fn frame_editor(text: &mut String) -> egui::TextEdit<'_> {
+    let edit = egui::TextEdit::multiline(text);
+    let filter = egui::EventFilter { escape: true, ..edit.get_event_filter() };
+    edit.event_filter(filter)
+}
 
 mod markdown;
 
@@ -98,6 +106,37 @@ struct FieldPreview {
 }
 
 impl Fonts {
+    pub(super) fn paint_embeds(&self, painter: &egui::Painter, rect: Rect, g: &PageGeometry, items: &[measure::Stacked], art: Option<&markup_model::frames::Artwork>, gpu: Option<&gpu::Gpu>, drawings: &mut gpu::ClipDrawings, now: f64) {
+        let at = screen(rect, g);
+        for &(m, _) in items {
+            if !m.extras.text.as_ref().is_some_and(|t| t.markdown) { continue; }
+            let Some((words, _, _, laid)) = self.laid.get(&m.id).filter(|(_,_,_,l)| !l.drawings.is_empty()) else { continue };
+            let Geometry::Polygon { pts, .. } = &m.geometry else { continue };
+            let Some(box_) = placed(pts, &at) else { continue };
+            let pad = words.padding.max(0.);
+            for slot in &laid.drawings {
+                let frame = &box_.frame;
+                let top = frame.height - pad - f64::from(laid.top);
+                let Some(art) = art.and_then(|a| a.get(&slot.name)) else {
+                    let center = at(frame.to_user(pad + f64::from(slot.width)/2., top - f64::from(slot.top + slot.height/2.)));
+                    painter.text(center, egui::Align2::CENTER_CENTER, format!("Missing frame: {}", slot.name), egui::FontId::proportional(13.), DANGER);
+                    continue;
+                };
+                let [x,y,scale] = slot.fit(art.size);
+                let (l,b) = (pad+x,top-y);
+                let (r,t) = (l+scale*art.size[0],b+scale*art.size[1]);
+                let corners = [(l,b),(r,b),(r,t),(l,t)].map(|(u,v)| frame.to_user(u,v));
+                let shown = Rect::from_points(&corners.map(&at)).intersect(painter.clip_rect());
+                if !shown.is_positive() { continue; }
+                if let (Some(gpu),Some(placement)) = (gpu,art.placement(&corners)) {
+                    if let gpu::ClipShown::Ready(uploaded) = gpu.clip_drawing(drawings,art,now,painter.ctx()) {
+                        gpu.paint_clip(painter,uploaded,clip::drawing_to_screen(placement,rect,g),shown,None,false);
+                    }
+                }
+            }
+        }
+    }
+
     fn fields(&mut self, m: &markup_model::Markup, words: &TextBox, numbering: (usize, usize)) -> Option<Arc<TextBox>> {
         let bindings = m.extras.raw_kpdf.get(markup_model::automation::FIELDS)?;
         if let Some(old) = self.fields.get(&m.id) {
@@ -204,7 +243,7 @@ impl Fonts {
                 reuse = reuse && theme.same_metrics(&next);
                 *theme = next;
             }
-            if reuse && !parsed.has_page_break() {
+            if reuse && !parsed.needs_pagination() {
                 if let Some((old, w, h, cached)) = self.laid.get_mut(&id).filter(|(_, w, _, _)| *w == width) {
                     self.drawn.remove(&id);
                     parsed.recolour(Arc::make_mut(cached), theme);
@@ -214,7 +253,7 @@ impl Fonts {
                     return Arc::clone(cached);
                 }
             }
-            if parsed.has_page_break() { parsed.single_frame(width as f32, height as f32, catalogue(), theme) }
+            if parsed.needs_pagination() { parsed.single_frame(width as f32, height as f32, catalogue(), theme) }
             else { parsed.layout_with_theme(width.max(1.) as f32, catalogue(), theme) }
         } else {
             layout(words, width.max(1.0) as f32, height.max(1.0) as f32, catalogue())
@@ -321,6 +360,14 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
                 }
             }
             let painter = painter.with_clip_rect(clip);
+            for cell in &laid.cells {
+                let x = pad + f64::from(cell.left);
+                let y = h - pad - f64::from(cell.top + laid.top);
+                let (right, bottom) = (x + f64::from(cell.width), y - f64::from(cell.height));
+                let points = [(x,y), (right,y), (right,bottom), (x,bottom)].map(|(a,b)| at(box_.frame.to_user(a,b)));
+                let fill = if cell.row == 0 { Color32::from_rgb(229, 237, 247) } else { Color32::TRANSPARENT };
+                painter.add(Shape::convex_polygon(points.to_vec(), fill, Stroke::new(0.5 * box_.per_point, Color32::from_rgb(155,170,190))));
+            }
             let (sin, cos) = box_.angle.sin_cos();
             // Rasterizing every intermediate size repeatedly doubles egui's glyph atlas.
             // Scale a few reusable sizes in motion, then use exact glyphs at rest.
@@ -542,6 +589,20 @@ impl App {
         self.text_editing = Some(editing);
     }
 
+    /// Resolve Escape before the page paints so resize handles appear on the
+    /// key-down frame. Markdown handles cancellation with its source draft.
+    pub(super) fn escape_text_edit(&mut self, ctx: &egui::Context) {
+        let Some(edit) = self.text_editing.as_ref() else { return };
+        if edit.markdown_original.is_some() || !ctx.input(|i| i.key_pressed(Key::Escape)) || egui::Popup::is_any_open(ctx) { return; }
+        let id = Id::new(("text-editor", edit.id.to_nm()));
+        if ctx.memory(|m| m.has_focus(id) || (m.focused().is_none() && m.had_focus_last_frame(id)))
+            && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
+        {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+            self.take_up_select();
+        }
+    }
+
     /// Opens text box `id` to be typed into.
     pub(super) fn edit_text(&mut self, id: MarkupId) {
         self.open_text_editor(id, None, true);
@@ -660,7 +721,7 @@ impl App {
         if focused {
             let (done, bold, italic, underline) = ctx.input_mut(|i| {
                 (
-                    i.consume_key(Modifiers::NONE, Key::Escape) | i.consume_key(Modifiers::COMMAND, Key::Enter),
+                    i.consume_key(Modifiers::COMMAND, Key::Enter),
                     i.consume_key(Modifiers::COMMAND, Key::B),
                     i.consume_key(Modifiers::COMMAND, Key::I),
                     i.consume_key(Modifiers::COMMAND, Key::U),
@@ -745,7 +806,7 @@ impl App {
                     let job = job_of(ui.ctx(), fonts, &shown, pending.as_ref(), px, wrap, align);
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
-                let edit = egui::TextEdit::multiline(&mut editing.text)
+                let edit = frame_editor(&mut editing.text)
                     .id(edit_id)
                     .frame(egui::Frame::NONE)
                     .background_color(Color32::TRANSPARENT)

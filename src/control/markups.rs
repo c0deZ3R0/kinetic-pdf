@@ -1,4 +1,4 @@
-//! Markup contract - markup and measurement operations, Markdown frames and theme management.
+//! Markup contract for measurement, document automation, Markdown reports and live drawing views.
 //!
 //! Plain request and reply data for one area: live property reads and selective copies,
 //! and everything drawn over a page (measurements,
@@ -99,6 +99,14 @@ pub enum Request {
     MarkdownFlow { id: String },
     /// Named document fields, bound text frame IDs and master name to ordered member IDs.
     DocumentAutomation,
+    /// Inspect local drawing frame names, source IDs, linked views and missing references. Wait for ready before placing or saving.
+    DrawingFrames,
+    /// Name or rename the area inside an existing rectangle. Old names remain aliases. Embed it in Markdown on its own line as ![[#frame=Name]].
+    DefineFrame { id: String, name: String, #[serde(default)] validate_only: bool },
+    /// Convert a separate destination rectangle to a linked view of a named drawing. Use reshape to move, scale or rotate the view.
+    PlaceFrame { id: String, name: String, #[serde(default)] validate_only: bool },
+    /// Detach a linked view as a static snapshot or remove a source definition.
+    DetachFrame { id: String, #[serde(default)] validate_only: bool },
     /// Bind optional additional standalone text/Markdown frame IDs and update all bound frames atomically. Use {{key}}, {{page}} and {{pages}} in source. reset clears prior values before applying the patch.
     SetFields {
         #[serde(default)] ids: Vec<String>,
@@ -110,6 +118,11 @@ pub enum Request {
     ApplyMaster { id: String, #[serde(default)] name: String, #[serde(default)] sheets: Vec<u32>, #[serde(default)] detach: bool, #[serde(default)] validate_only: bool },
     /// Link in explicit reading order. Include the head first and all existing members, followed by empty text.markdown frames on the same or later sheets. Insert <!-- pagebreak --> on a line by itself for a new sheet.
     LinkMarkdown { ids: Vec<String>, #[serde(default)] validate_only: bool },
+    /// Insert an editable Markdown report into the current document after a one-based sheet (zero prepends; omitted appends). Optional page size and uniform margin in points, named theme or inline css. Validate before editing. Saving is separate.
+    MarkdownReport {
+        source: String, after: Option<usize>, size: Option<[f32;2]>, margin: Option<f32>, theme: Option<String>, css: Option<String>,
+        #[serde(default)] validate_only: bool,
+    },
     /// Detach the entire chain. Keep its full source on the first frame, leaving empty continuation boxes.
     UnlinkMarkdown { id: String, #[serde(default)] validate_only: bool },
     /// Append one continuation sheet after the last frame, or enough sheets to fit with automatic:true. Default size matches the last sheet; margin defaults to 48pt. Validate first to see the page count.
@@ -118,7 +131,7 @@ pub enum Request {
     ListThemes,
     /// Apply a named Markdown theme, or supply inline css. Choose ids/current_selection OR document:true for all frames including future frames. One undo step.
     ApplyTheme { name: String, css: Option<String>, ids: Option<Ids>, #[serde(default)] document: bool, #[serde(default)] validate_only: bool },
-    /// Explicitly save a named Markdown theme in the user profile, not the PDF. Set replace to overwrite. Supports body, p, h1–h6, li, blockquote, code; font-family, font-size (pt), font-weight, font-style, line-height, margin-bottom (pt), color (#RRGGBB).
+    /// Explicitly save a named Markdown theme in the user profile, not the PDF. Set replace to overwrite. Supports body, p, h1–h6, li, blockquote, code, th, td; font-family, font-size (pt), font-weight, font-style, line-height, margin-bottom (pt), color (#RRGGBB).
     SaveTheme { name: String, css: String, #[serde(default)] replace: bool, #[serde(default)] make_default: bool, #[serde(default)] validate_only: bool },
     /// Measure a proposed text.markdown, text.box or text.callout placement without editing. Bounds are [left,top,right,bottom] in points from the box's top left, y down, before clipping.
     MeasureText { item: Placement },
@@ -215,9 +228,10 @@ impl Request {
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::DocumentAutomation | Request::ListThemes | Request::MarkdownFlow { .. } => false,
+            Request::DrawingFrames | Request::DocumentAutomation | Request::ListThemes | Request::MarkdownFlow { .. } => false,
+            Request::DefineFrame { validate_only, .. } | Request::PlaceFrame { validate_only, .. } | Request::DetachFrame { validate_only, .. } |
             Request::SetFields { validate_only, .. } | Request::ApplyMaster { validate_only, .. } |
-            Request::LinkMarkdown { validate_only, .. } | Request::UnlinkMarkdown { validate_only, .. } | Request::ContinueMarkdown { validate_only, .. } |
+            Request::LinkMarkdown { validate_only, .. } | Request::MarkdownReport { validate_only, .. } | Request::UnlinkMarkdown { validate_only, .. } | Request::ContinueMarkdown { validate_only, .. } |
             Request::SaveTheme { validate_only, .. } | Request::ApplyTheme { validate_only, .. } |
             Request::Align { validate_only, .. } | Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Group { .. } | Request::Ungroup { .. } | Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
@@ -298,6 +312,8 @@ pub struct PresetRef {
 pub enum Anchor {
     /// Unrotated PDF points, bottom-left origin, inside the visible page.
     PdfPoints { points: Vec<[f32; 2]> },
+    /// Explicit PDF-space points anywhere around the owning sheet, including across gaps or below the last sheet. Off-page work stays in the file but does not print. Show with workspace set_layout side_by_side:false.
+    ScratchpadPoints { points: Vec<[f32; 2]> },
     /// Fractions 0 to 1 of the page as displayed: top-left origin, rotation and
     /// crop box applied.
     PageFractions { points: Vec<[f32; 2]> },
@@ -334,7 +350,7 @@ impl Anchor {
     /// and vector shapes are counted once traced.
     pub fn vertex_count(&self) -> usize {
         match self {
-            Anchor::PdfPoints { points } | Anchor::PageFractions { points } => points.len(),
+            Anchor::PdfPoints { points } | Anchor::ScratchpadPoints { points } | Anchor::PageFractions { points } => points.len(),
             Anchor::RenderPixels { points, .. } => points.len(),
             Anchor::Text { .. } => 0,
             Anchor::Quads { quads } => quads.len() * 2,
@@ -681,7 +697,9 @@ pub struct Preview {
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
     MarkdownFlow { ids: Vec<String>, overflow: bool, new_pages: usize, validate_only: bool },
+    DrawingFrames { ready: bool, names: std::collections::BTreeMap<String, String>, views: std::collections::BTreeMap<String,String>, missing: Vec<String> },
     DocumentAutomation { values: std::collections::BTreeMap<String, String>, bound: Vec<String>, masters: std::collections::BTreeMap<String, Vec<String>> },
+    MarkdownReport { ids: Vec<String>, sheets: Vec<usize>, warnings: Vec<String>, validate_only: bool },
     Themes { themes: std::collections::BTreeMap<String, String>, default: String },
     ThemeSaved { name: String, make_default: bool },
     TextMeasured {

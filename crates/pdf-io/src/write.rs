@@ -148,6 +148,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 
     let mut by_page: HashMap<ObjectId, AnnotationChanges> = HashMap::new();
     let mut reading_order = HashMap::new();
+    let mut paper = HashMap::new();
     for gone in removed {
         by_page.entry(page_id(gone.page)?).or_default().removed.insert(&gone.nm);
     }
@@ -185,12 +186,23 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
             let name = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
             reading_order.insert(name, (&link.head, link.index));
         }
+        let search_start = by_page.entry(page).or_default().search.len();
         let annot = match m.kind {
             MarkupKind::Clip => clip_annotation(&mut update, m, page, now_ms)?,
             MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, pages.len(), &mut by_page.entry(page).or_default().search)?,
             _ => annotation(&mut update, &mut measures, m, page, now_ms)?,
         };
         let mut annot = annot;
+        // An off-paper appearance remains editable but never prints or feeds
+        // the page's invisible search layer. Straddlers use normal PDF clipping.
+        let previous = update.get_prev_documents();
+        let crop = paper.entry(page).or_insert_with(|| crate::read::page_box(previous, page));
+        if let (Some(crop), Some(bounds)) = (crop.as_ref(), crate::read::rect_of(previous, &annot)) {
+            if !crop.intersects(&bounds) {
+                annot.set("F", 2); // Hidden, with Print clear.
+                by_page.entry(page).or_default().search.truncate(search_start);
+            }
+        }
         crate::layers::tag(&mut annot, m.layer, &groups);
         // All annotation writers, including text and clips, share these keys.
         if let Ok(Object::Dictionary(kpdf)) = annot.get_mut(b"KPDF") {
@@ -411,6 +423,43 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
     let placement = art.placement(corners).ok_or_else(|| Error::Invalid("a clip with no size".into()))?;
     let bounds = Rect::around(corners).ok_or_else(|| Error::Invalid("a clip with no corners".into()))?;
 
+    let form = drawing_form(update, art, placement)?;
+    clip_dictionary(m, page, now_ms, corners, bounds, art, form)
+}
+
+/// Make the current editable text inside a frame available to the vector
+/// capture worker, without reading stale annotations from the PDF revision.
+pub fn frame_text(items: &[Markup], bounds: Rect, pages: usize) -> Result<Vec<u8>, Error> {
+    let mut update = IncrementalDocument::new();
+    let mut fonts = crate::text::Embedded::default();
+    let mut forms = Dictionary::new();
+    let mut ops = String::new();
+    let page = update.new_document.new_object_id();
+    for (i, item) in items.iter().enumerate() {
+        let annotation = crate::text::text_annotation(&mut update, &mut fonts, item, page, 0, pages, &mut Vec::new())?;
+        let form = annotation.get(b"AP")?.as_dict()?.get(b"N")?.clone();
+        forms.set(format!("T{i}"), form);
+        ops.push_str(&format!("q /T{i} Do Q\n"));
+    }
+    let doc = &mut update.new_document;
+    doc.version = "1.7".into();
+    let contents = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+    let root = doc.add_object(dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page)] });
+    doc.set_object(page, dictionary! {
+        "Type" => "Page", "Parent" => root, "Contents" => contents,
+        "MediaBox" => reals([bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y]),
+        "Resources" => dictionary! { "XObject" => forms },
+    });
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+    doc.trailer.set("Root", catalog);
+    doc.prune_objects();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(bytes)
+}
+
+/// Native vector artwork shared by free-standing views and Markdown embeds.
+pub(crate) fn drawing_form(update: &mut IncrementalDocument, art: &markup_model::markup::ClipArt, placement: [f64; 6]) -> Result<ObjectId, Error> {
     let drawing = Document::load_mem(&art.pdf)?;
     let &drawing_page = drawing.get_pages().get(&1).ok_or_else(|| Error::Invalid("a clip's drawing has no page".into()))?;
     let mut content = drawing.get_page_content(drawing_page);
@@ -433,8 +482,10 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
         content,
     );
     let _ = form.compress();
-    let form = update.new_document.add_object(form);
+    Ok(update.new_document.add_object(form))
+}
 
+fn clip_dictionary(m: &Markup, page: ObjectId, now_ms: i64, corners: &[markup_model::Pt], bounds: Rect, art: &markup_model::markup::ClipArt, form: ObjectId) -> Result<Dictionary, Error> {
     let created = m.meta.created_ms.unwrap_or(now_ms);
     // Crop and Source are additive: older readers can still use the BBox.
     let mut kpdf = dictionary! {

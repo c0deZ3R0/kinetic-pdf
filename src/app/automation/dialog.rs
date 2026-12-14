@@ -1,4 +1,4 @@
-//! Compact File menu dialog for field bindings, master publication and template reuse.
+//! Compact Tools menu dialog for field bindings, master publication and template reuse.
 //!
 //! PATH: src/app/automation/dialog.rs
 //! CONSUMED BY: app frame and toolbar. Uses the same edit planners as MCP.

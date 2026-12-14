@@ -1,6 +1,6 @@
-//! Group and Markdown gesture regressions through the production App frame.
+//! Selection, text editing, scratchpad and menu gestures through the production App frame.
 //!
-//! Drives selection, alignment, group transforms, context menus and history without a native
+//! Drives selection, alignment, group transforms, menus and history without a native
 //! window. Reopens a saved takeoff to check group geometry and the Quantities dock.
 //!
 //! PATH: src/app/group_gestures.rs
@@ -93,6 +93,36 @@ impl Viewer {
 }
 
 #[test]
+fn one_escape_returns_text_and_callouts_to_resize_without_losing_edits() {
+    for arrow in [false, true] {
+        let (mut app, ctx) = app_with_a_document();
+        app.doc.as_mut().unwrap().geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } });
+        let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+        for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+        v.app.take_up_text(arrow);
+        if arrow { v.app.finish_text_placement(0, (100., 600.), (100., 600.), true); }
+        v.app.finish_text_placement(0, (100., 600.), (300., 500.), arrow);
+        let id = v.app.active_measure.unwrap();
+        for word in ["First", "Second"] {
+            if word == "Second" { v.app.edit_text(id); }
+            for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+            v.frame(Modifiers::NONE, [Event::Text(word.into())]);
+            let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+            v.frame(Modifiers::NONE, [escape(true)]);
+            assert!(v.app.text_editing.is_none());
+            assert!(v.app.selecting(), "placement still active, arrow={arrow}");
+            assert_eq!(v.app.picked_rows(), [RowId::Measure(id)]);
+            let handle = super::reshape::Handle::Corner(2);
+            let corner = v.handle(handle);
+            v.frame(Modifiers::NONE, [escape(false)]);
+            v.drag(corner, corner + vec2(36., 24.));
+            assert!(v.handle(handle).distance(corner) > 20., "first drag must resize the box");
+            assert!(v.session().measures().get(id).unwrap().extras.text.as_ref().unwrap().text().contains(word));
+        }
+    }
+}
+
+#[test]
 fn markdown_click_updates_open_panel_and_double_click_types_on_the_sheet() {
     let (mut app, ctx) = app_with_a_document();
     let doc = app.doc.as_mut().unwrap();
@@ -121,6 +151,15 @@ fn markdown_click_updates_open_panel_and_double_click_types_on_the_sheet() {
     assert!(v.app.text_editing.is_none());
     v.app.undo(false);
     assert_eq!(source(&v), "# Original");
+    for sheet in [Some(0), None] {
+        v.app.open_text_editor(id, sheet, true);
+        for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+        v.frame(Modifiers::NONE, [Event::Text(" draft".into())]);
+        assert!(source(&v).contains("draft"));
+        v.chord(Modifiers::NONE, Key::Escape);
+        assert_eq!(source(&v), "# Original");
+        assert!(v.app.text_editing.is_none() && v.app.selection().is_some());
+    }
 }
 
 #[test]
@@ -164,6 +203,182 @@ fn right_clicked_key_object_stays_fixed_when_aligning_from_the_menu() {
     assert_eq!(positions(&viewer), [310.0, 310.0]);
     viewer.key(Key::Z);
     assert_eq!(positions(&viewer), [120.0, 310.0]);
+}
+
+#[test]
+fn overview_keeps_scratchpad_and_markdown_drawing_slots_but_paired_mode_clips_to_paper() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.rest_view = true;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } });
+    for (x, name) in [(-380., "Outside"), (100., "Inside")] {
+        let pts = vec![Pt::new(x, 400.), Pt::new(x+320., 400.), Pt::new(x+320., 720.), Pt::new(x, 720.)];
+        let mut m = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
+        m.extras.text = Some(markup_model::TextBox::markdown(&format!("![[#frame={name}]]")));
+        doc.session.apply(Command::AddMeasure(Box::new(m)));
+    }
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    // A missing-source label comes from the same slot pass as a GPU view,
+    // so a headless frame can verify the overview didn't omit that pass.
+    for (zoom, paired) in [(0.25,false), (0.20,false), (0.10,false), (0.10,true), (0.10,false)] {
+        v.app.zoom = zoom;
+        v.app.set_side_by_side(paired);
+        v.app.rest_view = true;
+        for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+        let output = v.frame(Modifiers::NONE, []);
+        assert_eq!(v.app.sheet_mode(), zoom <= 0.20);
+        let visible = |name: &str| output.shapes.iter().any(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == format!("Missing frame: {name}") => shape.clip_rect.contains(t.pos + t.galley.size()*0.5),
+            _ => false,
+        });
+        assert!(visible("Inside"), "paper at {zoom}, paired={paired}");
+        assert_eq!(visible("Outside"), !paired, "scratchpad at {zoom}, paired={paired}");
+    }
+}
+
+#[test]
+fn authoring_and_signatures_are_in_tools_not_file() {
+    for (menu, sentinel) in [("File", "Import Markdown…"), ("Tools", "Kinetic Compare…")] {
+        let (app, ctx) = app_with_a_document();
+        let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+        for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+        let pos = v.frame(Modifiers::NONE, []).shapes.iter().find_map(|shape| match &shape.shape {
+            Shape::Text(t) if t.galley.text() == menu && t.pos.y < 24. => Some(t.pos + t.galley.size() * 0.5),
+            _ => None,
+        }).expect("menu bar label");
+        v.click(pos, PointerButton::Primary, Modifiers::NONE);
+        for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+        let output = v.frame(Modifiers::NONE, []);
+        let visible = |label: &str| output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == label));
+        assert!(visible(sentinel), "{menu} did not open");
+        for label in ["Drawing frames…", "Document automation…", &super::palette::Action::Signatures.label()] {
+            assert_eq!(visible(label), menu == "Tools", "{menu} → {label}");
+        }
+    }
+}
+
+#[test]
+fn rectangle_context_menu_opens_drawing_frame_definition() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 1.;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } });
+    let pts = vec![Pt::new(100., 450.), Pt::new(300.,450.), Pt::new(300.,650.), Pt::new(100.,650.)];
+    let m = Markup::new(0, MarkupKind::Box, Geometry::Polygon { pts, holes: vec![] });
+    let id = m.id;
+    doc.session.apply(Command::AddMeasure(Box::new(m)));
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+    v.menu_action(v.at(Pt::new(200.,650.)), "Define or place drawing frame…");
+    assert!(v.app.frames.dialog.is_some());
+    assert_eq!(v.app.picked_rows(), [RowId::Measure(id)]);
+}
+
+#[test]
+fn scratchpad_accepts_gap_and_bottom_gestures_and_keeps_crossing_art_selectable() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 0.30;
+    app.rest_view = true;
+    app.doc.as_mut().unwrap().geometry.fill(Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } }));
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..4 { v.frame(Modifiers::NONE, []); }
+    let first = v.app.page_rects[&0];
+    let second = v.app.page_rects[&1];
+    let last = v.app.page_rects[&2];
+    let gap = egui::pos2(first.left()-180., (first.bottom()+second.top())*0.5);
+    let below = last.left_bottom() + vec2(-180., 22.);
+    let across = first.left_bottom() - vec2(320., 60.);
+    for (start, page) in [(gap,0), (below,2), (across,0)] {
+        let end = start + vec2(90., 120.);
+        assert!(v.app.viewer_rect.contains(end), "{end:?} in {:?}", v.app.viewer_rect);
+        v.app.take_up_drawing(crate::domain::MarkupKind::Rectangle);
+        v.drag(start, end);
+        v.app.take_up_select();
+        v.app.pick(&[]);
+        v.frame(Modifiers::NONE, []);
+        let m = v.session().measures().iter().find(|(m, _)| m.page == page && m.geometry.bounds().is_some_and(|b| {
+            let p = v.app.screen_point(page as usize, (b.min.x as f32, b.min.y as f32)).unwrap();
+            p.distance(start + vec2(0.,120.)) < 2.
+        })).expect("the full rectangle must survive the gap").0;
+        let id = m.id;
+        let edge = end - vec2(45., 0.);
+        v.click(edge, PointerButton::Primary, Modifiers::NONE);
+        assert_eq!(v.app.picked_rows(), [RowId::Measure(id)], "click on far edge of {start:?}");
+        let before = v.session().measures().get(id).unwrap().geometry.clone();
+        v.drag(edge - vec2(22.,0.), edge + vec2(-12.,20.));
+        assert_ne!(v.session().measures().get(id).unwrap().geometry, before);
+        v.app.undo(false);
+        assert_eq!(v.session().measures().get(id).unwrap().geometry, before);
+    }
+}
+
+#[test]
+fn scratchpad_below_the_last_sheet_can_pan_past_the_document() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 0.30;
+    app.rest_view = true;
+    app.doc.as_mut().unwrap().geometry.fill(Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } }));
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..4 { v.frame(Modifiers::NONE, []); }
+    let before = v.app.page_rects[&2];
+    let centre = v.app.viewer_rect.center();
+    for _ in 0..5 {
+        let from = centre + vec2(0., 200.);
+        let to = centre - vec2(0., 200.);
+        v.frame(Modifiers::NONE, [Event::PointerMoved(from)]);
+        v.button(from, PointerButton::Middle, true, Modifiers::NONE);
+        v.frame(Modifiers::NONE, [Event::PointerMoved(to)]);
+        v.button(to, PointerButton::Middle, false, Modifiers::NONE);
+    }
+    let after = v.app.page_rects[&2];
+    assert!((before.bottom() - after.bottom() - 2000.).abs() < 2., "{before:?} → {after:?}");
+    v.app.take_up_drawing(crate::domain::MarkupKind::Rectangle);
+    v.drag(centre, centre + vec2(120., 80.));
+    v.app.take_up_select();
+    let id = v.session().measures().iter().find(|(m, _)| m.page == 2).unwrap().0.id;
+    v.app.pick(&[]);
+    v.click(centre + vec2(60., 80.), PointerButton::Primary, Modifiers::NONE);
+    assert_eq!(v.app.picked_rows(), [RowId::Measure(id)]);
+}
+
+#[test]
+fn scratchpad_group_crosses_paper_edge_and_undo_restores_both_members() {
+    let (mut app, ctx) = app_with_a_document();
+    app.zoom_mode = ZoomMode::Custom;
+    app.zoom = 0.75;
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } });
+    let centres = [Pt::new(-120., 680.), Pt::new(140., 540.)];
+    let ids = centres.map(|p| {
+        let m = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(p.x-50.,p.y), b: Pt::new(p.x+50.,p.y) });
+        let id = m.id;
+        doc.session.apply(Command::AddMeasure(Box::new(m)));
+        id
+    });
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..4 { v.frame(Modifiers::NONE, []); }
+    let outside = v.at(centres[0]);
+    assert!(!v.app.page_rects[&0].contains(outside));
+    v.click(outside, PointerButton::Primary, Modifiers::NONE);
+    v.click(v.at(centres[1]), PointerButton::Primary, CTRL);
+    assert_eq!(v.app.picked_rows(), ids.map(RowId::Measure));
+    v.menu_action(outside, "Group");
+    v.drag(outside, v.at(Pt::new(80.,680.)));
+    let verify = |v: &Viewer, dx: f64| {
+        for (id, p) in ids.into_iter().zip(centres) {
+            let m = v.session().measures().get(id).unwrap();
+            assert!(m.group_id.is_some());
+            let b = m.geometry.bounds().unwrap();
+            assert!((b.min.x + 50. - p.x - dx).abs() < 0.1, "{b:?}");
+        }
+    };
+    verify(&v, 200.);
+    v.app.undo(false);
+    verify(&v, 0.);
 }
 
 #[test]

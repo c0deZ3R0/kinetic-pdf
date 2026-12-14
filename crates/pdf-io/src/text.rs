@@ -45,7 +45,8 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
     let frame = Frame::of(corners).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
     let resolved = markup_model::automation::resolve(m, words, m.page as usize, pages);
     let display = resolved.as_ref().unwrap_or(words);
-    let drawn = drawing(display, m, &frame);
+    let mut drawings = Dictionary::new();
+    let drawn = drawing(display, m, &frame, update, &mut drawings)?;
 
     // Each face's font, as the appearance names it.
     let mut fonts = Dictionary::new();
@@ -54,6 +55,7 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
         fonts.set(format!("F{at}"), font);
     }
     let mut resources = dictionary! { "ExtGState" => drawn.states.clone() };
+    if !drawings.is_empty() { resources.set("XObject", drawings); }
     if !fonts.is_empty() {
         resources.set("Font", fonts);
     }
@@ -175,7 +177,7 @@ struct Drawn {
 }
 
 /// The appearance of box `words`, styled as `m`, in the box's own space.
-fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
+fn drawing(words: &TextBox, m: &Markup, frame: &Frame, update: &mut IncrementalDocument, drawings: &mut Dictionary) -> Result<Drawn, Error> {
     let (w, h) = (frame.width, frame.height);
     let style = &m.style;
     let mut ops = String::new();
@@ -196,14 +198,36 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
     // Readers which extract annotations as well as page content must not
     // report this text twice. Only the selectable page layer owns the words.
     if words.markdown { ops.push_str("/Span << /ActualText () >> BDC\n"); }
+    for (index, slot) in laid.drawings.iter().enumerate() {
+        if let Some(art) = m.extras.embedded_frames.as_ref().and_then(|arts| arts.get(&slot.name)) {
+            let [x, y, scale] = slot.fit(art.size);
+            let placement = [scale, 0., 0., scale, pad + x, h - pad - y - f64::from(laid.top)];
+            let form = crate::write::drawing_form(update, art, placement)?;
+            drawings.set(format!("View{index}"), Object::Reference(form));
+            let _ = writeln!(ops, "q /View{index} Do Q");
+        } else {
+            let bottom = h - pad - f64::from(laid.top + slot.top + slot.height);
+            let _ = writeln!(ops, "q 0.8 0.2 0.1 RG 1 w {} {} {} {} re S Q", n(pad), n(bottom), n(slot.width.into()), n(slot.height.into()));
+        }
+    }
     let faces = write_lines(&mut ops, &laid, pad, h - pad, search.as_mut());
     if words.markdown { ops.push_str("EMC\n"); }
     ops.push_str("Q\n");
-    finish_drawing(words, m, frame, ops, faces, states, search)
+    Ok(finish_drawing(words, m, frame, ops, faces, states, search))
 }
 
 /// Both paths consume the measured glyphs, never a second line-breaking pass.
 fn write_lines(ops: &mut String, laid: &text_layout::Laid, left: f64, top: f64, mut search: Option<&mut String>) -> Vec<Used> {
+    if !laid.cells.is_empty() {
+        ops.push_str("q 0.5 w 0.608 0.667 0.745 RG 0.898 0.929 0.969 rg\n");
+        for cell in &laid.cells {
+            let x = left + f64::from(cell.left);
+            let y = top - f64::from(laid.top + cell.top + cell.height);
+            let paint = if cell.row == 0 { "B" } else { "S" };
+            ops.push_str(&format!("{} {} {} {} re {paint}\n", n(x), n(y), n(cell.width.into()), n(cell.height.into())));
+        }
+        ops.push_str("Q\n");
+    }
     let mut faces: Vec<Used> = Vec::new();
     for line in &laid.lines {
         for word in &line.words {

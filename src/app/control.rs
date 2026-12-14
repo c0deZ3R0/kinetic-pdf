@@ -433,6 +433,7 @@ impl App {
                         None
                     }
                 };
+                if !self.frames_ready() { return Err(Error::new(ErrorCode::Busy, "Wait for drawing_frames ready before saving")); }
                 self.control.operation_slot()?;
                 self.save_to_checked(target, overwrite);
                 if self.lifecycle.status() == Status::Saving {

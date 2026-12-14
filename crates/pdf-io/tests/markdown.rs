@@ -7,6 +7,40 @@ use pdf_content::lopdf::Document;
 use pdf_io::markdown::Page;
 
 #[test]
+fn scratchpad_source_survives_without_page_growth_print_flag_or_owned_search() {
+    use markup_model::{Geometry, Markup, MarkupKind, Pt, ScaleStore, TextBox};
+    let original = Page::new("Visible text", [400., 600.], 30.).unwrap();
+    let pts = vec![Pt::new(-200., 100.), Pt::new(-40.,100.), Pt::new(-40.,200.), Pt::new(-200.,200.)];
+    let mut note = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
+    note.extras.text = Some(TextBox::markdown("Working note"));
+    let changes = pdf_io::write::Changes { markups: &[&note], viewport_pages: &[], removed: &[], layers: None };
+    let saved = pdf_io::append(original.bytes().to_vec(), &ScaleStore::default(), &changes, 1).unwrap();
+    let doc = Document::load_mem(&saved).unwrap();
+    let page = doc.get_pages()[&1];
+    let dict = doc.get_dictionary(page).unwrap();
+    assert_eq!(pdf_io::values::numbers(&doc, dict.get(b"MediaBox").unwrap()).unwrap(), vec![0.,0.,400.,600.]);
+    let annotations = doc.get_page_annotations(page).unwrap();
+    assert_eq!(annotations.len(), 1);
+    assert_eq!(annotations[0].get(b"F").unwrap().as_i64().unwrap(), 2);
+    assert_eq!(doc.get_page_contents(page).len(), 1);
+    let read = pdf_io::read(&doc);
+    assert_eq!(read.markups[0].extras.text.as_ref().unwrap().text(), "Working note");
+    assert_eq!(read.markups[0].geometry, note.geometry);
+}
+
+#[test]
+fn tables_emit_selectable_cells_and_native_grid_paths() {
+    let page = Page::new("| Task | Hours |\n| --- | ---: |\n| Survey | 142 |\n| Inspect | 236 |", [420., 360.], 24.).unwrap();
+    let doc = Document::load_mem(page.bytes()).unwrap();
+    let text = doc.extract_text(&[1]).unwrap();
+    for token in ["Task", "Hours", "Survey", "142", "Inspect", "236"] { assert_eq!(text.matches(token).count(), 1, "{text:?}"); }
+    let bytes = doc.get_page_content(doc.get_pages()[&1]);
+    let content = String::from_utf8_lossy(&bytes);
+    assert_eq!(content.matches(" re B").count(), 2);
+    assert_eq!(content.matches(" re S").count(), 4);
+}
+
+#[test]
 fn native_text_survives_revisions_once_and_retains_exact_source() {
     let page = Page::new("# Original\n\nUnchanged", [595., 842.], 48.).unwrap();
     let source = "# Revised\r\n\r\n**Unchanged** (café)\r\n";

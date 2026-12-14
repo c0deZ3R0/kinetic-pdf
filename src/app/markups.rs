@@ -101,7 +101,7 @@ fn paint_inside(painter: &egui::Painter, rings: &[Vec<Pos2>], m: &Markup, per_po
 
 /// Draws a markup on the page drawn at `page`, `per_point` screen points to a
 /// PDF point, the way its appearance in the file draws it.
-fn paint_shape(painter: &egui::Painter, page: Rect, g: &PageGeometry, per_point: f32, m: &Markup) {
+pub(super) fn paint_shape(painter: &egui::Painter, page: Rect, g: &PageGeometry, per_point: f32, m: &Markup) {
     let at = |[x, y]: [f32; 2]| {
         let (fx, fy) = g.to_view(x, y);
         pos2(page.min.x + fx * page.width(), page.min.y + fy * page.height())
@@ -134,9 +134,9 @@ fn paint_shape(painter: &egui::Painter, page: Rect, g: &PageGeometry, per_point:
 }
 
 /// Draws what of `page`'s markups its own drawing doesn't show: new ones,
-/// ones just saved until the page is drawn again, the one being drawn, and
-/// saved ones removed, crossed out. Those picked out are outlined.
-pub(super) fn paint_markups(painter: &egui::Painter, doc: &Doc, page: usize, rect: Rect, g: &PageGeometry, picked: &[u64], drag: Option<&Drag>) {
+/// ones just saved until the page is drawn again, and saved ones removed,
+/// crossed out. The active draft is painted separately across sheet bands.
+pub(super) fn paint_markups(painter: &egui::Painter, doc: &Doc, page: usize, rect: Rect, g: &PageGeometry, picked: &[u64]) {
     let per_point = rect.width() / doc.sizes[page].x;
     let redrawing = doc.render.redraw.contains(&page);
     for e in doc.session.markups().iter().filter(|e| e.markup.page == page) {
@@ -154,11 +154,6 @@ pub(super) fn paint_markups(painter: &egui::Painter, doc: &Doc, page: usize, rec
         painter.rect_stroke(area, CornerRadius::same(2), stroke, StrokeKind::Outside);
         painter.line_segment([area.left_top(), area.right_bottom()], stroke);
         painter.line_segment([area.right_top(), area.left_bottom()], stroke);
-    }
-    if let Some(Drag::Markup { markup: m, .. }) = drag {
-        if m.page == page {
-            paint_shape(painter, rect, g, per_point, m);
-        }
     }
 }
 

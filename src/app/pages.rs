@@ -10,8 +10,8 @@ use super::gpu::{self, annotations_drawn};
 use super::picked::SelectHit;
 use super::*;
 
-/// Scroll physics uses last frame's bounds. An anchored zoom can move the view
-/// beyond the old bottom even though it is inside the newly enlarged document.
+/// Scroll physics uses last frame's bounds. A zoom or middle-drag can move
+/// beyond the old bottom while staying inside the newly enlarged canvas.
 fn with_zoom_scroll<R>(ui: &mut Ui, anchored: bool, show: impl FnOnce(&mut Ui) -> R) -> R {
     if !anchored { return show(ui); }
     let previous = ui.spacing().scroll.kinetic;
@@ -354,12 +354,12 @@ impl App {
         let Some(doc) = self.doc.as_ref() else { return };
         // The expanded canvas always has both scroll bars, so its usable view
         // is smaller than the panel by one bar in each direction.
-        let layout = self.layout_for_view(doc, scroll_view);
-        let content = vec2(content_width(scroll_view.x, layout.widest), layout.height);
+        let mut layout = self.layout_for_view(doc, scroll_view);
+        let mut content = vec2(content_width(scroll_view.x, layout.widest), layout.height);
 
         if std::mem::take(&mut self.rest_view) {
             self.scroll_x = Some(resting_scroll_x(scroll_view.x, layout.widest));
-            self.scroll_y = Some(overscroll(scroll_view).y);
+            self.scroll_y = Some(overscroll(scroll_view).y + if self.side_by_side { 0. } else { self.canvas_extra.y });
         }
 
         // Put the spot held during a zoom change back where it was on screen.
@@ -400,6 +400,32 @@ impl App {
             self.scroll_y = Some(self.scroll_y.unwrap_or(self.scroll_offset.y) - moved.y);
         }
 
+        // Only extend when approaching an edge. Keep an equal shift in the
+        // scroll offset so no paper moves when the available canvas grows.
+        if !self.side_by_side {
+            let x = self.scroll_x.unwrap_or(self.scroll_offset.x);
+            let y = self.scroll_y.unwrap_or(self.scroll_offset.y);
+            // Middle-drag can continue below the last page. Ordinary wheel
+            // scrolling still has a stable end, including on short documents.
+            content.y += self.canvas.bottom;
+            let remaining = content.y - scroll_view.y - y;
+            if (self.panning || anchored) && remaining < 32. {
+                let extra = scroll_view.y.max(256.) - remaining;
+                self.canvas.bottom += extra;
+                content.y += extra;
+            }
+            let edge = x.min(content.x - scroll_view.x - x);
+            let dx = if edge < 32. { scroll_view.x.max(256.) - edge } else { 0. };
+            let dy = if y < 32. { scroll_view.y.max(256.) - y } else { 0. };
+            if dx > 0. || dy > 0. {
+                self.canvas_extra += vec2(dx, dy);
+                layout.extend_canvas(vec2(dx, dy));
+                content += vec2(2. * dx, dy);
+                if dx > 0. { self.scroll_x = Some(x + dx); }
+                if dy > 0. { self.scroll_y = Some(y + dy); }
+            }
+        }
+
         let mut area = egui::ScrollArea::both().id_salt("pages").auto_shrink(false)
             .wheel_scroll_multiplier(Vec2::splat(self.scroll_speed))
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible).content_margin(0.0);
@@ -409,7 +435,7 @@ impl App {
         if let Some(y) = self.scroll_y.take() {
             area = area.vertical_scroll_offset(y.max(0.0));
         }
-        let output = with_zoom_scroll(ui, anchored, |ui| area.show_viewport(ui, |ui, viewport| {
+        let output = with_zoom_scroll(ui, anchored || self.panning, |ui| area.show_viewport(ui, |ui, viewport| {
             ui.set_min_width(content.x);
             ui.set_height(content.y);
             if self.sheet_mode() {
@@ -552,6 +578,7 @@ impl App {
             Some(Drag::Calibrate { sheet, from, to, .. }) => Some((sheet, from, to)),
             _ => None,
         };
+        let selecting = self.selecting();
         let highlighting = self.highlighting();
         let shrink_wide = self.shrink_wide;
         let mut drag_start = None;
@@ -1163,6 +1190,17 @@ impl App {
         if changing {
             budget = budget.until(self.pacer.drawing_deadline());
         }
+        self.canvas.prepare(doc, layout, origin, content_w, screen_view, self.side_by_side);
+        for (sheet, rect, clip) in self.canvas.regions() {
+            self.page_rects.insert(sheet, rect);
+            let mut layers = scratchpad::Layers { fonts: &mut self.text_fonts, gpu: self.gpu.as_ref(), drawings: &mut self.clipping.drawings, now, view: screen_view, settling };
+            layers.paint(&painter.with_clip_rect(clip), doc, sheet, rect, &painting);
+            if !(first..=last).contains(&sheet) {
+                if let (Some(g), Some(s)) = (doc.sheet_geometry(sheet), selection.as_ref().filter(|s| Some(s.page) == doc.sheet_page(sheet))) {
+                    reshape::paint_selection(&painter.with_clip_rect(clip), s, rect, &g, ctx.pointer_hover_pos());
+                }
+            }
+        }
         for sheet in first..=last {
             let scale = layout.scales[sheet];
             let size = sizes[sheet] * scale;
@@ -1171,6 +1209,8 @@ impl App {
             // screen is asking where the user pointed, which is a place in the
             // column, not a place in the file.
             self.page_rects.insert(sheet, rect);
+            let workspace = layout::workspace(rect, screen_view, sheet, n, self.side_by_side);
+            let preview_area = if self.side_by_side { rect } else { screen_view };
             let turns = doc.sheet_turns(sheet);
             let geometry = doc.sheet_geometry(sheet);
 
@@ -1321,27 +1361,41 @@ impl App {
             // older tools sit above clips, which are pictures laid on the page,
             // and below everything else.
             if let Some(g) = geometry {
+                let band = painter.with_clip_rect(workspace);
+                let preview_painter = if self.side_by_side { &band } else { painter };
+                let painter = &band;
                 let mut drawings_done = false;
                 for (pass, items) in measure::stack_runs(doc, page) {
                     if pass != measure::Pass::Clips && !std::mem::replace(&mut drawings_done, true) {
-                        paint_markups(painter, doc, page, rect, &g, &picked_uids, self.drag.as_ref());
+                        paint_markups(painter, doc, page, rect, &g, &picked_uids);
                     }
                     match pass {
-                        measure::Pass::Clips => clip::paint_clips_with_draft(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet))),
+                        measure::Pass::Clips => clip::paint_clips(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet)), doc.session.frame_art.as_deref()),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
-                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, (sheet, doc.arrange.sheets().len()), individual, &picked_measures, self.text_editing.as_ref(), &items, settling),
+                        measure::Pass::Text => {
+                            text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, (sheet, doc.arrange.sheets().len()), individual, &picked_measures, self.text_editing.as_ref(), &items, settling);
+                            self.text_fonts.paint_embeds(painter, rect, &g, &items, doc.session.frame_art.as_deref(), self.gpu.as_ref(), &mut self.clipping.drawings, now);
+                        }
                     }
                 }
                 if !drawings_done {
-                    paint_markups(painter, doc, page, rect, &g, &picked_uids, self.drag.as_ref());
+                    paint_markups(painter, doc, page, rect, &g, &picked_uids);
                 }
-                paint_placing(painter, doc, page, rect, &g, &painting);
+                if let Some(Drag::Markup { markup, sheet: owner }) = &self.drag {
+                    if *owner == sheet { markups::paint_shape(preview_painter, rect, &g, scale, markup); }
+                }
+                paint_placing(preview_painter, doc, page, rect, &g, &painting);
             }
             if let Some(g) = geometry {
                 pins::paint(painter, doc, page, rect, &g, self.pins.selected.as_deref());
             }
             if let (Some(g), Some(selection)) = (geometry, selection.as_ref().filter(|s| s.page == page)) {
-                reshape::paint_selection(painter, selection, rect, &g, ctx.pointer_hover_pos());
+                let clipped;
+                let handles = if self.side_by_side {
+                    clipped = painter.with_clip_rect(rect);
+                    &clipped
+                } else { painter };
+                reshape::paint_selection(handles, selection, rect, &g, ctx.pointer_hover_pos());
             }
             if let (Some(g), Some(draft)) = (geometry, crop) {
                 draft.paint(painter, sheet, rect, &g);
@@ -1363,7 +1417,7 @@ impl App {
                 if self.drag.is_none() && self.text_tool == Some(true) {
                     if let Some((tip_sheet, tip)) = self.callout_placing {
                         if tip_sheet == sheet {
-                            if let Some(pointer) = ui.ctx().pointer_hover_pos().filter(|p| rect.contains(*p)) {
+                            if let Some(pointer) = ui.ctx().pointer_hover_pos().filter(|p| preview_area.contains(*p)) {
                                 let end = g.from_view((pointer.x - rect.left()) / rect.width(), (pointer.y - rect.top()) / rect.height());
                                 text::paint_text_drag(painter, rect, &g, tip, end, true);
                             }
@@ -1428,9 +1482,21 @@ impl App {
                     page, sheet, rect, geometry, !signature_paused && !doc.session.is_signature_read_only(), &signature_caption);
             }
             if !busy && !signature_placing && !signature_modal && !signature_signing {
-                let response = ui.interact(rect, Id::new(("page", sheet)), Sense::click_and_drag());
+                // The page itself remains the coordinate reference. Document content
+                // tools still operate only on real paper, not on working notes.
+                let area = if highlighting || self.pins.placing || self.clipping.tool.is_some() { rect } else { workspace };
+                let response = ui.interact(area, Id::new(("page", sheet)), Sense::click_and_drag());
                 let hovered = response.hover_pos().zip(geometry).map(|(pos, g)| (pos, g, to_pdf(rect, &g, pos)));
-                let hit = hovered.filter(|_| crop.is_none()).and_then(|(_, _, point)| picked::select_hit(doc, page, rect, point, sizes[sheet].x / rect.width(), selection.as_ref()));
+                let local = hovered.filter(|_| crop.is_none()).and_then(|(_, _, point)| picked::select_hit(doc, page, rect, point, sizes[sheet].x / rect.width(), selection.as_ref()));
+                // A gesture belongs to the artwork under the press, even when
+                // its owner is above or below the current input band.
+                let crossing = |pos| {
+                    if !selecting || crop.is_some() || rect.contains(pos) { return None; }
+                    self.canvas.hit(doc, pos, selection.as_ref())
+                };
+                let spill = hovered.filter(|_| local.is_none()).and_then(|(pos, ..)| crossing(pos));
+                let hit = local.or(spill.map(|(_, h)| h));
+                let owner = spill.map_or(sheet, |(s, _)| s);
                 if let Some((pos, g, (px, py))) = hovered {
                     let over_highlight =
                         doc.session.highlights().iter().any(|e| e.hl.page == page && e.hl.quads.iter().any(|q| q.contains(px, py)));
@@ -1481,10 +1547,15 @@ impl App {
                 // Only the left button selects text or opens a highlight; the
                 // middle button is for moving the document.
                 if response.drag_started_by(egui::PointerButton::Primary) {
-                    drag_start = ctx.input(|i| i.pointer.press_origin()).map(|pos| (sheet, pos));
+                    drag_start = ctx.input(|i| i.pointer.press_origin()).map(|pos| {
+                        let source = crossing(pos).filter(|_| geometry.is_some_and(|g| {
+                            picked::select_hit(doc, page, rect, to_pdf(rect, &g, pos), 1. / scale, selection.as_ref()).is_none()
+                        }));
+                        (source.map_or(sheet, |(s, _)| s), pos)
+                    });
                 }
                 if response.clicked_by(egui::PointerButton::Primary) {
-                    clicked = response.interact_pointer_pos().map(|pos| (sheet, pos));
+                    clicked = response.interact_pointer_pos().map(|pos| (owner, pos));
                 }
                 // A measurement's point lands where the button goes down, not
                 // where it comes up: a click that slips a pixel is a drag as
@@ -1499,9 +1570,9 @@ impl App {
                 // measuring stopped working as the view was pulled back.
                 if ctx.input(|i| i.pointer.primary_pressed()) {
                     if let Some(pos) = response.interact_pointer_pos() {
-                        pressed = Some((sheet, pos));
+                        pressed = Some((owner, pos));
                         // Pressing a sheet is how you say which page you mean.
-                        if crop.is_none() { self.picked_page = Some(sheet); }
+                        if crop.is_none() { self.picked_page = Some(owner); }
                     }
                 }
                 // Use the same hit as hover and drag, including the group
@@ -1550,7 +1621,7 @@ impl App {
                     double_clicked = true;
                 }
                 if crop.is_none() && !self.clipping.crop_capture {
-                    context_menus.push((response, target, sheet));
+                    context_menus.push((response, target, owner));
                 }
             }
 
@@ -1675,11 +1746,35 @@ impl App {
                 self.text_closed = self.text_tool.is_some();
             }
         }
+        // Keep a multi-click drawing on its starting sheet while crossing
+        // the gray canvas. A click on actual paper still addresses that paper.
+        if !self.side_by_side {
+            let owner = self.callout_placing.map(|(s, _)| s).or_else(|| {
+                let placing = self.placing.as_ref()?;
+                self.doc.as_ref()?.first_sheet_showing(placing.page)
+            });
+            if let Some(owner) = owner.filter(|s| self.page_rects.contains_key(s)) {
+                for (sheet, pos) in [&mut pressed, &mut drag_start, &mut clicked].into_iter().flatten() {
+                    if !self.page_rects[sheet].contains(*pos) { *sheet = owner; }
+                }
+            }
+        }
+        // Handles may lie outside the shape itself on another input band.
+        if selecting && selection.is_some() {
+            for (owner, _, clip) in self.canvas.regions() {
+                for (sheet, pos) in [&mut pressed, &mut drag_start, &mut clicked].into_iter().flatten() {
+                    if clip.contains(*pos) && self.handle_at(owner, *pos).is_some() { *sheet = owner; }
+                }
+            }
+        }
         // Over a handle of the frame, the pointer says what it does.
         if self.drag.is_none() {
             if let Some(pos) = ctx.pointer_hover_pos() {
-                let near: Vec<usize> = self.page_rects.iter().filter(|(_, r)| r.expand(40.0).contains(pos)).map(|(s, _)| *s).collect();
-                if near.into_iter().any(|sheet| self.handle_cursor(&ctx, sheet, pos)) && self.selection().is_some_and(|s| s.turning) {
+                let on_handle = selection.as_ref().is_some_and(|selection| self.page_rects.iter().any(|(&sheet, rect)| {
+                    (!self.side_by_side || rect.contains(pos)) && self.doc.as_ref().and_then(|d| d.sheet_page(sheet)) == Some(selection.page)
+                        && self.handle_cursor(&ctx, sheet, pos)
+                }));
+                if on_handle && selection.as_ref().is_some_and(|s| s.turning) {
                     reshape::paint_turn_pointer(&ctx, pos);
                 }
             }

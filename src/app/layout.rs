@@ -1,4 +1,7 @@
-//! Laying the pages out, zooming, and moving the view to a page or a match.
+//! Lay out sheets and expandable side space, preserving zoom anchors and navigation.
+//!
+//! PATH: src/app/layout.rs
+//! CONSUMED BY: app viewer, sheet navigation and workspace layout controls.
 
 use super::*;
 
@@ -54,7 +57,29 @@ pub(super) fn page_layout(sizes: &[Vec2], usual: Vec2, zoom: f32, shrink_wide: b
     PageLayout { lefts, columns: 1, tops, scales, widest, height: y - PAGE_GAP + BOTTOM_PAD }
 }
 
+/// Non-overlapping input bands. A gap belongs to the preceding sheet, and
+/// the outer sheets own the canvas beyond the document. Artwork may cross bands.
+pub(super) fn workspace(paper: Rect, view: Rect, sheet: usize, count: usize, paired: bool) -> Rect {
+    if paired { return paper; }
+    Rect::from_min_max(
+        pos2(paper.left().min(view.left()), if sheet == 0 { paper.top().min(view.top()) } else { paper.top() }),
+        pos2(paper.right().max(view.right()), if sheet + 1 == count { paper.bottom().max(view.bottom()) } else { paper.bottom() + PAGE_GAP }),
+    )
+}
+
 impl PageLayout {
+    /// Grow the scroll range, not the PDF surfaces. Translate every sheet by
+    /// the same amount so the normal page spacing remains unchanged.
+    pub(super) fn extend_canvas(&mut self, extra: Vec2) {
+        if extra == Vec2::ZERO { return; }
+        for (x, y) in self.lefts.iter_mut().zip(&mut self.tops) {
+            *x += extra.x;
+            *y += extra.y;
+        }
+        self.widest += 2. * extra.x;
+        self.height += extra.y;
+    }
+
     pub(super) fn x(&self, canvas: f32, sheet: usize) -> f32 {
         page_x(canvas, self.widest) + self.lefts[sheet]
     }
@@ -122,6 +147,25 @@ pub(super) fn zoom_axis(cursor: f32, min: f32, max: f32) -> (f32, f32) {
 #[cfg(test)]
 mod zoom_tests {
     use super::*;
+
+    #[test]
+    fn scratchpad_growth_keeps_page_gaps_and_paired_view_only_exposes_paper() {
+        let sizes = [vec2(420., 600.), vec2(700., 300.)];
+        let mut layout = page_layout(&sizes, sizes[0], 1., false);
+        let height = layout.height;
+        layout.extend_canvas(vec2(8000., 5000.));
+        assert_eq!(layout.height, height + 5000.);
+        assert_eq!(layout.tops[1] - layout.tops[0] - sizes[0].y, PAGE_GAP);
+        let view = Rect::from_min_max(pos2(-8000., -5000.), pos2(10000., 3000.));
+        let page = Rect::from_min_size(Pos2::ZERO, sizes[0]);
+        assert_eq!(workspace(page, view, 0, 2, true), page);
+        let first = workspace(page, view, 0, 2, false);
+        let second = workspace(page.translate(vec2(0., 600. + PAGE_GAP)), view, 1, 2, false);
+        assert!(first.contains(pos2(-7000., -4000.)));
+        assert_eq!(first.bottom(), second.top());
+        assert!(first.contains(pos2(20., 601.)));
+        assert!(second.contains(pos2(20., 2999.)));
+    }
 
     #[test]
     fn paired_sheets_share_rows_without_overlapping_and_keep_an_odd_last_sheet() {
@@ -268,6 +312,27 @@ impl App {
         });
     }
 
+    /// Use the same area for placement, snapping and previews. Conversion to
+    /// PDF coordinates always uses the actual paper rectangle.
+    pub(super) fn drawing_area(&self, sheet: usize) -> Option<Rect> {
+        let rect = *self.page_rects.get(&sheet)?;
+        Some(workspace(rect, self.viewer_rect, sheet, self.doc.as_ref()?.arrange.sheets().len(), self.side_by_side))
+    }
+
+    pub(super) fn set_side_by_side(&mut self, paired: bool) {
+        if self.side_by_side == paired { return; }
+        self.hold_still(None);
+        if paired {
+            self.finish_text_edit();
+            self.pick(&[]);
+            if let Some(anchor) = &mut self.zoom_anchor {
+                anchor.fx = anchor.fx.clamp(0., 1.);
+                anchor.fy = anchor.fy.clamp(0., 1.);
+            }
+        }
+        self.side_by_side = paired;
+    }
+
     pub(super) fn set_shrink_wide(&mut self, shrink: bool) {
         if shrink != self.shrink_wide {
             self.hold_still(None);
@@ -315,6 +380,7 @@ impl App {
         if self.side_by_side {
             layout.pair(&sizes);
         }
+        if !self.side_by_side { layout.extend_canvas(self.canvas_extra); }
         let margin = overscroll(view).y;
         for top in &mut layout.tops {
             *top += margin;

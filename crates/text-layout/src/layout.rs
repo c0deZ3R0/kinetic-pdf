@@ -19,6 +19,34 @@ use markup_model::{HAlign, TextBox, VAlign};
 
 use crate::fonts::{Catalogue, Face};
 
+/// Fixed-aspect reservation for a local drawing. The native art fits within it.
+#[derive(Clone, Debug)]
+pub struct Drawing {
+    pub name: String,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Drawing {
+    pub fn fit(&self, size: [f64; 2]) -> [f64; 3] {
+        let scale = (f64::from(self.width) / size[0]).min(f64::from(self.height) / size[1]);
+        let x = (f64::from(self.width) - size[0] * scale) / 2.;
+        let y = f64::from(self.top) + (f64::from(self.height) + size[1] * scale) / 2.;
+        [x, y, scale]
+    }
+}
+
+/// One native table cell fragment in points from the padded top left.
+#[derive(Clone, Debug)]
+pub struct Cell {
+    pub row: usize,
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
 /// Text set in a box.
 #[derive(Clone)]
 pub struct Laid {
@@ -27,6 +55,8 @@ pub struct Laid {
     /// Unplaced source after the last available frame (including a forced sheet break).
     pub overflow: bool,
     pub lines: Vec<Line>,
+    pub cells: Vec<Cell>,
+    pub drawings: Vec<Drawing>,
     /// Logical lines including empty paragraphs, which have no drawable words.
     pub line_count: usize,
     /// Vertical alignment offset inside the padding.
@@ -76,6 +106,7 @@ pub struct Word {
 }
 
 /// A piece of a paragraph before it's put on a line.
+#[derive(Clone)]
 struct Piece {
     ink: u32,
     face: Arc<Face>,
@@ -107,7 +138,7 @@ pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Lai
     if text.markdown {
         if let Some(fragment) = crate::markdown::linked(text) { return (*fragment).clone(); }
         let parsed = crate::markdown::parse(&text.text());
-        if parsed.has_page_break() {
+        if parsed.needs_pagination() {
             let theme = text.markdown_theme.as_ref().and_then(|s| crate::markdown::Theme::compile(&s.css).ok()).unwrap_or_default();
             return parsed.single_frame(width, height, fonts, &theme);
         }
@@ -165,6 +196,7 @@ const LEAST: f32 = 0.02;
 const MOST: f32 = 256.0;
 
 /// A paragraph measured, at the sizes set.
+#[derive(Clone)]
 struct Prepared {
     pieces: Vec<Piece>,
     align: HAlign,
@@ -485,7 +517,7 @@ fn set(paragraphs: Vec<Prepared>, width: f32, scale: f32) -> Laid {
         top += paragraph.after * scale;
     }
     let line_count = lines.len() + empty_lines;
-    Laid { scale, lines, height: top, line_count, top: 0.0, overflow: false }
+    Laid { scale, lines, cells: Vec::new(), drawings: Vec::new(), height: top, line_count, top: 0.0, overflow: false }
 }
 
 #[cfg(test)]

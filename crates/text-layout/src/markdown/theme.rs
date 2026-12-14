@@ -64,6 +64,8 @@ pub struct Theme {
     list: Rule,
     quote: Rule,
     code: Rule,
+    header: Rule,
+    cell: Rule,
 }
 
 impl Theme {
@@ -81,6 +83,8 @@ impl Theme {
                 "li" => &mut theme.list,
                 "blockquote" => &mut theme.quote,
                 "code" => &mut theme.code,
+                "th" => &mut theme.header,
+                "td" => &mut theme.cell,
                 "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => &mut theme.headings[(selector.as_bytes()[1] - b'1') as usize],
                 _ => return Err(format!("Unsupported selector: {selector}")),
             };
@@ -104,7 +108,7 @@ impl Theme {
 
     pub fn same_metrics(&self, other: &Self) -> bool {
         fn rules(t: &Theme) -> impl Iterator<Item = &Rule> {
-            t.headings.iter().chain([&t.body, &t.paragraph, &t.list, &t.quote, &t.code])
+            t.headings.iter().chain([&t.body, &t.paragraph, &t.list, &t.quote, &t.code, &t.header, &t.cell])
         }
         rules(self).zip(rules(other)).all(|(a, b)| {
             let mut copy = a.clone();
@@ -125,6 +129,7 @@ impl Theme {
             "li" => block.depth = 1,
             "blockquote" => block.quotes = 1,
             "code" => block.kind = Kind::Code,
+            "th" | "td" => block.kind = Kind::Cell { table: 0, row: usize::from(selector == "td"), align: super::HAlign::Left },
             _ => if let Some(level) = selector.strip_prefix('h').and_then(|s| s.parse().ok()) { block.kind = Kind::Heading(level); },
         }
         let style = self.block(&block);
@@ -146,6 +151,10 @@ impl Theme {
             self.headings[index].apply(&mut style);
         } else if block.kind == Kind::Body && block.depth == 0 && block.quotes == 0 {
             self.paragraph.apply(&mut style);
+        } else if let Kind::Cell { row, .. } = block.kind {
+            if row == 0 { style.format.bold = true; self.header.apply(&mut style); }
+            else { self.cell.apply(&mut style); }
+            style.after = 0.;
         } else if block.kind == Kind::Code {
             self.apply_code(&mut style);
         }

@@ -910,6 +910,9 @@ pub struct Extras {
     /// itself, not how anything looks.
     #[serde(skip)]
     pub clip: Option<ClipArt>,
+    /// Resolved only on a publication snapshot; the editable source keeps its references.
+    #[serde(skip)]
+    pub embedded_frames: Option<Arc<crate::frames::Artwork>>,
     /// What a text box says, and how it's set.
     #[serde(default)]
     pub text: Option<crate::text::TextBox>,

@@ -85,7 +85,7 @@ impl Scales {
 }
 
 /// The page's crop box, or media box, inherited from its parents if need be.
-fn page_box(doc: &Document, page: ObjectId) -> Option<Rect> {
+pub(crate) fn page_box(doc: &Document, page: ObjectId) -> Option<Rect> {
     let mut id = Some(page);
     let mut seen = 0;
     for key in [b"CropBox".as_slice(), b"MediaBox"] {
@@ -469,6 +469,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         changed_externally: false,
         raw: unknown_entries(dict, ANNOT_KEYS),
         raw_kpdf,
+        embedded_frames: None,
         clip,
         text: words,
     };
@@ -615,7 +616,7 @@ fn settle(scales: &ScaleStore, m: &mut Markup) {
 }
 
 /// An annotation's /Rect as a box in user space.
-fn rect_of(doc: &Document, dict: &Dictionary) -> Option<Rect> {
+pub(crate) fn rect_of(doc: &Document, dict: &Dictionary) -> Option<Rect> {
     let v = dict.get(b"Rect").ok().and_then(|o| numbers(doc, o))?;
     match v[..] {
         [x1, y1, x2, y2] => Some(Rect::from_corners(Pt::new(x1, y1), Pt::new(x2, y2))),

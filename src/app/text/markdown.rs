@@ -152,7 +152,7 @@ impl App {
             // Use the dock's scroll area, not a second nested scroll region.
             let height = (ui.clip_rect().bottom() - ui.cursor().top() - 10.).max(100.);
             {
-                let response = ui.add_sized(vec2(ui.available_width(), height), TextEdit::multiline(&mut editing.text)
+                let response = ui.add_sized(vec2(ui.available_width(), height), frame_editor(&mut editing.text)
                     .id(editor_id).font(egui::TextStyle::Monospace).desired_width(f32::INFINITY)
                     .hint_text("# Heading\n\nType Markdown here…"));
                 if enabled && std::mem::take(&mut editing.focus) { response.request_focus(); }

@@ -514,6 +514,34 @@ fn align_and_distribute_validate_and_undo_by_id() {
 }
 
 #[test]
+fn markdown_report_preflight_inserts_editable_tables_and_undo_restores_the_document() {
+    let mut app = setup();
+    let original = app.doc.as_ref().unwrap().arrange.sheets().len();
+    let source = format!("# Cover\n\n<!-- pagebreak -->\n\n| Item | Total |\n| --- | ---: |\n| {} | 452 |\n\n<div>literal</div>", "wrapped ".repeat(180));
+    let request = |margin, validate_only| Request::MarkdownReport {
+        source: source.clone(), size: Some([300., 240.]), margin: Some(margin), after: Some(1),
+        theme: Some("Report".into()), css: None, validate_only,
+    };
+    assert!(run(&mut app, request(130., false)).is_err());
+    let Reply::MarkdownReport { sheets, warnings, ids, .. } = run(&mut app, request(24., true)).unwrap() else { panic!() };
+    assert_eq!(sheets[0], 2);
+    assert!(sheets.len() > 2 && !warnings.is_empty() && ids.is_empty());
+    assert_eq!(app.doc.as_ref().unwrap().arrange.sheets().len(), original);
+    assert_eq!(measures(&app), 0);
+    let Reply::MarkdownReport { sheets: actual, ids, .. } = run(&mut app, request(24., false)).unwrap() else { panic!() };
+    assert_eq!(actual, sheets);
+    assert_eq!(ids.len(), actual.len());
+    let head = measure(&app, &ids[0]);
+    assert_eq!(head.extras.text.as_ref().unwrap().text(), source);
+    assert!(!stories::inspect(app.doc.as_ref().unwrap(), head.id).unwrap().overflow);
+    app.undo(false);
+    assert_eq!(measures(&app), 0);
+    assert_eq!(app.doc.as_ref().unwrap().arrange.sheets().len(), original);
+    assert!(app.undo_sheets(true));
+    assert_eq!(measures(&app), ids.len());
+}
+
+#[test]
 fn markdown_columns_share_source_and_respond_to_edits_resize_and_deletion() {
     let mut app = setup();
     let source = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
@@ -964,6 +992,84 @@ fn a_settings_patch_restyles_only_what_it_names_and_is_validated_as_presets_are(
     assert_eq!(measure(&app, &ids[0]), after, "refused patches change nothing");
     undo(&mut app);
     assert_eq!(measure(&app, &ids[0]).style.stroke, before.style.stroke);
+}
+
+#[test]
+fn drawing_frames_capture_edit_rename_embed_publish_and_detach_without_cycles() {
+    use markup_model::frames as model;
+    use pdf_content::lopdf::Document;
+    let mut app = setup();
+    let page = pdf_io::markdown::Page::new("Existing page", [450.,680.], 32.).unwrap();
+    app.doc.as_mut().unwrap().snapshot = crate::document::Snapshot::new(page.bytes().to_vec());
+    let frame = item("draw.rectangle", 1, points(&[[60.,90.],[230.,210.]]));
+    let line = item("draw.line", 1, points(&[[85.,105.],[185.,155.]]));
+    let dest = item("draw.rectangle", 1, points(&[[230.,100.],[400.,220.]]));
+    let mut report = item("text.markdown", 1, points(&[[60.,265.],[400.,595.]]));
+    report.label = "# Detail\n\n![[Drawing.pdf#frame=Pit]]\n\nEnd".into();
+    let ids = place(&mut app, vec![frame,line,dest,report]);
+    let define = |name:&str, validate_only| Request::DefineFrame { id:ids[0].clone(),name:name.into(),validate_only };
+    run(&mut app, define("Pit", true)).unwrap();
+    assert!(model::names(&measure(&app, &ids[0])).next().is_none());
+    run(&mut app, define("Pit", false)).unwrap();
+    let refresh = |app: &mut App| {
+        for _ in 0..500 {
+            app.refresh_frames();
+            if app.frames_ready() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("frame did not become ready");
+    };
+    refresh(&mut app);
+    let art = |app: &App| app.doc.as_ref().unwrap().session.frame_art.as_ref().unwrap()["Pit"].clone();
+    let initial = art(&app);
+    run(&mut app, Request::PlaceFrame { id: ids[2].clone(), name: "Pit".into(), validate_only:false }).unwrap();
+    assert_eq!(model::source(&measure(&app,&ids[2])), Some(measure(&app,&ids[0]).id));
+    refresh(&mut app);
+    run(&mut app, define("New name", false)).unwrap();
+    reshaped(&mut app, vec![reshape(&ids[1], GeometryChange::Replace { anchor: points(&[[90.,100.],[110.,200.]]) })]).unwrap();
+    refresh(&mut app);
+    assert_ne!(initial.id, art(&app).id);
+    let Reply::DrawingFrames { ready, names, missing, .. } = run(&mut app, Request::DrawingFrames).unwrap() else { panic!() };
+    assert!(ready && missing.is_empty(), "{missing:?}");
+    assert_eq!(names["Pit"], names["New name"]);
+    let changes = app.doc.as_ref().unwrap().session.changes(String::new());
+    let refs: Vec<_> = changes.measures.written.iter().collect();
+    let changes = pdf_io::write::Changes { markups:&refs, removed:&[], viewport_pages:&[], layers:None };
+    let pdf = pdf_io::append(page.bytes().to_vec(), &markup_model::ScaleStore::default(), &changes, 1).unwrap();
+    let reopened = Document::load_mem(&pdf).unwrap();
+    let restored = pdf_io::read(&reopened);
+    assert_eq!(restored.markups.iter().filter_map(model::source).count(), 1);
+    assert!(reopened.objects.values().any(|o| o.as_stream().ok().is_some_and(|s| {
+        let bytes = s.decompressed_content().unwrap_or_else(|_|s.content.clone());
+        String::from_utf8_lossy(&bytes).contains("/View0 Do")
+    })), "embedded drawing missing from the actual appearance");
+    run(&mut app,Request::DetachFrame { id:ids[2].clone(),validate_only:false }).unwrap();
+    assert!(model::source(&measure(&app,&ids[2])).is_none());
+    undo(&mut app);
+    assert!(model::source(&measure(&app,&ids[2])).is_some());
+}
+
+#[test]
+fn scratchpad_anchor_is_an_explicit_bounded_opt_in_and_undoable() {
+    let mut app = setup();
+    let working = |x| Anchor::ScratchpadPoints { points: vec![[x,200.], [x+50.,250.]] };
+    let id = place(&mut app, vec![item("draw.line", 1, working(-120.))]).remove(0);
+    let before = measure(&app, &id).geometry;
+    let replace = |anchor| reshape(&id, GeometryChange::Replace { anchor });
+    assert!(reshaped(&mut app, vec![replace(working(-2_000_000.))]).is_err());
+    let below = Anchor::ScratchpadPoints { points: vec![[40., 0.], [90., 20.]] };
+    assert!(reshaped(&mut app, vec![replace(points(&[[40., 0.], [90., 20.]]))]).is_err());
+    reshaped(&mut app, vec![replace(below)]).unwrap();
+    assert_eq!(measure(&app, &id).geometry.bounds().unwrap().min.y, 0.);
+    undo(&mut app);
+    assert_eq!(measure(&app, &id).geometry, before);
+    reshaped(&mut app, vec![replace(working(-4000.))]).unwrap();
+    undo(&mut app);
+    assert!(reshaped(&mut app, vec![replace(points(&[[-160.,200.],[-110.,250.]]))]).is_err());
+    reshaped(&mut app, vec![replace(working(15.))]).unwrap();
+    assert_ne!(measure(&app, &id).geometry, before);
+    undo(&mut app);
+    assert_eq!(measure(&app, &id).geometry, before);
 }
 
 fn reshape(id: &str, change: GeometryChange) -> Reshape {

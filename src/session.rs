@@ -308,6 +308,9 @@ pub struct Session {
     /// writes what's new or changed and takes out what's gone.
     measures: MarkupStore,
     file_measures: HashMap<MarkupId, MeasureMarkup>,
+    /// Derived by the frame worker. Never part of an undo step or a dirty comparison.
+    pub(crate) frame_art: Option<std::sync::Arc<markup_model::frames::Artwork>>,
+    frame_sources: HashSet<MarkupId>,
     /// Measurements taken out, kept for undo and redo.
     removed_measures: HashMap<MarkupId, MeasureMarkup>,
     /// Saved markups removed: the page's drawing shows them until a save.
@@ -510,6 +513,10 @@ impl Session {
 
     /// The modern markups, including drawings, with their quantities kept up
     /// to date. Commands change them so edits undo and save with everything else.
+    pub(crate) fn frame_sources(&self) -> impl Iterator<Item = &MeasureMarkup> {
+        self.frame_sources.iter().filter_map(|&id| self.measures.get(id))
+    }
+
     pub fn measures(&self) -> &MarkupStore {
         &self.measures
     }
@@ -585,7 +592,7 @@ impl Session {
         for markup in markups {
             self.file_measures.insert(markup.id, markup.clone());
             if self.measures.get(markup.id).is_none() && !self.removed_measures.contains_key(&markup.id) {
-                self.measures.insert(markup, &self.scales);
+                self.set_measure(Some(markup));
             }
         }
         self.measures.remeasure(&self.scales);
@@ -720,6 +727,14 @@ impl Session {
             Some(markup) => {
                 let id = markup.id;
                 self.removed_measures.remove(&id);
+                if markup_model::frames::names(&markup).next().is_some() {
+                    self.frame_sources.insert(id);
+                } else {
+                    self.frame_sources.remove(&id);
+                }
+                if self.frame_art.is_none() && markup_model::frames::source(&markup).is_some() {
+                    self.frame_art = Some(Default::default());
+                }
                 self.measures.insert(markup, &self.scales)
             }
             None => None,
@@ -732,6 +747,7 @@ impl Session {
             Some(markup) => self.set_measure(Some(markup)),
             None => {
                 let gone = self.measures.remove(id)?;
+                self.frame_sources.remove(&id);
                 self.removed_measures.insert(id, gone.clone());
                 Some(gone)
             }
@@ -1345,7 +1361,25 @@ impl Session {
         let new_markups: Vec<&MarkupEntry> = self.new_markups().collect();
         let deleted: Vec<(u64, AnnotKey)> = self.deleted().collect();
         let scales_changed = self.scales != self.file_scales;
-        let written: Vec<_> = self.measures_to_write(scales_changed).cloned().collect();
+        let mut written: Vec<_> = self.measures_to_write(scales_changed).cloned().collect();
+        if let Some(art) = &self.frame_art {
+            // Publish every projection with the same source revision, including
+            // continuations whose own editable text hasn't changed.
+            let changed: HashSet<_> = written.iter().map(|m| m.id).collect();
+            for (m, _) in self.measures.iter() {
+                if changed.contains(&m.id) { continue; }
+                if markup_model::frames::source(m).is_some() || markup_model::story::words(m).is_some_and(|t| {
+                    t.link.as_ref().and_then(|l| l.story.as_ref()).map_or_else(|| t.text().contains("#frame="), |s| s.source.contains("#frame="))
+                }) { written.push(m.clone()); }
+            }
+            for m in &mut written {
+                if let Some(latest) = markup_model::frames::source(m).and_then(|id| art.get(&id.to_nm())) {
+                    m.extras.clip = Some(latest.clone());
+                } else if markup_model::story::words(m).is_some() {
+                    m.extras.embedded_frames = Some(art.clone());
+                }
+            }
+        }
         let removed = self.measures_to_remove(&written);
         let unchanged_scales = if !scales_changed && !written.is_empty() { self.scales.clone() } else { ScaleStore::default() };
         Changes {
@@ -1399,7 +1433,8 @@ impl Session {
         }
         let scales = changes.scales.as_ref().map(|s| Box::new(s.scales.clone()));
         let layers = changes.layers.clone().map(Box::new);
-        let measures: Vec<MeasureMarkup> = changes.measures.written.clone();
+        // Compare the saved editable state, not the temporary publication artwork.
+        let measures: Vec<_> = changes.measures.written.iter().filter_map(|m| self.measures.get(m.id).cloned()).collect();
         let measures_removed: Vec<MarkupId> =
             self.file_measures.values().filter(|m| self.measures.get(m.id).is_none()).map(|m| m.id).collect();
         self.saving = Some(Saving {

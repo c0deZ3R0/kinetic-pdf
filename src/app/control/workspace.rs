@@ -132,6 +132,7 @@ impl App {
             precision: precision_text(self.units.precision()),
             author: self.author.trim().to_owned(),
             side_by_side: self.side_by_side,
+            scratchpad: !self.side_by_side,
             shrink_wide: self.shrink_wide,
             recent_files,
         }
@@ -158,10 +159,7 @@ impl App {
 
     /// As the View menu's toggles do.
     fn set_layout(&mut self, side_by_side: Option<bool>, shrink_wide: Option<bool>) -> Reply {
-        if let Some(on) = side_by_side.filter(|on| *on != self.side_by_side) {
-            self.hold_still(None);
-            self.side_by_side = on;
-        }
+        if let Some(on) = side_by_side { self.set_side_by_side(on); }
         if let Some(on) = shrink_wide {
             self.set_shrink_wide(on);
         }
@@ -269,9 +267,10 @@ mod tests {
     fn layout_follows_the_view_menu_and_needs_no_target() {
         let (mut app, _) = app_with_a_document();
         let before = app.control_state().document;
-        let Reply::Preferences { side_by_side, shrink_wide, .. } = run(&mut app, R::SetLayout { side_by_side: Some(true), shrink_wide: Some(false) }).unwrap() else { panic!() };
+        let Reply::Preferences { side_by_side, shrink_wide, scratchpad, .. } = run(&mut app, R::SetLayout { side_by_side: Some(true), shrink_wide: Some(false) }).unwrap() else { panic!() };
         assert!(side_by_side && !shrink_wide);
         assert!(app.side_by_side && !app.shrink_wide);
+        assert!(!scratchpad);
         run(&mut app, R::SetLayout { side_by_side: None, shrink_wide: Some(true) }).unwrap();
         assert!(app.side_by_side && app.shrink_wide, "only what is given changes");
         assert_eq!(app.control_state().document, before, "the document is untouched");

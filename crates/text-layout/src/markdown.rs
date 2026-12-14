@@ -20,6 +20,8 @@ pub enum Kind {
     Heading(u8),
     Code,
     PageBreak,
+    Drawing(usize),
+    Cell { table: usize, row: usize, align: HAlign },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -44,6 +46,7 @@ pub struct Block {
 #[derive(Debug, Default)]
 pub struct Document {
     pub blocks: Vec<Block>,
+    pub drawings: Vec<String>,
     pub warnings: Vec<(Range<usize>, &'static str)>,
 }
 
@@ -61,7 +64,15 @@ struct Builder {
 
 impl Builder {
     fn finish(&mut self) {
-        if let Some(block) = self.current.take() { self.doc.blocks.push(block); }
+        if let Some(mut block) = self.current.take() {
+            if block.kind == Kind::Body && block.spans.len() == 1 && !block.spans[0].code {
+                if let Some(name) = markup_model::frames::reference(&block.spans[0].text) {
+                    block.kind = Kind::Drawing(self.doc.drawings.len());
+                    self.doc.drawings.push(name.to_owned());
+                }
+            }
+            self.doc.blocks.push(block);
+        }
     }
 
     fn push(&mut self, value: &str, range: &Range<usize>, code: bool) {
@@ -82,8 +93,30 @@ impl Builder {
 /// Parse once per source revision. Links have no actions and images are text placeholders.
 pub fn parse(source: &str) -> Document {
     let mut b = Builder::default();
-    for (event, range) in Parser::new(source).into_offset_iter() {
+    let mut columns = Vec::new();
+    let (mut table, mut row, mut col) = (0, 0, 0);
+    for (event, range) in Parser::new_ext(source, pulldown_cmark::Options::ENABLE_TABLES).into_offset_iter() {
         match event {
+            Event::Start(Tag::Table(alignments)) => {
+                b.finish();
+                table += 1;
+                row = 0;
+                columns = alignments;
+            }
+            Event::Start(Tag::TableHead) => col = 0,
+            Event::Start(Tag::TableRow) => { row += 1; col = 0; }
+            Event::Start(Tag::TableCell) => {
+                let align = match columns.get(col) {
+                    Some(pulldown_cmark::Alignment::Right) => HAlign::Right,
+                    Some(pulldown_cmark::Alignment::Center) => HAlign::Centre,
+                    _ => HAlign::Left,
+                };
+                b.kind = Kind::Cell { table, row, align };
+                b.push("", &range, false);
+                col += 1;
+            }
+            Event::End(TagEnd::TableCell) => { b.finish(); b.kind = Kind::Body; }
+            Event::End(TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow) => {}
             Event::Start(Tag::List(start)) => { b.finish(); b.lists.push(start); }
             Event::End(TagEnd::List(_)) => { b.finish(); b.lists.pop(); }
             Event::Start(Tag::Item) => {
@@ -163,6 +196,7 @@ impl Document {
     }
 
     pub fn layout_with_theme(&self, width: f32, fonts: &Catalogue, theme: &Theme) -> Laid {
+        if self.has_tables() || !self.drawings.is_empty() { return self.single_frame(width, f32::MAX, fonts, theme); }
         crate::layout::structured(self.styled(theme), width, fonts)
     }
 
@@ -187,6 +221,9 @@ impl Document {
                 }
             }
             if !runs.is_empty() { paragraphs.push((Paragraph { runs, align: HAlign::Left }, inline)); }
+            if let Kind::Cell { align, .. } = block.kind {
+                for (p, _) in &mut paragraphs { p.align = align; }
+            }
             StyledBlock { block, paragraphs, format: style.format, spacing: style.spacing, after: style.after }
         })
     }

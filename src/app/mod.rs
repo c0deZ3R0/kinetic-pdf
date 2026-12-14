@@ -82,6 +82,7 @@ mod quantities;
 mod reshape;
 mod measure;
 mod scale;
+mod scratchpad;
 mod status_bar;
 mod scroll_bench;
 mod search;
@@ -91,6 +92,7 @@ mod whats_new;
 mod tool_panel;
 mod text;
 mod themes;
+mod frames;
 mod automation;
 mod stories;
 mod tools;
@@ -451,8 +453,10 @@ struct Search {
 pub struct App {
     control: control::Control,
     temporary_documents: Vec<tempfile::TempDir>,
+    markdown_import: Option<stories::report::Import>,
     new_document: Option<files::NewPdfDialog>,
     automation_dialog: Option<automation::Dialog>,
+    frames: frames::State,
     signatures: signatures::State,
     print_options: Option<print::PrintDialog>,
     print_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -476,6 +480,8 @@ pub struct App {
     /// Show oversized pages at the usual page width rather than actual size.
     shrink_wide: bool,
     side_by_side: bool,
+    canvas_extra: Vec2,
+    canvas: scratchpad::Canvas,
     /// Multiplier for wheel scrolling in the document view. Remembered
     /// between runs, with `zoom_speed`: see `prefs.rs`.
     scroll_speed: f32,
@@ -698,8 +704,10 @@ impl App {
         let mut app = Self {
             control: control::Control::new(&cc.egui_ctx),
             temporary_documents: Vec::new(),
+            markdown_import: None,
             new_document: None,
             automation_dialog: None,
+            frames: frames::State::default(),
             print_options: None,
             print_cancel: None,
             print_progress: None,
@@ -717,6 +725,8 @@ impl App {
             fit_requested: false,
             shrink_wide: true,
             side_by_side: false,
+            canvas_extra: Vec2::ZERO,
+            canvas: scratchpad::Canvas::default(),
             scroll_speed: prefs.scroll_speed,
             units: prefs.units,
             prefs: prefs.clone(),
@@ -892,6 +902,7 @@ impl App {
 
     /// `overwrite: false` (automation) refuses an existing Save As destination.
     fn save_to_checked(&mut self, target: Option<PathBuf>, overwrite: bool) {
+        if !self.frames_ready() { return self.toast("Drawing frames are refreshing. Retry Save when ready.".into()); }
         if self.signature_signing() || self.signature_drawing() { return; }
         if matches!(self.lifecycle.status(), Status::Saving | Status::Opening | Status::Unavailable) {
             return;
@@ -1028,6 +1039,8 @@ impl App {
                         self.zoom_anchor = None;
                         self.scroll_x = Some(0.0);
                         self.scroll_y = Some(0.0);
+                        self.canvas_extra = Vec2::ZERO;
+        self.canvas = scratchpad::Canvas::default();
                         self.rest_view = true;
                         self.lifecycle.finish();
                     }
@@ -1047,6 +1060,7 @@ impl App {
 
                 Reply::Highlights { generation, highlights, markups, geometry, done } => {
                     if let Some(doc) = self.doc.as_mut().filter(|d| d.generation == generation) {
+                        self.canvas.invalidate();
                         for (page, g) in geometry {
                             if let Some(slot) = doc.geometry.get_mut(page) {
                                 *slot = Some(g);
@@ -1333,6 +1347,9 @@ impl App {
         if self.compare.is_some() {
             return;
         }
+        if self.discarding.is_none() && self.popup.is_none() {
+            self.escape_text_edit(ctx);
+        }
         let (save_as, new_pdf, print, save, open, zoom_in, zoom_out, fit, find, previous, next, go_to) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::S),
@@ -1511,6 +1528,7 @@ impl eframe::App for App {
         // background thumbnail in the page view.
         self.handle_input(&ctx);
         self.clip_results(&ctx);
+        self.refresh_frames();
         if self.image_editor.is_none() && !self.signature_modal() && !self.signature_signing() && !self.signature_drawing() { self.copy_paste_keys(&ctx); }
         let taking = std::time::Instant::now();
         self.receive_shapes(&ctx);
@@ -1573,8 +1591,10 @@ impl eframe::App for App {
         self.show_insert_sheet_dialog(&ctx);
         self.show_toast(&ctx);
         self.discard_dialog(&ctx);
+        self.show_markdown_import(&ctx);
         self.new_pdf_dialog(&ctx);
         self.show_automation(&ctx);
+        self.show_drawing_frames(&ctx);
         self.settings_dialog(&ctx);
         self.print_dialog(&ctx);
         self.print_progress_dialog(&ctx);

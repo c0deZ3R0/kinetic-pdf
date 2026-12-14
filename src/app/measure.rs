@@ -926,7 +926,7 @@ impl App {
         if self.measure_tool == Some(MeasureTool::Split) {
             let next = self.doc.as_ref().and_then(|doc| doc.first_sheet_showing(placing.page)).and_then(|sheet| {
                 let pos = self.ctx.pointer_latest_pos()?;
-                self.page_rects.get(&sheet)?.contains(pos).then_some(())?;
+                self.preview_contains(sheet, pos).then_some(())?;
                 let point = self.pdf_point(sheet, pos)?;
                 (pdf_pt(point).is_finite() && placing.points.last() != Some(&point)).then_some((point, None))
             });
@@ -956,11 +956,16 @@ impl App {
         Some(placing.preview(next))
     }
 
+    fn preview_contains(&self, sheet: usize, pos: Pos2) -> bool {
+        if self.drawing_area(sheet).is_some_and(|r| r.contains(pos)) { return true; }
+        !self.side_by_side && self.placing.is_some() && self.viewer_rect.contains(pos)
+            && !self.page_rects.values().any(|paper| paper.contains(pos))
+    }
+
     /// Where the pointer is on sheet `sheet`, snapped, while placing.
     fn pointer_on_page(&self, sheet: usize) -> Option<(f32, f32)> {
         let pos = self.ctx.pointer_latest_pos()?;
-        let rect = self.page_rects.get(&sheet)?;
-        if !rect.contains(pos) {
+        if !self.preview_contains(sheet, pos) {
             return None;
         }
         let point = self.pdf_point(sheet, pos)?;
@@ -1907,6 +1912,77 @@ mod tests {
     }
 
     mod split_gesture;
+
+    #[test]
+    fn scratchpad_draws_on_both_sides_and_above_first_sheet_even_at_overview_zoom() {
+        for zoom in [0.4, 0.2] {
+            let mut ui = Gesture::new(None);
+            ui.app.zoom_mode = ZoomMode::Custom;
+            ui.app.zoom = zoom;
+            ui.app.rest_view = true;
+            ui.app.take_up_drawing(crate::domain::MarkupKind::Rectangle);
+            ui.run(Modifiers::NONE, vec![]);
+            ui.app.scroll_y = Some(ui.app.scroll_offset.y - 100.);
+            for _ in 0..4 { ui.run(Modifiers::NONE, vec![]); }
+            let page = ui.app.page_rects[&0];
+            for (i, (x,y)) in [(-0.22,0.45), (1.1,0.45), (0.45,-0.16)].into_iter().enumerate() {
+                let a = ui.at(x, y);
+                let b = ui.at(x+0.12, y+0.08);
+                for p in [a,b] {
+                    assert!(!page.contains(p) && ui.app.viewer_rect.contains(p), "{p:?} {page:?} {:?}", ui.app.viewer_rect);
+                }
+                ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(a)]);
+                ui.button(a, true, Modifiers::NONE);
+                ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(b)]);
+                ui.button(b, false, Modifiers::NONE);
+                assert_eq!(ui.saved().len(), i+1, "zoom {zoom} start {a:?} end {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn scratchpad_pans_past_scroll_limits_and_hides_off_sheet_work_in_paired_view() {
+        let mut ui = Gesture::new(None);
+        ui.app.zoom_mode = ZoomMode::Custom;
+        ui.app.zoom = 0.5;
+        ui.app.rest_view = true;
+        for _ in 0..3 { ui.run(Modifiers::NONE, vec![]); }
+        let initial = ui.app.page_rects[&0];
+        for _ in 0..10 {
+            ui.app.scroll_x = Some(ui.app.scroll_offset.x - 460.);
+            ui.run(Modifiers::NONE, vec![]);
+        }
+        let page = ui.app.page_rects[&0];
+        assert!((page.left() - initial.left() - 4600.).abs() < 1., "{page:?} {initial:?}");
+        ui.app.take_up_drawing(crate::domain::MarkupKind::Rectangle);
+        let a = pos2(ui.app.viewer_rect.center().x, page.top() + 90.);
+        let b = a + vec2(50., 45.);
+        ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(a)]);
+        ui.button(a, true, Modifiers::NONE);
+        ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(b)]);
+        ui.button(b, false, Modifiers::NONE);
+        assert_eq!(ui.saved().len(), 1);
+        let original = ui.saved();
+        ui.app.set_side_by_side(true);
+        for _ in 0..3 { ui.run(Modifiers::NONE, vec![]); }
+        assert_eq!(ui.app.drawing_area(0), Some(ui.app.page_rects[&0]));
+        assert_eq!(ui.saved(), original);
+        ui.app.set_side_by_side(false);
+        for _ in 0..3 { ui.run(Modifiers::NONE, vec![]); }
+        assert_eq!(ui.saved(), original);
+    }
+
+    #[test]
+    fn scratchpad_preview_follows_pointer_off_paper() {
+        let mut ui = Gesture::new(Some(MeasureTool::Count));
+        ui.app.zoom_mode = ZoomMode::Custom;
+        ui.app.zoom = 0.4;
+        for _ in 0..3 { ui.run(Modifiers::NONE, vec![]); }
+        let pos = ui.at(-0.05, 0.4);
+        ui.run(Modifiers::NONE, vec![egui::Event::PointerMoved(pos)]);
+        assert!(ui.app.viewer_rect.contains(pos));
+        assert!(ui.app.placing_preview().is_some());
+    }
 
     #[test]
     fn ctrl_drag_length_down_and_right_bends_up_and_left_from_the_fixed_endpoint() {

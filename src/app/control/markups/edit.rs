@@ -309,6 +309,8 @@ impl App {
             return Err(invalid(format!("Page {} does not show {}; use a page that does", item.page, item.id)));
         }
         let geometry = doc.sheet_geometry(sheet).ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry is loading; read the page and retry"))?;
+        let scratch = !inside_page(&m, geometry.bounds) || matches!(&item.change,
+            GeometryChange::Replace { anchor: crate::control::markups::Anchor::ScratchpadPoints { .. } });
         match &item.change {
             GeometryChange::Replace { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
@@ -394,7 +396,8 @@ impl App {
                 pts.extend(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())));
             }
         }
-        if !inside_page(&m, geometry.bounds) {
+        let limit = if scratch { super::anchor::scratch_bounds(geometry) } else { geometry.bounds };
+        if !inside_page(&m, limit) {
             return Err(invalid("The change takes the item off the visible page; keep it inside page_bounds"));
         }
         check_shape(&m)?;

@@ -43,7 +43,7 @@ impl App {
             ui.painter().rect_stroke(area, 2., Stroke::new(1., ACCENT), egui::StrokeKind::Inside);
             egui::Frame::NONE.inner_margin(5.).show(ui, |ui| {
                 egui::ScrollArea::vertical().id_salt(edit_id).max_height(area.height()-10.).show(ui, |ui| {
-                    let edit = TextEdit::multiline(&mut editing.text).id(edit_id).font(egui::TextStyle::Monospace)
+                    let edit = frame_editor(&mut editing.text).id(edit_id).font(egui::TextStyle::Monospace)
                         .desired_width(f32::INFINITY).desired_rows(1).frame(egui::Frame::NONE);
                     let response = ui.add_sized(vec2(ui.available_width(), area.height()-10.), edit);
                     if enabled && std::mem::take(&mut editing.focus) { response.request_focus(); }

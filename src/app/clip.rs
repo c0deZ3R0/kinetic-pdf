@@ -1,4 +1,4 @@
-//! The Clip tool: a box dragged over a page lifts out what is drawn there --
+//! Clip and live-frame capture: a box over a page lifts out what is drawn there --
 //! the page itself, and the markups, measurements and highlights over it,
 //! all as vector drawing -- and puts it on the clipboard. Ctrl+V in any
 //! Kinetic PDF window puts it down again as a markup of its own, which moves,
@@ -205,6 +205,7 @@ pub(super) struct Capture {
     only_layer: Option<(u32, u16)>,
     /// What the app draws over the page, lifted with it in this order.
     overlays: Vec<ClipOverlay>,
+    frame_text: Option<(Vec<crate::domain::MeasureMarkup>, markup_model::Rect, usize)>,
     reply: Sender<Result<Lifted, String>>,
 }
 
@@ -222,9 +223,13 @@ pub(super) struct Lifted {
 
 impl Capture {
     /// Lifts the clip out of `doc`, the file as parsed, and sends it back.
-    pub(super) fn run(self, doc: Result<&lopdf::Document, String>) {
+    pub(super) fn run(mut self, doc: Result<&lopdf::Document, String>) {
         let started = std::time::Instant::now();
         let lifted = doc.and_then(|doc| {
+            if let Some((words, bounds, pages)) = self.frame_text.take().filter(|(words, _, _)| !words.is_empty()) {
+                let pdf = pdf_io::write::frame_text(&words, bounds, pages).map_err(|e| e.to_string())?;
+                self.overlays.push(ClipOverlay::Pdf { pdf: Arc::new(pdf), placement: Matrix::IDENTITY, crop: None });
+            }
             let options = ClipOptions { outline: self.outline.as_deref(), annotations: self.annotations, erased: &self.erased, layer_erased: &self.layer_erased, only_layer: self.only_layer, overlays: &self.overlays };
             let clipped = gpu_lines::clip_page(doc, self.page as u32 + 1, Matrix(self.to_clip), self.size, &options)?;
             Ok(Lifted { art: ClipArt::new(clipped.pdf, self.size.map(f64::from)), kept: clipped.kept, dropped: clipped.dropped })
@@ -253,7 +258,7 @@ fn sheet_points(g: &PageGeometry) -> (f32, f32) {
 
 /// The matrix taking a clip's drawing to screen points, placed on its page by
 /// `placement` and the page drawn at `rect` with geometry `g`.
-fn drawing_to_screen(placement: [f64; 6], rect: Rect, g: &PageGeometry) -> [f64; 6] {
+pub(super) fn drawing_to_screen(placement: [f64; 6], rect: Rect, g: &PageGeometry) -> [f64; 6] {
     let [a, b, c, d, e, f] = placement;
     let [x0, y0] = g.from_view_f64(0.0, 0.0);
     // Project onto the two orthogonal view axes. Use the geometry's inverse
@@ -376,6 +381,28 @@ pub(super) struct PreparedLift {
     pub(super) blank: Option<PageGeometry>,
     placed: Placed,
     erase: Option<crate::domain::Erasure>,
+}
+
+/// Capture in unrotated source coordinates so reordering sheets does not change a view.
+pub(super) fn frame_capture(doc: &Doc, page: usize, bounds: markup_model::Rect) -> PreparedLift {
+    let size = [(bounds.max.x - bounds.min.x) as f32, (bounds.max.y - bounds.min.y) as f32];
+    let to_clip = [1., 0., 0., 1., -bounds.min.x as f32, -bounds.min.y as f32];
+    let (reply, result) = mpsc::channel();
+    let blank = (!doc.in_file(page)).then(|| layout::flat_geometry(doc.sizes[page]));
+    let erasures = || doc.session.erasures().iter().filter(|e| e.page == page);
+    let capture = Capture {
+        page: if blank.is_some() { 0 } else { page }, to_clip, size, outline: None, annotations: false,
+        erased: erasures().filter(|e| e.layer.is_none()).map(|e| e.region.clone()).collect(),
+        layer_erased: erasures().filter_map(|e| Some((e.layer?, e.region.clone()))).collect(),
+        only_layer: None, overlays: overlays(doc, page, Some(bounds)), reply,
+        frame_text: Some((doc.session.measures().iter().filter(|(m, _)| {
+            m.page as usize == page && m.kind == MeasureKind::Text && doc.session.layers().is_visible(m.layer)
+                && m.geometry.bounds().is_some_and(|b| b.intersects(&bounds))
+                && !markup_model::story::words(m).is_some_and(|t| t.link.as_ref().and_then(|l| l.story.as_ref())
+                    .map_or_else(|| t.text().contains("#frame="), |s| s.source.contains("#frame=")))
+        }).map(|(m, _)| m.clone()).collect(), bounds, doc.arrange.sheets().len())),
+    };
+    PreparedLift { capture, result, blank, placed: (size, [[0.;2];4]), erase: None }
 }
 
 /// What starting a lift did.
@@ -696,9 +723,9 @@ impl App {
         // A clip is a picture of everything there; a cut is the drawing that
         // leaves the page, which markups and other programs' stamps don't.
         let clipping = tool == AreaTool::Clip;
-        let overlays = if clipping { overlays(doc, page) } else { Vec::new() };
+        let overlays = if clipping { overlays(doc, page, None) } else { Vec::new() };
         let blank = (!doc.in_file(page)).then_some(g);
-        let capture = Capture { page: if blank.is_some() { 0 } else { page }, to_clip, size, outline, annotations: clipping, erased, layer_erased, only_layer: layer, overlays, reply };
+        let capture = Capture { page: if blank.is_some() { 0 } else { page }, to_clip, size, outline, annotations: clipping, erased, layer_erased, only_layer: layer, overlays, frame_text: None, reply };
         let placed = ([across, down], [[left * across, bottom * down], [right * across, bottom * down], [right * across, top * down], [left * across, top * down]]);
         Some(PreparedLift { capture, result: lifting, blank, placed, erase })
     }
@@ -795,7 +822,7 @@ impl App {
 /// the clips on it, markups not yet saved, and its measurements, in the
 /// order the screen paints them. Each as a content stream in the page's user
 /// space, as a file would hold it -- which is what saving would write.
-fn overlays(doc: &Doc, page: usize) -> Vec<ClipOverlay> {
+fn overlays(doc: &Doc, page: usize, live: Option<markup_model::Rect>) -> Vec<ClipOverlay> {
     let mut out = Vec::new();
 
     // Highlights darken what's under them, as a highlighter does.
@@ -813,7 +840,13 @@ fn overlays(doc: &Doc, page: usize) -> Vec<ClipOverlay> {
     }
 
     // Hidden layers are left out of what is lifted, and the rest goes down back to front.
-    let measures: Vec<_> = doc.session.measures().stacked_measured(page as u32, doc.session.layers());
+    let mut measures: Vec<_> = doc.session.measures().stacked_measured(page as u32, doc.session.layers());
+    if let Some(bounds) = live {
+        // Frames and their projections never feed another projection, even on
+        // the same sheet. This removes direct and transitive capture cycles.
+        measures.retain(|(m, _)| markup_model::frames::source(m).is_none() && markup_model::frames::names(m).next().is_none()
+            && m.geometry.bounds().is_some_and(|b| b.intersects(&bounds)));
+    }
     for (m, _) in measures.iter().filter(|(m, _)| m.kind == MeasureKind::Clip) {
         let (Some(art), Geometry::Polygon { pts, .. }) = (&m.extras.clip, &m.geometry) else { continue };
         if let Some(placement) = art.placement(pts) {
@@ -844,9 +877,8 @@ fn overlays(doc: &Doc, page: usize) -> Vec<ClipOverlay> {
     out
 }
 
-/// Draws the clips on page `page`, drawn at `rect` with geometry `g`, where
-/// they're within `view`, with the one picked out outlined and its corners
-/// ready to drag. Before the markups and measurements, which go over them.
+/// Draw clips and current frame artwork in both page and overview mode.
+/// A crop draft overrides its clip in place, optionally dimming hidden areas.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn paint_clips(
     painter: &egui::Painter,
@@ -859,26 +891,8 @@ pub(super) fn paint_clips(
     picked: &[MarkupId],
     now: f64,
     clips: &[super::measure::Stacked],
-) {
-    paint_clips_with_draft(painter, gpu, drawings, rect, g, view, active, picked, now, clips, None);
-}
-
-/// Paints one existing clip with draft art/corners instead of its session
-/// values, in its usual stacking position. `dim_hidden` previews the hidden
-/// remainder without painting over the visible part a second time.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn paint_clips_with_draft(
-    painter: &egui::Painter,
-    gpu: Option<&Gpu>,
-    drawings: &mut ClipDrawings,
-    rect: Rect,
-    g: &PageGeometry,
-    view: Rect,
-    active: Option<MarkupId>,
-    picked: &[MarkupId],
-    now: f64,
-    clips: &[super::measure::Stacked],
     draft: Option<(MarkupId, &ClipArt, &[Pt], bool)>,
+    live: Option<&markup_model::frames::Artwork>,
 ) {
     let ctx = painter.ctx().clone();
     let at = |p: Pt| {
@@ -887,9 +901,11 @@ pub(super) fn paint_clips_with_draft(
     };
     for &(m, _) in clips {
         let Geometry::Polygon { pts, .. } = &m.geometry else { continue };
+        let source = markup_model::frames::source(m);
+        let latest = source.and_then(|id| live?.get(&id.to_nm()));
         let (art, pts, dim_hidden) = match draft {
             Some((id, art, pts, dim_hidden)) if id == m.id => (Some(art), pts, dim_hidden && art.is_cropped()),
-            _ => (m.extras.clip.as_ref(), pts.as_slice(), false),
+            _ => (latest.or(m.extras.clip.as_ref()), pts.as_slice(), false),
         };
         let corners: Vec<Pos2> = pts.iter().map(|&p| at(p)).collect();
         let mut bounds = Rect::from_points(&corners);
@@ -898,8 +914,12 @@ pub(super) fn paint_clips_with_draft(
                 bounds = Rect::from_points(&whole.into_iter().map(at).collect::<Vec<_>>());
             }
         }
-        let shown = bounds.intersect(view).intersect(rect);
+        let shown = bounds.intersect(view).intersect(painter.clip_rect());
         if !shown.is_positive() {
+            continue;
+        }
+        if source.is_some() && live.is_some() && latest.is_none() {
+            painter.text(bounds.center(), egui::Align2::CENTER_CENTER, "Frame unavailable", egui::FontId::proportional(13.), DANGER);
             continue;
         }
         let drawn = match (gpu, art) {

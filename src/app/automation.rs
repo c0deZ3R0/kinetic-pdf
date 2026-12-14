@@ -1,7 +1,7 @@
 //! Document fields, reusable PDF templates and shared artwork in displayed sheet coordinates.
 //!
 //! PATH: src/app/automation.rs
-//! CONSUMED BY: File menu and MCP workspace/markup adapters. Plan edits before one session step.
+//! CONSUMED BY: Tools menu and MCP workspace/markup adapters. Plan edits before one session step.
 
 use super::*;
 use crate::domain::MeasureMarkup;

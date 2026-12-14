@@ -17,7 +17,7 @@
 //! Erasing rewrites the original page and clips surviving artwork around the region.
 //!
 //! PATH: crates/gpu-lines/src/clip.rs
-//! CONSUMED BY: the app's area tools and PDF save pipeline
+//! CONSUMED BY: area tools, live drawing frames and PDF save pipeline
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
@@ -151,9 +151,14 @@ Q
                     }
                     resources.set("Pattern", named);
                 }
-                let form = lifter.form(page_box, content.clone(), resources);
+                // Working artwork can be outside the source MediaBox. Bound
+                // the overlay to the destination instead of clipping it to paper.
+                let mut placed = format!("q {} cm\n", m(to_clip)).into_bytes();
+                placed.extend_from_slice(content);
+                placed.extend_from_slice(b"\nQ\n");
+                let form = lifter.form([0., 0., size[0], size[1]], placed, resources);
                 xobjects.set(name.clone(), form);
-                let _ = writeln!(ops, "q {} cm /{name} Do Q", m(to_clip));
+                let _ = writeln!(ops, "q /{name} Do Q");
             }
             ClipOverlay::Pdf { pdf, placement, crop } => {
                 let Ok(clip) = Document::load_mem(pdf) else { continue };
