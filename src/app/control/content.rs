@@ -105,6 +105,10 @@ impl App {
             Request::Cut { page, region, place_at } => self.lift_region(AreaTool::Cut, page, region, place_at, false)?,
             Request::Clip { page, region, place_at, image } => self.lift_region(AreaTool::Clip, page, region, place_at, image)?,
             Request::Paste { place_at } => self.paste_at(place_at)?,
+            #[cfg(feature = "mcp")]
+            Request::UploadImage { upload_id, offset, total_bytes, bytes } => self.stage_image(upload_id, offset, total_bytes, bytes)?,
+            #[cfg(feature = "mcp")]
+            Request::CancelUpload { upload_id } => self.cancel_upload(&upload_id)?,
             Request::InsertImage { page, image, at, width, rotation } => return Ok((None, Some(self.start_image_insert(page, image, at, width, rotation)?))),
             Request::ReplaceImage { id, image } => return Ok((None, Some(self.start_image_replace(&id, image)?))),
             Request::PlaceBatch { items } => return Ok((None, Some(self.start_clip_batch(items)?))),

@@ -32,6 +32,8 @@ pub enum ImagePayload {
     Png { bytes: Vec<u8> },
     Jpeg { bytes: Vec<u8> },
     Svg { bytes: Vec<u8> },
+    #[cfg(feature = "mcp")]
+    Upload { upload_id: String },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -76,6 +78,18 @@ pub enum Request {
         #[cfg_attr(feature = "mcp", schemars(schema_with = "clipboard_position"))]
         place_at: PlaceAt,
     },
+    /// Stage up to 1 MiB of decoded bytes. First chunk: omit upload_id and use offset 0.
+    /// Continue with the returned upload_id and next_offset. Repeat total_bytes (max 32 MiB).
+    #[cfg(feature = "mcp")]
+    UploadImage {
+        upload_id: Option<String>, offset: usize, total_bytes: usize,
+        #[serde(rename = "data_base64", with = "chunk_base64")]
+        #[schemars(with = "String")]
+        bytes: Vec<u8>,
+    },
+    /// Release unconsumed bytes without editing the PDF.
+    #[cfg(feature = "mcp")]
+    CancelUpload { upload_id: String },
     /// Import an image off the UI thread and place it as one editable clip.
     /// Poll the operation for the placed markup id. No clipboard or temp file.
     InsertImage {
@@ -103,6 +117,32 @@ pub enum Request {
     Status { lift: u64 },
 }
 
+/// Decode before control dispatch, including when a chunk arrives in a sequence.
+#[cfg(feature = "mcp")]
+mod chunk_base64 {
+    use base64::prelude::*;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(d)?;
+        if encoded.len() > super::MAX_CHUNK_BYTES.div_ceil(3) * 4 {
+            return Err(D::Error::custom("Image chunk exceeds 1 MiB"));
+        }
+        let bytes = BASE64_STANDARD.decode(encoded).map_err(D::Error::custom)?;
+        if !(1..=super::MAX_CHUNK_BYTES).contains(&bytes.len()) {
+            return Err(D::Error::custom("Expected 1 byte to 1 MiB per image chunk"));
+        }
+        Ok(bytes)
+    }
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&BASE64_STANDARD.encode(bytes))
+    }
+}
+
+#[cfg(feature = "mcp")]
+pub const MAX_CHUNK_BYTES: usize = 1024 * 1024;
+
 impl Request {
     /// Writes need the latest document target and may be wrapped in `once`.
     pub fn mutates(&self) -> bool {
@@ -110,12 +150,16 @@ impl Request {
             Request::Erase { .. } | Request::Cut { .. } | Request::Paste { .. } => true,
             Request::Clip { place_at, .. } => place_at.is_some(),
             Request::PlaceBatch { .. } | Request::InsertImage { .. } | Request::ReplaceImage { .. } => true,
+            #[cfg(feature = "mcp")]
+            Request::UploadImage { .. } | Request::CancelUpload { .. } => false,
             Request::Status { .. } | Request::CancelBatch { .. } => false,
         }
     }
 
     /// Writes, plus a clip: its region is named on one document.
     pub fn requires_target(&self) -> bool {
+        #[cfg(feature = "mcp")]
+        if matches!(self, Request::UploadImage { .. } | Request::CancelUpload { .. }) { return true; }
         self.mutates() || matches!(self, Request::Clip { .. })
     }
 }
@@ -181,6 +225,8 @@ pub enum LiftStatus {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    ImageUploaded { upload_id: String, next_offset: usize, complete: bool },
+    UploadCancelled,
     /// The region erased, as its bounds, and the overlay layer it was erased
     /// from if only one (as the Erase tool does when an overlay's slider is
     /// at one end).

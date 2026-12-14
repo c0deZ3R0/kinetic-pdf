@@ -1,4 +1,4 @@
-//! Length-limited, single-exchange messages for authenticated broker pipes.
+//! Bounded broker pipe messages. Upload calls alone carry a second raw byte frame.
 //!
 //! PATH: src/mcp/broker/wire.rs
 //! CONSUMED BY: broker registration, Settings control and per-window dispatch
@@ -17,7 +17,7 @@ pub(super) fn version() -> &'static str {
     WIRE.get_or_init(|| {
         let schema = serde_json::to_vec(&crate::mcp::all_tools()).expect("static MCP tool schemas");
         let digest: String = Sha256::digest(schema).iter().map(|b| format!("{b:02x}")).collect();
-        format!("kinetic-broker/3/{}/{digest}", env!("CARGO_PKG_VERSION"))
+        format!("kinetic-broker/4/{}/{digest}", env!("CARGO_PKG_VERSION"))
     })
 }
 #[derive(Serialize, Deserialize)]
@@ -42,7 +42,14 @@ pub(super) struct Welcome {
 pub(crate) enum Op {
     Tool { name: String, args: JsonObject },
     Inspect,
-
+    Upload {
+        target: crate::control::DocumentTarget,
+        upload_id: Option<String>,
+        offset: usize,
+        total_bytes: usize,
+        #[serde(skip)]
+        bytes: Vec<u8>,
+    },
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Call {
@@ -89,6 +96,28 @@ pub(super) async fn from_writer<T: DeserializeOwned>(pipe:&mut tokio::net::windo
     peer.check_writer(pipe)?;
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
+/// Keep binary chunks out of the JSON envelope on cross-window calls too.
+pub(super) async fn write_call(w: &mut (impl AsyncWrite + Unpin), call: &Call) -> io::Result<()> {
+    write(w, call, REQUEST).await?;
+    if let Op::Upload { bytes, .. } = &call.op {
+        if !(1..=crate::control::content::MAX_CHUNK_BYTES).contains(&bytes.len()) {
+            return Err(io::Error::other("Invalid upload frame size"));
+        }
+        w.write_u32(bytes.len() as u32).await?;
+        w.write_all(bytes).await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn read_call(pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer, peer: &super::pipe::Peer) -> io::Result<Call> {
+    let mut call: Call = from_writer(pipe, peer, REQUEST).await?;
+    if let Op::Upload { bytes, .. } = &mut call.op {
+        *bytes = frame(pipe, crate::control::content::MAX_CHUNK_BYTES).await?;
+        peer.check_writer(pipe)?;
+    }
+    Ok(call)
+}
+
 async fn frame(r:&mut (impl AsyncRead+Unpin),cap:usize)->io::Result<Vec<u8>>{
     let n = r.read_u32().await? as usize;
     if n > cap {

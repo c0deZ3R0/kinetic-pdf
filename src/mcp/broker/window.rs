@@ -106,6 +106,19 @@ impl Window {
         };
         let handler = Handler { client };
         match call.op {
+            Op::Upload { target, upload_id, offset, total_bytes, bytes } => {
+                let request = control::Request {
+                    target: Some(target),
+                    command: control::Command::Content {
+                        request: control::content::Request::UploadImage { upload_id, offset, total_bytes, bytes },
+                    },
+                };
+                let result = handler.submit(request, tokio::time::Instant::now() + Duration::from_secs(25), &cancel).await;
+                match crate::mcp::area_reply(result) {
+                    CallToolResponse::Complete(reply) => Ok(Payload::Tool(reply)),
+                    _ => Err("Unexpected non-final upload result".into()),
+                }
+            }
             Op::Inspect => {
                 let request = control::Request { command: control::Command::Inspect, target: None };
                 let result =
@@ -181,7 +194,7 @@ pub(super) async fn callbacks(
     }
 }
 async fn serve(window: Arc<Window>, mut pipe: NamedPipeServer,peer:super::pipe::Peer) -> io::Result<()> {
-    let call: Call = from_writer(&mut pipe,&peer, REQUEST).await?;
+    let call = read_call(&mut pipe, &peer).await?;
     // Exactly one request per connection. Local and remote use the same final reply budget.
     let answer = tokio::select! {
         result = window.answer(call, CancellationToken::new()) => result,

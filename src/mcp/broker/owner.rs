@@ -287,7 +287,7 @@ async fn exchange(route: Route, call: Call, ct: CancellationToken) -> Result<Pay
     let (mut pipe, _server_process) = super::connect(&ep)
         .await
         .map_err(|e| format!("Window unavailable before dispatch: {e}"))?;
-    write(&mut pipe, &call, REQUEST).await.map_err(|e| e.to_string())?;
+    write_call(&mut pipe, &call).await.map_err(|e| e.to_string())?;
     let answer: Answer = read(&mut pipe, REPLY)
         .await
         .map_err(|e| format!("Lost window reply; inspect before retrying: {e}"))?;

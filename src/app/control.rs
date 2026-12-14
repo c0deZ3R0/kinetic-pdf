@@ -71,6 +71,7 @@ impl Control {
     #[cfg(feature = "mcp")]
     pub(super) fn clear_assistant_state(&mut self) {
         self.replay = Default::default();
+        self.clip_batches.images.upload = None;
         self.findings_enabled = false;
         self.draft = None;
         self.verified_scale = None;
