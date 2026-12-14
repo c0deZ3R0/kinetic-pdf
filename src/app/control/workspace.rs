@@ -1,4 +1,4 @@
-//! Workspace area - new documents, layout, preferences and saved presets.
+//! Workspace area - new documents, installed fonts, layout, preferences and saved presets.
 //!
 //! Runs `control::workspace::Request` on the UI thread through what the window's
 //! own controls do: the New PDF dialog's `open_blank_pdf`, the View menu's layout
@@ -86,6 +86,18 @@ impl App {
                 Reply::Creating { pages }
             }
             R::ListTools => self.control_tools(),
+            R::ListFonts { family, offset } => {
+                let fonts = text_layout::catalogue();
+                let query = family.unwrap_or_default().to_lowercase();
+                let matches = fonts.installed().iter().filter(|e| e.family.to_lowercase().contains(&query));
+                let total = matches.clone().count();
+                let faces = matches.skip(offset.min(total)).take(100).map(|e| contract::Font {
+                    family: e.family.clone(), postscript: e.postscript.clone(), weight: e.weight,
+                    bold: e.bold, italic: e.italic, restriction: e.restriction.map(str::to_owned), selectable: fonts.selectable(e),
+                }).collect();
+                let next = offset.saturating_add(100);
+                Reply::Fonts { faces, total, next_offset: (next < total).then_some(next) }
+            }
             R::ToolSchema => Reply::Schema { schema: serde_json::from_str(&super::super::tools::Tools::schema_json()).map_err(|e| Error::new(ErrorCode::Failed, e.to_string()))? },
             R::SavePreset(spec) => self.save_preset(spec)?,
             R::RenamePreset { preset, name, group } => self.rename_preset(&preset, name, group)?,

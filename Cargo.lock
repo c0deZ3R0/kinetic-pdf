@@ -3545,6 +3545,7 @@ version = "0.1.0"
 dependencies = [
  "markup-model",
  "skrifa 0.47.0",
+ "write-fonts",
 ]
 
 [[package]]
@@ -4502,6 +4503,17 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+
+[[package]]
+name = "write-fonts"
+version = "0.53.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c2feba63177f6f6b51d646b78fafd5ff65f0581814155eb36ef620133d245c4"
+dependencies = [
+ "font-types",
+ "log",
+ "read-fonts 0.44.0",
+]
 
 [[package]]
 name = "x11rb"

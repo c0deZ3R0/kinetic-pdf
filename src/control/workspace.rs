@@ -1,4 +1,4 @@
-//! Workspace contract - new documents, layout, preferences and saved presets.
+//! Workspace contract - new documents, fonts, layout, preferences and saved presets.
 //!
 //! Plain request and reply data for what surrounds a document rather than what
 //! is in it: creating a blank PDF, how sheets are laid out, the unit system and
@@ -60,6 +60,8 @@ pub enum Request {
     ListTools,
     /// The JSON schema of a tool file, describing every preset setting.
     ToolSchema,
+    /// Installed single-file faces, weights and editable embedding restrictions. Optional family substring and zero-based offset; 100 per page.
+    ListFonts { family: Option<String>, #[serde(default)] offset: usize },
     /// Create a preset from a built-in kind, or update one with `replace`. Does not
     /// select it or draw.
     SavePreset(SavePreset),
@@ -120,6 +122,18 @@ pub struct SavePreset {
     pub replace: bool,
 }
 
+/// No machine-specific file paths cross the control boundary.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Font {
+    pub family: String,
+    pub postscript: String,
+    pub weight: u16,
+    pub bold: bool,
+    pub italic: bool,
+    pub restriction: Option<String>,
+    pub selectable: bool,
+}
+
 /// Units for new measurement scales.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
@@ -155,6 +169,7 @@ pub enum Reply {
         /// Most recent first; open one with `open`.
         recent_files: Vec<String>,
     },
+    Fonts { faces: Vec<Font>, total: usize, next_offset: Option<usize> },
     Tools { saved: Vec<Tool>, available: Vec<Tool> },
     Schema { schema: serde_json::Value },
     /// The preset as saved, the kind it draws, and whether `markups` can place it.
