@@ -1,7 +1,7 @@
 //! Align and space editable objects in displayed sheet axes, independent of zoom.
 //!
 //! PATH: src/app/align.rs
-//! CONSUMED BY: pages.rs selection context menu and drag.rs smart guides.
+//! CONSUMED BY: pages.rs selection menu, control/markups and drag.rs smart guides.
 
 mod guides;
 pub(super) use guides::{snap_move, Guides};
@@ -105,6 +105,8 @@ impl Plan {
         let key = key.and_then(|row| objects.iter().position(|o| o.rows.contains(&row)));
         Some(Self { objects, page: Bounds::from_corners(Pt::new(0.0, 0.0), size), axes, key })
     }
+
+    pub(super) fn object_count(&self) -> usize { self.objects.len() }
 
     pub(super) fn command(&self, session: &Session, axis: usize, op: Operation, reference: Reference) -> Option<Command> {
         let span = |b: Bounds| if axis == 0 { (b.min.x, b.max.x) } else { (b.min.y, b.max.y) };

@@ -1,6 +1,6 @@
 //! What a text box says, and how: paragraphs of runs of text, each run in a
 //! font, size and colour of its own, laid out in the box by the box's own
-//! settings -- alignment, spacing, lists, padding, and whether the text shrinks to fit.
+//! settings -- alignment, spacing, lists, padding, fit or an embedded Markdown theme.
 //!
 //! The box itself is the markup's geometry: its four corners, the text's
 //! bottom left first and on round anticlockwise, as a clip's are. Its border
@@ -39,12 +39,42 @@ impl Flow {
     }
 }
 
+/// Portable snapshot, never a lookup into the author’s profile. Document styles
+/// seed subsequent frames; individual overrides travel with their own frame.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkdownTheme {
+    pub name: String,
+    pub css: String,
+    #[serde(default)]
+    pub document: bool,
+    /// Retain the document default when its last frame gets an individual override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited: Option<ThemeBase>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeBase {
+    pub name: String,
+    pub css: String,
+}
+
+impl MarkdownTheme {
+    pub fn base(&self) -> Option<ThemeBase> {
+        if self.document { Some(ThemeBase { name: self.name.clone(), css: self.css.clone() }) }
+        else { self.inherited.clone() }
+    }
+}
+
 /// A text box's words and how they're set.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TextBox {
     /// In a Markdown frame these paragraphs are the editable source, not the rendered text.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub markdown: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_theme: Option<Box<MarkdownTheme>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<Box<crate::story::Link>>,
     pub paragraphs: Vec<Paragraph>,
     #[serde(default)]
     pub flow: Flow,
@@ -238,7 +268,7 @@ impl VAlign {
 impl TextBox {
     /// A box holding `text`, one paragraph a line of it, all in `format`.
     pub fn plain(text: &str, format: &RunFormat, align: HAlign) -> TextBox {
-        TextBox { markdown: false, paragraphs: paragraphs_of(text, format, align), flow: Flow::default(), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None, callout_control: None }
+        TextBox { markdown: false, markdown_theme: None, link: None, paragraphs: paragraphs_of(text, format, align), flow: Flow::default(), valign: VAlign::Top, padding: default_padding(), fit: true, callout: None, callout_control: None }
     }
 
     pub fn markdown(source: &str) -> Self {

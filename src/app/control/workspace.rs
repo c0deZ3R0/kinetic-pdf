@@ -296,6 +296,9 @@ mod tests {
         let Reply::Tools { saved, available } = run(&mut app, R::ListTools).unwrap() else { panic!() };
         assert_eq!(saved.len(), 2);
         assert!(available.iter().any(|tool| tool.kind == "measure.area"));
+        assert!(available.iter().any(|tool| tool.kind == "text.markdown"));
+        run(&mut app, R::SelectTool { kind: "text.markdown".into() }).unwrap();
+        assert!(app.markdown_tool);
         assert!(matches!(run(&mut app, R::ToolSchema).unwrap(), Reply::Schema { schema } if schema.is_object()));
 
         let rename = |name: Option<&str>, group: Option<&str>| R::RenamePreset { preset: preset("Slab", "Concrete"), name: name.map(Into::into), group: group.map(Into::into) };
@@ -308,6 +311,7 @@ mod tests {
 
         run(&mut app, R::SelectPreset { preset: moved.clone() }).unwrap();
         assert_eq!(app.measure_tool, Some(crate::app::scale::MeasureTool::Area));
+        assert!(!app.markdown_tool);
         run(&mut app, R::SelectTool { kind: "draw.rectangle".into() }).unwrap();
         assert_eq!(run(&mut app, R::SelectTool { kind: "nonsense".into() }).unwrap_err().code, ErrorCode::InvalidParameters);
 

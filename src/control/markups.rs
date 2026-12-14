@@ -1,4 +1,4 @@
-//! Markup contract - read, place, group, edit, reshape and delete markups and measurements.
+//! Markup contract - markup and measurement operations, Markdown frames and theme management.
 //!
 //! Plain request and reply data for one area: live property reads and selective copies,
 //! and everything drawn over a page (measurements,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 
 /// Filter aliases: `kind` reports item names; tool names filter by how an
 /// item was drawn. Both discovery and validation use this table.
-pub const FILTER_KINDS: &[&str] = &["length", "polylength", "area", "perimeter", "count", "angle", "radius", "diameter", "volume", "text", "cloud", "highlight", "pen", "box", "ellipse", "polygon", "line", "arrow", "clip", "drawing", "pin", "measure.length", "measure.polylength", "measure.area", "measure.count", "measure.angle", "measure.radius", "measure.diameter", "text.box", "text.callout", "draw.pen", "draw.rectangle", "draw.ellipse", "draw.polygon", "draw.line", "draw.arrow"];
+pub const FILTER_KINDS: &[&str] = &["length", "polylength", "area", "perimeter", "count", "angle", "radius", "diameter", "volume", "text", "cloud", "highlight", "pen", "box", "ellipse", "polygon", "line", "arrow", "clip", "drawing", "pin", "measure.length", "measure.polylength", "measure.area", "measure.count", "measure.angle", "measure.radius", "measure.diameter", "text.box", "text.markdown", "text.callout", "draw.pen", "draw.rectangle", "draw.ellipse", "draw.polygon", "draw.line", "draw.arrow"];
 
 #[cfg(feature = "mcp")]
 fn kinds_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
@@ -95,7 +95,21 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
-    /// Measure a proposed text.box or text.callout placement without editing. Bounds are [left,top,right,bottom] in points from the box's top left, y down, before clipping.
+    /// Inspect any Markdown frame: ordered IDs, source owner first, and unresolved overflow.
+    MarkdownFlow { id: String },
+    /// Link in explicit reading order. Include the head first and all existing members, followed by empty text.markdown frames on the same or later sheets. Insert <!-- pagebreak --> on a line by itself for a new sheet.
+    LinkMarkdown { ids: Vec<String>, #[serde(default)] validate_only: bool },
+    /// Detach the entire chain. Keep its full source on the first frame, leaving empty continuation boxes.
+    UnlinkMarkdown { id: String, #[serde(default)] validate_only: bool },
+    /// Append one continuation sheet after the last frame, or enough sheets to fit with automatic:true. Default size matches the last sheet; margin defaults to 48pt. Validate first to see the page count.
+    ContinueMarkdown { id: String, margin: Option<f32>, size: Option<[f32; 2]>, #[serde(default)] automatic: bool, #[serde(default)] validate_only: bool },
+    /// Built-in and user Markdown stylesheets and the default for new documents.
+    ListThemes,
+    /// Apply a named Markdown theme, or supply inline css. Choose ids/current_selection OR document:true for all frames including future frames. One undo step.
+    ApplyTheme { name: String, css: Option<String>, ids: Option<Ids>, #[serde(default)] document: bool, #[serde(default)] validate_only: bool },
+    /// Explicitly save a named Markdown theme in the user profile, not the PDF. Set replace to overwrite. Supports body, p, h1–h6, li, blockquote, code; font-family, font-size (pt), font-weight, font-style, line-height, margin-bottom (pt), color (#RRGGBB).
+    SaveTheme { name: String, css: String, #[serde(default)] replace: bool, #[serde(default)] make_default: bool, #[serde(default)] validate_only: bool },
+    /// Measure a proposed text.markdown, text.box or text.callout placement without editing. Bounds are [left,top,right,bottom] in points from the box's top left, y down, before clipping.
     MeasureText { item: Placement },
     /// Read live edit-shaped properties for 1–16 ids, or the current selection if ids is omitted.
     /// Optional fields are edit paths, e.g. settings.style.fill, settings.style.fill_opacity,
@@ -131,6 +145,8 @@ pub enum Request {
         #[serde(default)]
         validate_only: bool,
     },
+    /// Align on a one-based displayed sheet. Groups move as units. Use selection, page, or key (key_id must belong to the selection). Distribution requires three objects and no key.
+    Align { ids: Ids, page: u32, mode: Alignment, #[serde(default)] reference: AlignReference, key_id: Option<String>, #[serde(default)] validate_only: bool },
     /// Group editable same-page markups as one undoable edit. Includes all members of touched groups.
     Group { ids: Ids },
     /// Dissolve each touched group, keeping members editable, in place and in order.
@@ -173,12 +189,25 @@ pub enum Request {
     Discard,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Alignment { Left, CenterX, Right, Top, CenterY, Bottom, DistributeHorizontal, DistributeVertical }
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum AlignReference { #[default] Selection, Page, Key }
+
 impl Request {
     /// Document writes: they need the latest target and may be wrapped in `once`.
     /// A `validate_only` batch changes nothing, so it is not a write.
     pub fn mutates(&self) -> bool {
         match self {
-            Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
+            Request::ListThemes | Request::MarkdownFlow { .. } => false,
+            Request::LinkMarkdown { validate_only, .. } | Request::UnlinkMarkdown { validate_only, .. } | Request::ContinueMarkdown { validate_only, .. } |
+            Request::SaveTheme { validate_only, .. } | Request::ApplyTheme { validate_only, .. } |
+            Request::Align { validate_only, .. } | Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Group { .. } | Request::Ungroup { .. } | Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
             Request::MeasureText { .. } | Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
@@ -309,10 +338,10 @@ impl Anchor {
 pub struct Placement {
     /// Override the Name column for the new item (not the text body or description).
     pub name: Option<String>,
-    /// Partial preset settings applied before the explicit name and colour overrides.
+    /// Partial preset settings applied before the explicit name and colour overrides. For text.markdown, settings.markdown_theme accepts {name, css?}; omit css to use a saved or built-in style.
     pub settings: Option<serde_json::Value>,
     /// Built-in tool kind from workspace `list_tools`, such as `measure.area`, `draw.rectangle`,
-    /// `text.box`, `highlight` or `pin`; keeps current style, layer and measurement settings,
+    /// `text.box`, `highlight` or `pin`; use `text.markdown` with Markdown source in `label` and two opposite corners for an editable Markdown frame. Other kinds: keeps current style, layer and measurement settings,
     /// but starts with blank name, description, status and item code.
     /// Supply `kind`, `preset`, or both when they agree.
     #[serde(default)]
@@ -478,6 +507,12 @@ pub struct Item {
     /// Original, unrendered text for editable Markdown boxes only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub markdown_source: Option<String>,
+    /// Source owner for linked Markdown frames. Read markdown_flow for order and overflow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_head: Option<String>,
+    /// Embedded CSS snapshot. Absence on a Markdown frame means the Kinetic default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub markdown_theme: Option<Box<markup_model::text::MarkdownTheme>>,
     /// First displayed sheet showing it; absent when no sheet does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page: Option<u32>,
@@ -633,6 +668,9 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    MarkdownFlow { ids: Vec<String>, overflow: bool, new_pages: usize, validate_only: bool },
+    Themes { themes: std::collections::BTreeMap<String, String>, default: String },
+    ThemeSaved { name: String, make_default: bool },
     TextMeasured {
         bounds: [f32; 4], line_count: usize, scale: f32,
         overflow: bool, overflow_x: bool, overflow_y: bool,

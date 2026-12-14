@@ -54,7 +54,7 @@ impl Page {
             return Err(Error::Invalid("Invalid Markdown page dimensions or margins".into()));
         }
         let parsed = markdown::parse(source);
-        let layout = parsed.layout(width, catalogue());
+        let layout = parsed.single_frame(width, height, catalogue(), &markdown::Theme::default());
         if layout.overflows(width, height) {
             return Err(Error::Invalid("Markdown exceeds the single page; no text was clipped".into()));
         }

@@ -1,4 +1,4 @@
-//! Produce a Markdown page on stdout; --editable puts the report in a live frame.
+//! Produce a Markdown page on stdout; --editable creates a frame, --report adds its CSS snapshot.
 //!
 //! PATH: crates/pdf-io/examples/markdown_page.rs
 //! CONSUMED BY: developers checking selectable page text in independent readers.
@@ -42,11 +42,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let page = Page::new(if editable { "" } else { REPORT }, [595., 842.], 52.)?;
     if editable {
         use markup_model::{Geometry, Markup, MarkupKind, Pt, ScaleStore, TextBox};
-        let pts = vec![Pt::new(48., 305.), Pt::new(547., 305.), Pt::new(547., 794.), Pt::new(48., 794.)];
+        let pts = vec![Pt::new(48., 48.), Pt::new(547., 48.), Pt::new(547., 794.), Pt::new(48., 794.)];
         let mut frame = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
         frame.style.width = 0.;
         frame.style.fill = None;
-        frame.extras.text = Some(TextBox::markdown(REPORT));
+        let mut words = TextBox::markdown(REPORT);
+        if std::env::args().any(|arg| arg == "--report") {
+            words.markdown_theme = Some(Box::new(markup_model::text::MarkdownTheme {
+                name: "Report".into(), css: include_str!("../../../assets/themes/report.css").into(), document: true, inherited: None,
+            }));
+        }
+        frame.extras.text = Some(words);
         let bytes = pdf_io::append(page.bytes().to_vec(), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&frame], ..Default::default() }, 0)?;
         std::io::stdout().lock().write_all(&bytes)?;
     } else {

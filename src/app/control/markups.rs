@@ -1,4 +1,4 @@
-//! Markups area - read, place, group, edit, reshape, delete and select markups and measurements.
+//! Markups area - markup operations, measurement edits and named Markdown themes.
 //!
 //! Runs `control::markups::Request` on the UI thread through the same Session
 //! commands and guards as the UI: edits need an editable document, refuse items on
@@ -31,6 +31,11 @@ pub(super) use preview::Draft;
 
 /// One edit, placement or geometry change that failed, by its position in the batch.
 pub(super) type Failure = (usize, Error);
+
+fn flow_reply(result: Result<stories::Report, String>, validate_only: bool) -> Result<Reply, Error> {
+    let stories::Report { ids, overflow, pages } = result.map_err(invalid)?;
+    Ok(Reply::MarkdownFlow { ids, overflow, new_pages: pages, validate_only })
+}
 
 /// An item kind as the contract names it: `area`, `count`, `box`, `text`, ...
 fn kind_name(kind: markup_model::MarkupKind) -> String {
@@ -141,6 +146,46 @@ impl App {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
+            R::MarkdownFlow { id } => {
+                self.control_measurements_ready()?;
+                let id = MarkupId::from_nm(&id).ok_or_else(|| invalid("Expected Markdown frame id"))?;
+                flow_reply(stories::inspect(self.control_document()?, id), false)?
+            }
+            R::LinkMarkdown { ids, validate_only } => {
+                self.control_measurements()?;
+                check_batch(ids.len(), markup_model::story::MAX_FRAMES)?;
+                let ordered = ids.iter().map(|id| self.editable_measure(id).map(|m| m.id)).collect::<Result<Vec<_>,_>>()?;
+                flow_reply(stories::link(self.doc.as_mut().unwrap(), &ordered, validate_only), validate_only)?
+            }
+            R::UnlinkMarkdown { id, validate_only } => {
+                self.control_measurements()?;
+                let id = self.editable_measure(&id)?.id;
+                flow_reply(stories::unlink(self.doc.as_mut().unwrap(), id, validate_only), validate_only)?
+            }
+            R::ContinueMarkdown { id, margin, size, automatic, validate_only } => {
+                self.control_measurements()?;
+                let id = self.editable_measure(&id)?.id;
+                flow_reply(stories::extend(self.doc.as_mut().unwrap(), id, margin.unwrap_or(48.), size, automatic, validate_only), validate_only)?
+            }
+            R::ListThemes => {
+                let library = themes::Library::load();
+                Reply::Themes { themes: library.themes, default: library.default.unwrap_or_else(|| themes::DEFAULT.into()) }
+            }
+            R::SaveTheme { name, css, replace, make_default, validate_only } => {
+                self.control_idle()?;
+                themes::Library::save(&name, &css, replace, make_default, validate_only).map_err(invalid)?;
+                if validate_only { checks(1, &[]) } else { Reply::ThemeSaved { name, make_default } }
+            }
+            R::ApplyTheme { name, css, ids, document, validate_only } => {
+                self.control_measurements()?;
+                if ids.is_some() == document { return Err(invalid("Supply ids or document:true, not both")); }
+                let css = themes::resolve(&name, css).map_err(invalid)?;
+                let targets = ids.map(|ids| self.rows_of(&self.resolve_markup_ids(ids))?.into_iter().map(|row| match row {
+                    RowId::Measure(id) => Ok(id), _ => Err(invalid("Expected Markdown frames")),
+                }).collect::<Result<Vec<_>, Error>>()).transpose()?;
+                let ids = themes::apply(self.doc.as_mut().unwrap(), targets.as_deref(), &name, &css, validate_only).map_err(invalid)?;
+                if validate_only { checks(ids.len(), &[]) } else { Reply::Edited { ids } }
+            }
             R::MeasureText { item } => self.measure_text_placement(&item)?,
             R::Properties { ids, fields, compact } => self.markup_properties(ids.map(|i| self.resolve_markup_ids(i)), &fields, compact)?,
             R::CopyProperties { source, ids, fields, validate_only } => self.copy_properties(&source, self.resolve_markup_ids(ids), &fields, validate_only)?,
@@ -148,6 +193,7 @@ impl App {
             R::Replace { ids, items, validate_only } => self.place_or_replace(items, Some(self.resolve_markup_ids(ids)), validate_only)?,
             R::Edit { items, validate_only } => self.edit_markups(items, validate_only)?,
             R::Reshape { items, validate_only } => self.reshape_markups(items, validate_only)?,
+            R::Align { ids, page, mode, reference, key_id, validate_only } => self.align_markups(self.resolve_markup_ids(ids), page, mode, reference, key_id, validate_only)?,
             R::Group { ids } => self.group_markups(self.resolve_markup_ids(ids), true)?,
             R::Ungroup { ids } => self.group_markups(self.resolve_markup_ids(ids), false)?,
             R::Delete { ids } => self.delete_markups(self.resolve_markup_ids(ids))?,
@@ -279,6 +325,9 @@ impl App {
         let measure = markup_model::MarkupId::from_nm(id)
             .and_then(|id| session.measures().get(id))
             .ok_or_else(|| Error::new(ErrorCode::NotFound, format!("No measurement or shape has id {id}; list markups again")))?;
+        if measure.extras.text.as_ref().is_some_and(|t| t.link.is_some()) && !session.story_editable(measure) {
+            return Err(invalid("A linked Markdown frame is missing, hidden or locked"));
+        }
         if !session.layers().is_editable(measure) {
             let path = session.layers().path(measure.layer);
             return Err(Error::new(ErrorCode::Unavailable, format!("{id} is on hidden or locked layer {path}; show and unlock it first")));

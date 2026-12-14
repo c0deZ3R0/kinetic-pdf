@@ -135,6 +135,11 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
     let result = quantities(m, None);
     let mut kpdf = crate::write::kpdf(m, &result, None, None);
     kpdf.set("Corners", crate::values::points(corners));
+    // A cheap integrity check for structural saves, without parsing source or fonts.
+    if let Some(link) = &words.link {
+        kpdf.set("Story", Object::string_literal(link.head.as_bytes()));
+        kpdf.set("Frame", link.index as i64);
+    }
     let json = serde_json::to_string(words).map_err(|e| Error::Invalid(format!("the text: {e}")))?;
     kpdf.set("Text", text(&json));
     d.set("KPDF", kpdf);

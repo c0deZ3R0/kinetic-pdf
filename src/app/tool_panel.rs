@@ -157,6 +157,7 @@ impl App {
                     Tab::Layers => self.layers_body(ui),
                     Tab::Pins => self.pins_body(ui),
                     Tab::Signatures => self.signatures_body(ui),
+                    Tab::Markdown => self.markdown_panel(ui),
                     Tab::Tools => self.saved_tools_body(ui),
                     Tab::Details => {
                         ui.spacing_mut().interact_size.y = 28.0;

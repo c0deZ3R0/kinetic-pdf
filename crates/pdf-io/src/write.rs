@@ -147,6 +147,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
     };
 
     let mut by_page: HashMap<ObjectId, AnnotationChanges> = HashMap::new();
+    let mut reading_order = HashMap::new();
     for gone in removed {
         by_page.entry(page_id(gone.page)?).or_default().removed.insert(&gone.nm);
     }
@@ -179,6 +180,11 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 
     for &m in markups {
         let page = page_id(m.page)?;
+        if let Some(link) = markup_model::story::link(m) {
+            if link.story.is_none() { return Err(Error::Invalid("Cannot rewrite an incomplete Markdown chain".into())); }
+            let name = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
+            reading_order.insert(name, (&link.head, link.index));
+        }
         let annot = match m.kind {
             MarkupKind::Clip => clip_annotation(&mut update, m, page, now_ms)?,
             MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, &mut by_page.entry(page).or_default().search)?,
@@ -212,7 +218,9 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         }
         changes.added.push(Some(update.new_document.add_object(annot).into()));
     }
-    for (page, changes) in by_page {
+    for (page, mut changes) in by_page {
+        // Annotation stacking is independent of the selectable text's reading order.
+        if !reading_order.is_empty() { changes.search.sort_by_key(|(nm, _)| reading_order.get(nm).copied()); }
         changes.apply(&mut update, page)?;
     }
 

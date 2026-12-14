@@ -1,5 +1,8 @@
 //! Highlight colours, the popup that edits a highlight and its note, the notes
-//! panel, and the author name kept between runs.
+//! panel, author preferences and document undo including paired story pages.
+//!
+//! PATH: src/app/notes.rs
+//! CONSUMED BY: viewer, highlight tools and undo dispatch.
 
 use super::*;
 
@@ -294,7 +297,16 @@ impl App {
     /// or markup may be what goes.
     pub(super) fn undo(&mut self, redo: bool) {
         let Some(doc) = self.doc.as_mut() else { return };
+        let paired = doc.session.story_sheet_step(redo);
+        if paired.is_some() && (paired != doc.arrange.story_sheet_step(redo) || self.lifecycle.status() != Status::Idle) {
+            self.toast("Finish or undo later sheet changes before changing the Markdown pages".into());
+            return;
+        }
         let done = if redo { doc.session.redo() } else { doc.session.undo() };
+        if done && paired.is_some() {
+            if redo { doc.arrange.redo(); } else { doc.arrange.undo(); }
+            self.ctx.request_repaint();
+        }
         if done {
             self.popup = None;
             let session = &doc.session;

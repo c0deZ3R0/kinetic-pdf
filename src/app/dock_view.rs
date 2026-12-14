@@ -108,6 +108,7 @@ fn tab_icon(tab: Tab, kept: usize) -> (Icon, String) {
         Tab::Scale => (Icon::Scale, "Scale — what this page measures at"),
         Tab::Layers => (Icon::Layers, "Layers — show, lock and order what is drawn"),
         Tab::Pins => (Icon::Pin, "Pins — shortcuts to places in this document"),
+        Tab::Markdown => (Icon::Markdown, "Markdown — edit source with live page preview"),
         Tab::Signatures => (Icon::Signature, "Signatures — create/import a digital ID, sign a copy or verify"),
     };
     (icon, text.to_owned())

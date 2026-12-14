@@ -1,4 +1,4 @@
-//! Group markup gesture regression through the production App frame.
+//! Group and Markdown gesture regressions through the production App frame.
 //!
 //! Drives selection, alignment, group transforms, context menus and history without a native
 //! window. Reopens a saved takeoff to check group geometry and the Quantities dock.
@@ -90,6 +90,37 @@ impl Viewer {
     fn session(&self) -> &Session {
         &self.app.doc.as_ref().unwrap().session
     }
+}
+
+#[test]
+fn markdown_click_updates_open_panel_and_double_click_types_on_the_sheet() {
+    let (mut app, ctx) = app_with_a_document();
+    let doc = app.doc.as_mut().unwrap();
+    doc.geometry[0] = Some(PageGeometry { rotation: 0, bounds: PdfBox { left: 0., bottom: 0., right: 600., top: 800. } });
+    let pts = vec![Pt::new(80., 450.),Pt::new(380.,450.),Pt::new(380.,680.),Pt::new(80.,680.)];
+    let mut m = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
+    m.extras.text = Some(markup_model::TextBox::markdown("# Original"));
+    let id = m.id;
+    doc.session.apply(Command::AddMeasure(Box::new(m)));
+    app.show_tool_panel(super::dock::Tab::Markdown);
+    let mut v = Viewer { app, ctx, frame: eframe::Frame::_new_kittest() };
+    for _ in 0..4 { v.frame(Modifiers::NONE, []); }
+    let pos = v.at(Pt::new(170., 620.));
+    v.click(pos, PointerButton::Primary, Modifiers::NONE);
+    v.frame(Modifiers::NONE, []);
+    let editing = v.app.text_editing.as_ref().expect("single click shows source");
+    assert_eq!(editing.text, "# Original");
+    assert!(!editing.screen.is_positive());
+    v.click(pos, PointerButton::Primary, Modifiers::NONE);
+    for _ in 0..3 { v.frame(Modifiers::NONE, []); }
+    assert!(v.app.text_editing.as_ref().expect("inline editor").screen.contains(pos));
+    v.frame(Modifiers::NONE, [Event::Text(" revision".into())]);
+    let source = |v: &Viewer| v.session().measures().get(id).unwrap().extras.text.as_ref().unwrap().text();
+    assert!(source(&v).contains("revision"));
+    v.key(Key::Enter);
+    assert!(v.app.text_editing.is_none());
+    v.app.undo(false);
+    assert_eq!(source(&v), "# Original");
 }
 
 #[test]

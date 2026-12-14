@@ -1,7 +1,7 @@
 //! Reversible colour adjustments and closed polygon masks for imported raster clips.
 //!
 //! PATH: src/image_import/effects.rs
-//! CONSUMED BY: src/app/insert_image.rs background jobs and image editor preview.
+//! CONSUMED BY: app insert_image and control/content/image jobs, image editor preview.
 //! The displayed /Im references its unmodified source, never an earlier derivative.
 //! Both travel in the stamp's resources through save, copy, crop and reopening.
 
@@ -28,7 +28,7 @@ impl Default for Effects {
 }
 
 impl Effects {
-    fn validate(&self) -> Result<(), ImportError> {
+    pub(crate) fn validate(&self) -> Result<(), ImportError> {
         let unit = |v: &f32| (0.0..=1.0).contains(v);
         if !unit(&self.opacity) || !unit(&self.strength) || !(-1.0..=1.0).contains(&self.brightness)
             || !(0.0..=2.0).contains(&self.contrast) || !(0.0..=2.0).contains(&self.saturation)

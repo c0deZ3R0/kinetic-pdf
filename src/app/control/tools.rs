@@ -29,6 +29,10 @@ impl App {
                     settings: serde_json::to_value(self.tools.settings(key)).unwrap(),
                 })
             })
+            .chain(std::iter::once(api::workspace::Tool {
+                name: "Markdown frame".into(), group: String::new(), kind: "text.markdown".into(),
+                settings: serde_json::json!({}),
+            }))
             .collect();
         let saved = (0..self.tools.saved_count())
             .filter_map(|at| self.tools.saved_tool(at))
@@ -77,6 +81,7 @@ impl App {
     }
 
     pub(super) fn control_select_tool(&mut self, kind: &str) -> std::result::Result<(), Error> {
+        if kind == "text.markdown" { self.take_up_markdown(); return Ok(()); }
         let key = ToolKey::from_stored(kind).ok_or_else(|| invalid("Unknown tool kind"))?;
         match key {
             ToolKey::Pin => self.take_up_pin(),

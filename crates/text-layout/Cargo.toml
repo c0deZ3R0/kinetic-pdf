@@ -8,6 +8,7 @@ publish = false
 
 [dependencies]
 markup-model = { path = "../markup-model" }
+cssparser = { version = "0.36", default-features = false }
 pulldown-cmark = { version = "0.13", default-features = false }
 # Glyphs, advances and metrics from TrueType and OpenType fonts, as gpu-lines
 # reads them. Pure Rust.

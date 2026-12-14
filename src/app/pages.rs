@@ -1321,7 +1321,6 @@ impl App {
             // older tools sit above clips, which are pictures laid on the page,
             // and below everything else.
             if let Some(g) = geometry {
-                let editing = self.text_editing.as_ref().map(|e| e.id);
                 let mut drawings_done = false;
                 for (pass, items) in measure::stack_runs(doc, page) {
                     if pass != measure::Pass::Clips && !std::mem::replace(&mut drawings_done, true) {
@@ -1330,7 +1329,7 @@ impl App {
                     match pass {
                         measure::Pass::Clips => clip::paint_clips_with_draft(painter, self.gpu.as_ref(), &mut self.clipping.drawings, rect, &g, screen_view, individual, &picked_measures, now, &items, crop.and_then(|draft| draft.for_sheet(sheet))),
                         measure::Pass::Shapes => paint_measurements(painter, doc, page, rect, &g, &painting, &items),
-                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, editing, &items, settling),
+                        measure::Pass::Text => text::paint_text_boxes(painter, &mut self.text_fonts, rect, &g, individual, &picked_measures, self.text_editing.as_ref(), &items, settling),
                     }
                 }
                 if !drawings_done {
@@ -1783,13 +1782,22 @@ impl App {
                 // of a group. Text is opened for typing; pictures for cropping.
                 let edit = (double_clicked && !ctrl && self.handle_at(sheet, pos).is_none()).then(|| self.select_at(sheet, pos)).flatten();
                 match edit {
-                    Some(SelectHit::Measure(id, _)) if !self.is_grouped_markup(id) && self.text_box_at(sheet, pos) == Some(id) => self.edit_text(id),
+                    Some(SelectHit::Measure(id, _)) if !self.is_grouped_markup(id) && self.text_box_at(sheet, pos) == Some(id) => self.open_text_editor(id, Some(sheet), true),
                     Some(SelectHit::Measure(id, _)) if self.doc.as_ref().is_some_and(|doc| picked::can_select_count(&doc.session, id)) => self.select_all_count_items(id),
                     Some(SelectHit::Measure(id, hit)) if focused && !matches!(hit, markup_model::Hit::Vertex { .. }) && self.can_crop(id) => {
                         self.current_page = sheet;
                         self.start_crop(id);
                     }
-                    _ => self.click_to_pick(sheet, pos, ctrl),
+                    _ => {
+                        self.click_to_pick(sheet, pos, ctrl);
+                        if !ctrl && self.prefs.dock.is_visible(dock::Tab::Markdown) {
+                            if let [RowId::Measure(id)] = self.picked_rows().as_slice() {
+                                if self.doc.as_ref().and_then(|d| d.session.measures().get(*id)).and_then(markup_model::story::words).is_some() && !self.is_grouped_markup(*id) {
+                                    self.open_text_editor(*id, None, false);
+                                }
+                            }
+                        }
+                    }
                 }
             } else if self.clipping.tool.is_some() {
                 // Clicks go round a polygon; a drag draws a box instead.

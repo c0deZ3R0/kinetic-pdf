@@ -65,7 +65,7 @@ impl App {
             (Some(kind), _) => kind.to_owned(),
             (None, Some(saved)) => saved.key.clone(),
         };
-        let key = ToolKey::from_stored(&kind).ok_or_else(|| invalid(format!("Unknown tool kind {kind}; list_tools gives the kinds")))?;
+        let key = ToolKey::from_stored(if kind == "text.markdown" { "text.box" } else { &kind }).ok_or_else(|| invalid(format!("Unknown tool kind {kind}; list_tools gives the kinds")))?;
         if !key.supports_placement() {
             return Err(Error::new(ErrorCode::Unsupported, "This tool does not create a standalone markup"));
         }
@@ -84,7 +84,11 @@ impl App {
 
     pub(super) fn configured_placement(&self, item: &Placement) -> Result<(ToolKey, String, ToolSettings), Error> {
         let (key, kind, settings) = self.placement_tool(item.kind.as_deref(), item.preset.as_ref())?;
-        let mut settings = super::super::tools::configured_tool(key, settings, item.settings.clone())?;
+        let mut patch = item.settings.clone();
+        if kind == "text.markdown" {
+            if let Some(obj) = patch.as_mut().and_then(|v| v.as_object_mut()) { obj.remove("markdown_theme"); }
+        }
+        let mut settings = super::super::tools::configured_tool(key, settings, patch)?;
         if let Some(name) = &item.name {
             check_label(name)?;
             if key == ToolKey::Highlight || (key == ToolKey::Pin && !item.label.is_empty()) {
@@ -144,11 +148,33 @@ impl App {
                 let kind = tool.kind().ok_or_else(|| invalid("This tool does not make a measurement"))?;
                 Object::Shape(Box::new(measurement(kind, &resolved.points, file_page)?))
             }
-            ToolKey::Text { arrow } => Object::Shape(Box::new(text_box(arrow, &resolved.points, geometry, &settings, &item.label, file_page)?)),
+            ToolKey::Text { arrow } => {
+                // Markdown allows an empty destination. The temporary body is replaced after styling.
+                let body = if kind == "text.markdown" { "Markdown" } else { &item.label };
+                Object::Shape(Box::new(text_box(arrow, &resolved.points, geometry, &settings, body, file_page)?))
+            }
             ToolKey::Draw(drawn) => Object::Shape(Box::new(drawing(drawn, &resolved.points, file_page)?)),
         };
         let object = match object {
-            Object::Shape(shape) => Object::Shape(Box::new(styled(*shape, &settings, &item.label)?)),
+            Object::Shape(shape) => {
+                let mut shape = styled(*shape, &settings, &item.label)?;
+                if kind == "text.markdown" {
+                    let words = if let Some(value) = item.settings.as_ref().and_then(|v| v.get("markdown_theme")) {
+                        #[derive(serde::Deserialize)]
+                        #[serde(deny_unknown_fields)]
+                        struct Style { name: String, css: Option<String> }
+                        let Style { name, css } = serde_json::from_value(value.clone()).map_err(|e| invalid(e.to_string()))?;
+                        let css = themes::resolve(&name, css).map_err(invalid)?;
+                        themes::validate(&name, &css).map_err(invalid)?;
+                        let mut words = themes::new_frame(self.control_document()?, &item.label);
+                        let inherited = words.markdown_theme.as_ref().and_then(|t| t.base());
+                        words.markdown_theme = Some(Box::new(markup_model::text::MarkdownTheme { name, css, document: false, inherited }));
+                        words
+                    } else { themes::new_frame(self.control_document()?, &item.label) };
+                    shape.extras.text = Some(words);
+                }
+                Object::Shape(Box::new(shape))
+            },
             other => other,
         };
         // A highlight from two corners is shown, and committed, as its band.

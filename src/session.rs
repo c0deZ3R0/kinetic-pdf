@@ -3,7 +3,8 @@
 //! The UI never edits them directly: it hands the session a `Command`, which
 //! the session applies and remembers, so any change can be undone and redone.
 //! Structural group edits change membership, names and orientation metadata
-//! in the modern markup store without rewriting member geometry.
+//! in the modern markup store without rewriting member geometry. Linked text edits
+//! refresh all dependent frame snapshots in the same undo step.
 //! Save plans are diffed against the saved state, including scale changes
 //! that affect measurement appearances, so undoing back to the saved state
 //! leaves nothing to save. An open split path plans replacements on one page
@@ -22,6 +23,7 @@
 //! CONSUMED BY: app and session tests; persistent signature protection is
 //! independent of temporary save/failure editing blocks. Hydration remains allowed.
 
+mod story;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 use markup_model::split::{split_markup, SplitResult};
@@ -172,6 +174,7 @@ enum GroupEdit {
 
 #[derive(Clone, Debug)]
 enum Step {
+    StorySheets(usize),
     PageLabels { before: Vec<Option<String>>, after: Vec<Option<String>> },
     Pinned { before: Vec<crate::pins::Pin>, after: Vec<crate::pins::Pin> },
     MovedPin { id: String, before: [f32; 2], after: [f32; 2] },
@@ -847,10 +850,12 @@ impl Session {
     }
 
     /// Applies a command, and gives the uids of anything it added.
-    pub fn apply(&mut self, command: Command) -> Vec<u64> {
+    pub fn apply(&mut self, mut command: Command) -> Vec<u64> {
         if !self.can_edit() { return Vec::new(); }
+        let mut affected = Vec::new();
+        if !self.story_inputs(&mut command, &mut affected) { return Vec::new(); }
         let (step, added) = self.perform(command);
-        if let Some(step) = step {
+        if let Some(step) = step.and_then(|s| self.update_stories(s, affected)) {
             self.merging = false;
             self.undo.push_back(step);
             if self.undo.len() > HISTORY {
@@ -1099,6 +1104,7 @@ impl Session {
                     self.erasures.remove(at);
                 }
             }
+            Step::StorySheets(_) => {},
             Step::Batch(steps) => steps.iter().rev().for_each(|step| self.step_back(step)),
             Step::Moved { uid, by } => {
                 self.shift(*uid, [-by[0], -by[1]]);
@@ -1142,6 +1148,7 @@ impl Session {
             }
             Step::Grouped { before, after } => self.set_groups(before, Some(after)),
             Step::Erased(erasure) => self.push_erasure((**erasure).clone()),
+            Step::StorySheets(_) => {},
             Step::Batch(steps) => steps.iter().for_each(|step| self.step_forward(step)),
             Step::Moved { uid, by } => {
                 self.shift(*uid, *by);
@@ -1158,7 +1165,7 @@ impl Session {
                 Step::Removed(uid) => {
                     wanted.insert(*uid);
                 }
-                Step::PageLabels { .. } | Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Grouped { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
+                Step::StorySheets(_) | Step::PageLabels { .. } | Step::Edited { .. } | Step::Restyled { .. } | Step::Scaled { .. } | Step::Layered { .. } | Step::Pinned { .. } | Step::MovedPin { .. } | Step::Grouped { .. } | Step::Moved { .. } | Step::Reshaped { .. } | Step::Erased(_) => {}
                 Step::Measured { id, .. } => {
                     measures.insert(*id);
                 }

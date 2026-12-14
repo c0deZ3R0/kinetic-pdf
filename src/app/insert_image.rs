@@ -171,7 +171,7 @@ impl App {
         self.update_image(id, art, false)
     }
 
-    fn update_image(&mut self, id: MarkupId, art: ClipArt, keep_crop: bool) -> bool {
+    pub(super) fn update_image(&mut self, id: MarkupId, art: ClipArt, keep_crop: bool) -> bool {
         if !self.can_replace_image(id) { return false; }
         let doc = self.doc.as_mut().unwrap();
         let mut changed = doc.session.measures().get(id).unwrap().clone();

@@ -1,7 +1,12 @@
-//! Markdown source to inert blocks and native formatted runs. No HTML renderer or asset loading.
+//! Markdown source to inert blocks and themed native runs across linked frames. No HTML renderer or asset loading.
 //!
 //! PATH: crates/text-layout/src/markdown.rs
 //! CONSUMED BY: structured page layout, PDF generation and authoring previews.
+
+mod theme;
+mod flow;
+pub use flow::{fragment, linked, paginate, Pagination};
+pub use theme::Theme;
 
 use std::ops::Range;
 use markup_model::{HAlign, Paragraph, Run, RunFormat};
@@ -14,6 +19,7 @@ pub enum Kind {
     Body,
     Heading(u8),
     Code,
+    PageBreak,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -107,6 +113,10 @@ pub fn parse(source: &str) -> Document {
             Event::Code(text) => b.push(&text, &range, true),
             Event::SoftBreak => b.push(" ", &range, false),
             Event::HardBreak => b.push("\n", &range, false),
+            Event::Html(html) if html.trim().eq_ignore_ascii_case("<!-- pagebreak -->") => {
+                b.finish();
+                b.doc.blocks.push(Block { kind: Kind::PageBreak, source: range, ..Default::default() });
+            }
             Event::Html(html) | Event::InlineHtml(html) => {
                 b.doc.warnings.push((range.clone(), "HTML displayed literally"));
                 b.push(&html, &range, false);
@@ -121,34 +131,64 @@ pub fn parse(source: &str) -> Document {
     b.doc
 }
 
+pub(crate) struct StyledBlock<'a> {
+    pub block: &'a Block,
+    pub paragraphs: Vec<(Paragraph, Vec<bool>)>,
+    pub format: RunFormat,
+    pub spacing: f32,
+    pub after: f32,
+}
+
 /// Default formatting is separate from the source tree so reflow never reparses Markdown.
 impl Document {
     pub fn layout(&self, width: f32, fonts: &Catalogue) -> Laid {
-        let blocks = self.blocks.iter().map(|block| {
+        static DEFAULT: std::sync::LazyLock<Theme> = std::sync::LazyLock::new(Theme::default);
+        self.layout_with_theme(width, fonts, &DEFAULT)
+    }
+
+    /// Only for the same source and identical metrics. No glyph lookup or line breaking.
+    pub fn recolour(&self, layout: &mut Laid, theme: &Theme) {
+        let mut current = None;
+        let mut colour = [0.; 3];
+        for word in layout.lines.iter_mut().flat_map(|l| &mut l.words) {
+            if current != Some(word.ink) {
+                let Some(block) = self.blocks.get((word.ink >> 1) as usize) else { continue };
+                let mut style = theme.block(block);
+                if word.ink & 1 != 0 { theme.apply_code(&mut style); }
+                colour = style.format.colour;
+                current = Some(word.ink);
+            }
+            word.colour = colour;
+        }
+    }
+
+    pub fn layout_with_theme(&self, width: f32, fonts: &Catalogue, theme: &Theme) -> Laid {
+        crate::layout::structured(self.styled(theme), width, fonts)
+    }
+
+    pub(crate) fn styled<'a>(&'a self, theme: &'a Theme) -> impl Iterator<Item = StyledBlock<'a>> {
+        self.blocks.iter().map(|block| {
+            let style = theme.block(block);
             let mut paragraphs = Vec::new();
             let mut runs = Vec::new();
+            let mut inline = Vec::new();
             for span in &block.spans {
-                let mut format = RunFormat { bold: span.strong, italic: span.emphasis, ..RunFormat::default() };
-                if let Kind::Heading(level) = block.kind {
-                    format.size = [26., 22., 18., 16., 14., 12.][level.clamp(1, 6) as usize - 1];
-                    format.bold = true;
-                }
-                if block.quotes > 0 { format.colour = [0.25, 0.32, 0.43]; }
-                if span.code {
-                    format.font = "Consolas".into();
-                    format.size *= 0.92;
-                }
+                let mut run = style.clone();
+                if span.code && block.kind != Kind::Code { theme.apply_code(&mut run); }
+                let mut format = run.format;
+                format.bold |= span.strong;
+                format.italic |= span.emphasis;
                 for part in span.text.split_inclusive('\n') {
+                    inline.push(span.code && block.kind != Kind::Code);
                     runs.push(Run { text: part.trim_end_matches(['\r', '\n']).replace('\t', "    "), format: format.clone() });
                     if part.ends_with('\n') {
-                        paragraphs.push(Paragraph { runs: std::mem::take(&mut runs), align: HAlign::Left });
+                        paragraphs.push((Paragraph { runs: std::mem::take(&mut runs), align: HAlign::Left }, std::mem::take(&mut inline)));
                     }
                 }
             }
-            if !runs.is_empty() { paragraphs.push(Paragraph { runs, align: HAlign::Left }); }
-            (block, paragraphs)
-        });
-        crate::layout::structured(blocks, width, fonts)
+            if !runs.is_empty() { paragraphs.push((Paragraph { runs, align: HAlign::Left }, inline)); }
+            StyledBlock { block, paragraphs, format: style.format, spacing: style.spacing, after: style.after }
+        })
     }
 }
 

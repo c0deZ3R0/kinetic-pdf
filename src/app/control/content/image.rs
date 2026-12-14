@@ -1,4 +1,4 @@
-//! Image control jobs — stage bounded uploads, import art off-thread, then commit
+//! Image control jobs — stage uploads, import or adjust art off-thread, then commit
 //! one clip edit on the UI thread against the original document and grant.
 //!
 //! PATH: src/app/control/content/image.rs
@@ -8,7 +8,8 @@ use super::rotation::{check_corners, Rotation};
 use super::*;
 use crate::app::copying::{Copied, Item as CopiedItem};
 use crate::image_import::{self, Format, ImageSource, ImportError, MAX_ENCODED_BYTES, MAX_SVG_BYTES};
-use api::content::ImagePayload;
+use api::content::{ImageAdjustments, ImagePayload};
+use image_import::effects::{Effects, Raster};
 use api::content_batch::Placed;
 use markup_model::{ClipArt, Geometry, LayerId, MarkupId, MarkupKind};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -33,12 +34,34 @@ struct Job {
     admission: Option<api::Admission>,
     deadline: Instant,
     action: Destination,
-    result: Receiver<Result<ClipArt, ImportError>>,
+    result: Receiver<Result<(ClipArt, Option<ImageAdjustments>), ImportError>>,
 }
 
 enum Destination {
     Insert { sheet: usize, layer: LayerId, at: [f32; 2], width: Option<f64>, angle: Option<f64> },
     Replace { sheet: usize, id: MarkupId },
+    Adjust { sheet: usize, id: MarkupId, validate_only: bool },
+}
+
+enum Input {
+    New(ImagePayload),
+    Raster(ClipArt, ImageAdjustments),
+}
+
+fn adjust(art: ClipArt, patch: ImageAdjustments, validate_only: bool) -> Result<(ClipArt, Option<ImageAdjustments>), ImportError> {
+    let raster = Raster::read(&art)?;
+    let mut effects = if patch.reset { Effects::default() } else { raster.effects.clone() };
+    let mut receipt = ImageAdjustments::default();
+    macro_rules! apply {
+        ($($field:ident),+) => { $(
+            if let Some(value) = patch.$field { effects.$field = value; }
+            receipt.$field = Some(effects.$field.clone());
+        )+ };
+    }
+    apply!(opacity, brightness, contrast, saturation, tint, strength, mask);
+    effects.validate()?;
+    let result = if validate_only || effects == raster.effects { art } else { raster.finish(effects)? };
+    Ok((result, Some(receipt)))
 }
 
 fn import_error(error: ImportError) -> Error {
@@ -108,7 +131,7 @@ impl App {
         if let Some(angle) = angle { Rotation::new(angle)?; }
         let layer = doc.session.active_layer();
         if doc.session.layers().is_locked(layer) || !doc.session.layers().is_visible(layer) { return Err(invalid("The active layer must be visible and unlocked")); }
-        self.start_image_job(image, Destination::Insert { sheet, layer, at, width, angle })
+        self.start_image_job(Input::New(image), Destination::Insert { sheet, layer, at, width, angle })
     }
 
     pub(in crate::app::control) fn start_image_replace(&mut self, id: &str, image: ImagePayload) -> Result<api::Operation, Error> {
@@ -119,10 +142,20 @@ impl App {
         }
         let id = markup.id;
         let sheet = self.control_document()?.first_sheet_showing(markup.page as usize).ok_or_else(|| invalid("No displayed page shows this clip"))?;
-        self.start_image_job(image, Destination::Replace { sheet, id })
+        self.start_image_job(Input::New(image), Destination::Replace { sheet, id })
     }
 
-    fn start_image_job(&mut self, image: ImagePayload, action: Destination) -> Result<api::Operation, Error> {
+    pub(in crate::app::control) fn start_adjustment(&mut self, name: &str, patch: ImageAdjustments, validate_only: bool) -> Result<api::Operation, Error> {
+        self.control_measurements()?;
+        let m = self.editable_measure(name)?;
+        if !self.can_replace_image(m.id) { return Err(invalid("Expected an editable raster clip")); }
+        let sheet = self.control_document()?.first_sheet_showing(m.page as usize).ok_or_else(|| invalid("No displayed sheet shows this image"))?;
+        let action = Destination::Adjust { sheet, id: m.id, validate_only };
+        let art = m.extras.clip.clone().ok_or_else(|| invalid("Missing raster clip"))?;
+        self.start_image_job(Input::Raster(art, patch), action)
+    }
+
+    fn start_image_job(&mut self, input: Input, action: Destination) -> Result<api::Operation, Error> {
         let state = &self.control.clip_batches.images;
         if state.active.is_some() || state.worker.as_ref().is_some_and(|w| !w.is_finished()) {
             return Err(Error::new(ErrorCode::Busy, "An image import is still active or stopping"));
@@ -131,11 +164,20 @@ impl App {
         let target = self.control_target().expect("checked document");
         #[cfg(feature = "mcp")]
         self.control.clip_batches.images.expire_upload(Some(&target));
-        let source = source(image, &mut self.control.clip_batches.images)?;
+        let work: Box<dyn FnOnce() -> Result<_, ImportError> + Send> = match input {
+            Input::New(image) => {
+                let source = source(image, &mut self.control.clip_batches.images)?;
+                Box::new(move || image_import::import(source).map(|art| (art, None)))
+            }
+            Input::Raster(art, patch) => {
+                let dry_run = matches!(action, Destination::Adjust { validate_only: true, .. });
+                Box::new(move || adjust(art, patch, dry_run))
+            }
+        };
         let (sender, result) = mpsc::channel();
         let ctx = self.ctx.clone();
         let worker = std::thread::Builder::new().name("control-image-import".into()).spawn(move || {
-            let _ = sender.send(image_import::import(source));
+            let _ = sender.send(work());
             ctx.request_repaint();
         }).map_err(|e| Error::new(ErrorCode::Failed, format!("Could not start the image import worker: {e}")))?;
         let operation = self.control.begin(Wait::ImageImport, target.generation);
@@ -165,7 +207,7 @@ impl App {
         let result = match self.image_ready(&job) {
             Err(error) => Err(error),
             Ok(()) => match job.result.try_recv() {
-                Ok(Ok(art)) => self.commit_image(&job, art),
+                Ok(Ok((art, effects))) => self.commit_image(&job, art, effects),
                 Ok(Err(error)) => Err(import_error(error)),
                 Err(TryRecvError::Disconnected) => Err(Error::new(ErrorCode::Failed, "Image importer stopped before returning the image")),
                 Err(TryRecvError::Empty) => {
@@ -188,7 +230,7 @@ impl App {
         }
     }
 
-    fn commit_image(&mut self, job: &Job, art: ClipArt) -> Result<Placed, Error> {
+    fn commit_image(&mut self, job: &Job, art: ClipArt, effects: Option<ImageAdjustments>) -> Result<Placed, Error> {
         let (sheet, id) = match job.action {
             Destination::Insert { sheet, layer, at, width, angle } => {
                 let doc = self.control_document()?;
@@ -215,6 +257,12 @@ impl App {
                 };
                 (sheet, placed.ok_or_else(|| Error::new(ErrorCode::Failed, "The image could not be placed on that sheet"))?)
             }
+            Destination::Adjust { sheet, id, validate_only } => {
+                self.editable_measure(&id.to_nm())?;
+                self.image_ready(job)?;
+                if !validate_only && !self.update_image(id, art, true) { return Err(invalid("The clip can no longer be adjusted")); }
+                (sheet, id)
+            }
             Destination::Replace { sheet, id } => {
                 self.editable_measure(&id.to_nm())?;
                 self.image_ready(job)?;
@@ -224,7 +272,7 @@ impl App {
         };
         let placed = self.doc.as_ref().and_then(|doc| doc.session.measures().get(id)).expect("placed clip exists");
         let b = placed.geometry.bounds().expect("placed clip has bounds");
-        Ok(Placed { index: 0, id: id.to_nm(), page: sheet as u32 + 1, bounds: api::PdfRect {
+        Ok(Placed { effects, index: 0, id: id.to_nm(), page: sheet as u32 + 1, bounds: api::PdfRect {
             left: b.min.x as f32, bottom: b.min.y as f32, right: b.max.x as f32, top: b.max.y as f32,
         } })
     }
@@ -234,6 +282,38 @@ impl App {
 mod tests {
     use super::*;
     use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
+
+    #[test]
+    fn raster_control_preflights_reads_and_undoes_masks_and_adjustments() {
+        let (mut app, _) = crate::app::tests::app_with_a_document();
+        let doc = app.doc.as_mut().unwrap();
+        doc.measurements = MeasureRead::Ready;
+        doc.geometry[0] = Some(PageGeometry { rotation: 1, bounds: PdfBox { left: 36., bottom: 30., right: 500., top: 600. } });
+        let art = image_import::import(ImageSource::Rgba { width: 20, height: 10, pixels: [80, 90, 120, 255].repeat(200) }).unwrap();
+        let id = app.place_image(art, 0, None, None).unwrap();
+        let read = |app: &App| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().extras.clip.clone().unwrap();
+        let original = read(&app);
+        let apply = |app: &mut App, patch, validate| {
+            let op = app.start_adjustment(&id.to_nm(), patch, validate).unwrap();
+            let start = Instant::now();
+            while app.control.clip_batches.images.active.is_some() || app.control.clip_batches.images.worker.as_ref().is_some_and(|w| !w.is_finished()) {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                app.advance_image_import();
+                std::thread::yield_now();
+            }
+            let result = app.control.operations.iter().find(|p| p.operation.id == op.id).unwrap();
+            result.clips.as_ref().map(|items| items[0].effects.clone().unwrap())
+        };
+        let patch = ImageAdjustments { brightness: Some(0.3), mask: Some(vec![[0.,0.],[1.,0.],[0.,1.]]), ..Default::default() };
+        assert_eq!(apply(&mut app, patch.clone(), true).unwrap().brightness, Some(0.3));
+        assert_eq!(read(&app), original);
+        assert!(apply(&mut app, ImageAdjustments { opacity: Some(2.), ..Default::default() }, false).is_none());
+        apply(&mut app, patch.clone(), false).unwrap();
+        assert_eq!(apply(&mut app, Default::default(), true).unwrap().mask, patch.mask);
+        assert_ne!(read(&app), original);
+        assert!(app.doc.as_mut().unwrap().session.undo());
+        assert_eq!(read(&app), original);
+    }
 
     #[test]
     fn image_commit_rechecks_target_grant_and_save_gate_before_any_edit() {

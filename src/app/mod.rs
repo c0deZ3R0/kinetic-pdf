@@ -90,6 +90,8 @@ mod toolbar;
 mod whats_new;
 mod tool_panel;
 mod text;
+mod themes;
+mod stories;
 mod tools;
 
 /// Source for partial settings discovery; shared with the Tools panel's export schema.
@@ -1538,7 +1540,6 @@ impl eframe::App for App {
             // quantities, and along the bottom of the window without them.
             self.status_bar(ui);
             self.dock_ui(ui, false);
-            self.markdown_panel(ui);
         } else if self.prefs.dock.is_visible(dock::Tab::Signatures) {
             // Identity management does not depend on a usable document worker
             // and remains reachable from the menu while Compare is open.

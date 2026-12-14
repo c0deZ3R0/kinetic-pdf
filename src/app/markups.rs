@@ -235,8 +235,7 @@ impl App {
                         }
                     }
                     if tool_button(ui, Icon::Markdown, Tone::Secondary, self.markdown_tool).on_hover_text("Markdown — drag a frame, then edit source beside the page").clicked() {
-                        self.take_up_text(false);
-                        self.markdown_tool = true;
+                        self.take_up_markdown();
                     }
                     // The quick way to set a colour or a thickness: what the
                     // details panel does one setting at a time, in one click,

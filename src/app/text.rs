@@ -6,7 +6,7 @@
 //! from (`text_layout`), in the same fonts -- each loaded into egui the first
 //! time a box is set in it -- so what's on screen is what the file shows.
 //! Rich text edits in place. Markdown stays rendered on the sheet while its
-//! source is edited in a separate pane (text/markdown.rs).
+//! source is edited in the dock or directly over a frame (text/markdown.rs).
 //!
 //! PATH: src/app/text.rs
 //! CONSUMED BY: page rendering, drag handling and the text tools
@@ -46,6 +46,9 @@ pub(super) struct Editing {
     pub(super) text: String,
     /// Present only for the Markdown source pane; used to cancel an edit.
     markdown_original: Option<String>,
+    theme_editor: Option<Box<markdown::Editor>>,
+    /// In-place source editing is anchored to the clicked member, not necessarily the head.
+    inline: Option<(MarkupId, usize)>,
     /// Put down to be typed into: gone again if nothing is.
     fresh: bool,
     /// Whether anything has been typed since it opened.
@@ -64,7 +67,7 @@ pub(super) struct Editing {
 impl Editing {
     fn new(id: MarkupId, text: String, fresh: bool) -> Editing {
         let end = text.chars().count();
-        Editing { id, text, markdown_original: None, fresh, typed: false, focus: true, selection: end..end, pending: None, screen: Rect::NOTHING }
+        Editing { id, text, markdown_original: None, theme_editor: None, inline: None, fresh, typed: false, focus: true, selection: end..end, pending: None, screen: Rect::NOTHING }
     }
 }
 
@@ -75,7 +78,7 @@ impl Editing {
 pub(super) struct Fonts {
     loaded: HashSet<std::path::PathBuf>,
     laid: HashMap<MarkupId, (TextBox, f64, f64, Arc<Laid>)>,
-    markdown: HashMap<MarkupId, text_layout::markdown::Document>,
+    markdown: HashMap<MarkupId, (text_layout::markdown::Document, text_layout::markdown::Theme)>,
     /// Each box's words as egui last laid them out to draw, kept while the
     /// box and the zoom stay as they are.
     drawn: HashMap<MarkupId, Drawn>,
@@ -162,11 +165,36 @@ impl Fonts {
             self.laid.clear();
             self.markdown.clear();
         }
+        if let Some(fragment) = text_layout::markdown::linked(words) {
+            self.markdown.remove(&id);
+            self.laid.insert(id, (words.clone(), width, height, Arc::clone(&fragment)));
+            return fragment;
+        }
         let laid = Arc::new(if words.markdown {
-            // Dragging a resize handle only changes layout, not the parsed source.
-            if !self.laid.get(&id).is_some_and(|(was, ..)| was == words) { self.markdown.remove(&id); }
-            let parsed = self.markdown.entry(id).or_insert_with(|| text_layout::markdown::parse(&words.text()));
-            parsed.layout(width.max(1.) as f32, catalogue())
+            // Separate source and style revisions. Neither changes on resize or zoom.
+            let previous = self.laid.get(&id).map(|entry| &entry.0);
+            fn css(t: &TextBox) -> Option<&str> { t.markdown_theme.as_ref().map(|s| s.css.as_str()) }
+            let (parsed, theme) = self.markdown.entry(id).or_default();
+            let same_source = previous.is_some_and(|t| t.markdown && t.link.is_none() && t.paragraphs == words.paragraphs);
+            if !same_source { *parsed = text_layout::markdown::parse(&words.text()); }
+            let mut reuse = same_source;
+            if !previous.is_some_and(|t| t.markdown && t.link.is_none() && css(t) == css(words)) {
+                let next = css(words).and_then(|s| text_layout::markdown::Theme::compile(s).ok()).unwrap_or_default();
+                reuse = reuse && theme.same_metrics(&next);
+                *theme = next;
+            }
+            if reuse && !parsed.has_page_break() {
+                if let Some((old, w, h, cached)) = self.laid.get_mut(&id).filter(|(_, w, _, _)| *w == width) {
+                    self.drawn.remove(&id);
+                    parsed.recolour(Arc::make_mut(cached), theme);
+                    old.clone_from(words);
+                    *w = width;
+                    *h = height;
+                    return Arc::clone(cached);
+                }
+            }
+            if parsed.has_page_break() { parsed.single_frame(width as f32, height as f32, catalogue(), theme) }
+            else { parsed.layout_with_theme(width.max(1.) as f32, catalogue(), theme) }
         } else {
             layout(words, width.max(1.0) as f32, height.max(1.0) as f32, catalogue())
         });
@@ -228,7 +256,8 @@ fn placed(corners: &[Pt], at: &impl Fn(Pt) -> Pos2) -> Option<Placed> {
 /// to drag, and the one being typed into without its text, which the editor
 /// over it shows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, active: Option<MarkupId>, picked: &[MarkupId], editing: Option<MarkupId>, items: &[measure::Stacked], zoom_settling: bool) {
+pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect: Rect, g: &PageGeometry, active: Option<MarkupId>, picked: &[MarkupId], editor: Option<&Editing>, items: &[measure::Stacked], zoom_settling: bool) {
+    let editing = editor.map(|e| e.id);
     let ctx = painter.ctx().clone();
     let at = screen(rect, g);
     let mut checked = false;
@@ -246,11 +275,21 @@ pub(super) fn paint_text_boxes(painter: &egui::Painter, fonts: &mut Fonts, rect:
             painter.add(Shape::convex_polygon(corners.clone(), to_color32(fill).gamma_multiply(style.fill_opacity), Stroke::NONE));
         }
         let clip = Rect::from_points(&corners).intersect(painter.clip_rect());
-        if (words.markdown || editing != Some(m.id)) && clip.is_positive() {
+        let words = editor.filter(|e| e.id == m.id).and_then(|e| e.theme_editor.as_ref())
+            .filter(|draft| &draft.original == words).map_or(words, |draft| &draft.preview);
+        let inline = editor.and_then(|e| e.inline).is_some_and(|(id, _)| id == m.id);
+        if !inline && (words.markdown || editing != Some(m.id)) && clip.is_positive() {
             let pad = words.padding.max(0.0);
-            let laid = fonts.laid(m.id, words, w - 2.0 * pad, h - 2.0 * pad);
-            if words.markdown && (editing == Some(m.id) || active == Some(m.id)) {
-                let overflow = laid.overflows((w - 2. * pad) as f32, (h - 2. * pad) as f32);
+            let preview = words.link.as_ref().and_then(|link| {
+                let draft = editor?.theme_editor.as_ref()?;
+                let projected = draft.preview.link.as_ref()?;
+                if link.head != projected.head { return None; }
+                text_layout::markdown::fragment(projected.story.as_ref()?, link.index)
+            });
+            let laid = preview.unwrap_or_else(|| fonts.laid(m.id, words, w - 2.0 * pad, h - 2.0 * pad));
+            let overflow = words.markdown && (laid.overflow || laid.height > (h - 2. * pad) as f32 + 0.01);
+            if words.markdown && (editing == Some(m.id) || active == Some(m.id) || overflow || laid.lines.is_empty()) {
+                let overflow = overflow || laid.overflows((w - 2. * pad) as f32, (h - 2. * pad) as f32);
                 let colour = if overflow { DANGER } else { ACCENT };
                 painter.add(Shape::closed_line(corners.clone(), Stroke::new(1.0, colour)));
                 if overflow {
@@ -336,6 +375,11 @@ impl App {
         let (id, _) = self.measurement_at(sheet, pos)?;
         let doc = self.doc.as_ref()?;
         doc.session.measures().get(id).is_some_and(|m| m.kind == MeasureKind::Text).then_some(id)
+    }
+
+    pub(super) fn take_up_markdown(&mut self) {
+        self.take_up_text(false);
+        self.markdown_tool = true;
     }
 
     /// Takes up a text tool, putting down any other.
@@ -450,7 +494,8 @@ impl App {
         let mut markup = MeasureMarkup::new(page as u32, MeasureKind::Text, Geometry::Polygon { pts: corners, holes: Vec::new() });
         settings.apply(&mut markup);
         if markdown {
-            markup.extras.text = Some(TextBox::markdown(""));
+            let Some(doc) = &self.doc else { return };
+            markup.extras.text = Some(themes::new_frame(doc, ""));
         } else if let Some(text) = markup.extras.text.as_mut() {
             text.callout = tip;
             text.callout_control = tip.and(control).map(|(x, y)| Pt::new(f64::from(x), f64::from(y)));
@@ -467,6 +512,7 @@ impl App {
         let mut editing = Editing::new(id, String::new(), true);
         if markdown {
             editing.markdown_original = Some(String::new());
+            self.show_tool_panel(dock::Tab::Markdown);
             self.markdown_tool = false;
             self.text_tool = None;
         }
@@ -475,12 +521,25 @@ impl App {
 
     /// Opens text box `id` to be typed into.
     pub(super) fn edit_text(&mut self, id: MarkupId) {
-        let text = self.doc.as_ref().and_then(|d| d.session.measures().get(id)).and_then(|m| m.extras.text.as_ref());
-        if let Some(text) = text {
+        self.open_text_editor(id, None, true);
+    }
+
+    pub(super) fn open_text_editor(&mut self, id: MarkupId, inline_sheet: Option<usize>, focus: bool) {
+        let clicked = id;
+        let Some(doc) = self.doc.as_ref() else { return };
+        let Some(m) = doc.session.measures().get(id) else { return };
+        if !doc.session.story_editable(m) { return; }
+        let id = markup_model::story::link(m).and_then(|l| MarkupId::from_nm(&l.head)).unwrap_or(id);
+        if let Some(text) = doc.session.measures().get(id).and_then(|m| m.extras.text.as_ref()) {
             let mut editing = Editing::new(id, text.text(), false);
-            if text.markdown { editing.markdown_original = Some(editing.text.clone()); }
+            if text.markdown {
+                editing.markdown_original = Some(editing.text.clone());
+                editing.inline = inline_sheet.map(|sheet| (clicked, sheet));
+                editing.focus = focus;
+            }
             self.finish_text_edit();
-            self.pick(&[RowId::Measure(id)]);
+            self.pick(&[RowId::Measure(clicked)]);
+            if editing.markdown_original.is_some() && editing.inline.is_none() && focus { self.show_tool_panel(dock::Tab::Markdown); }
             self.text_editing = Some(editing);
         }
     }
@@ -565,7 +624,10 @@ impl App {
     /// undo. Esc, Ctrl+Enter, or a press on the page elsewhere closes it;
     /// the details panel, or Ctrl+B, I or U, styles what's picked out in it.
     pub(super) fn text_editor(&mut self, ctx: &egui::Context) {
-        if self.text_editing.as_ref().is_some_and(|e| e.markdown_original.is_some()) { return; }
+        if self.text_editing.as_ref().is_some_and(|e| e.markdown_original.is_some()) {
+            self.inline_markdown(ctx);
+            return;
+        }
         let Some((id, words)) = self.edited_box() else {
             self.text_editing = None;
             return;
@@ -869,16 +931,59 @@ mod tests {
     }
 
     #[test]
+    fn markdown_theme_preview_is_separate_and_apply_is_undoable() {
+        use egui::{Event, PointerButton};
+        let mut table = upright();
+        let app = &mut table.app;
+        app.take_up_markdown();
+        app.put_down_text(0, (100., 700.), (350., 620.), false);
+        let frame = |app: &mut App, events| {
+            let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 850.))), ..Default::default() };
+            let mut output = table.ctx.run_ui(raw, |ui| app.dock_ui(ui, false));
+            output.textures_delta.clear();
+            output.shapes
+        };
+        let click = |app: &mut App, label: &str| {
+            let pos = (0..4).find_map(|_| frame(app, vec![]).iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text().starts_with(label) => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })).unwrap_or_else(|| panic!("No {label} control"));
+            frame(app, vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(app, vec![Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }]);
+            }
+            frame(app, vec![]);
+        };
+        frame(app, vec![]);
+        frame(app, vec![Event::Text("Site report".into())]);
+        let original = boxes(app)[0].extras.text.clone();
+        click(app, "Theme  ·");
+        click(app, "I");
+        let preview = &app.text_editing.as_ref().unwrap().theme_editor.as_ref().unwrap().preview;
+        assert!(preview.markdown_theme.as_ref().unwrap().css.contains("italic"));
+        assert_eq!(boxes(app)[0].extras.text, original);
+        click(app, "Back");
+        assert_eq!(boxes(app)[0].extras.text, original);
+        click(app, "Theme  ·");
+        click(app, "I");
+        click(app, "Apply theme");
+        app.finish_text_edit();
+        let applied = boxes(app)[0].extras.text.clone().unwrap();
+        assert!(applied.markdown_theme.unwrap().css.contains("italic"));
+        app.undo(false);
+        assert_eq!(boxes(app)[0].extras.text, original);
+    }
+
+    #[test]
     fn markdown_pane_previews_edits_and_reopens_the_source_with_undo() {
         let mut table = upright();
         let app = &mut table.app;
-        app.take_up_text(false);
-        app.markdown_tool = true;
+        app.take_up_markdown();
         app.put_down_text(0, (100., 700.), (350., 620.), false);
         let id = boxes(app)[0].id;
         let frame = |app: &mut App, events| {
             let raw = egui::RawInput { events, screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 800.))), ..Default::default() };
-            let mut output = table.ctx.run_ui(raw, |ui| app.markdown_panel(ui));
+            let mut output = table.ctx.run_ui(raw, |ui| app.dock_ui(ui, false));
             output.textures_delta.clear();
         };
         frame(app, vec![]);
@@ -886,6 +991,11 @@ mod tests {
         frame(app, vec![egui::Event::Text(" report".into())]);
         let source = |app: &App| boxes(app)[0].extras.text.as_ref().unwrap().text();
         assert_eq!(source(app), "# Site report");
+        assert!(app.prefs.dock.is_visible(dock::Tab::Markdown));
+        app.toggle_tool_panel(dock::Tab::Markdown);
+        frame(app, vec![]);
+        assert!(!app.prefs.dock.is_visible(dock::Tab::Markdown));
+        assert_eq!(app.text_editing.as_ref().unwrap().text, "# Site report");
         app.finish_text_edit();
         app.edit_text(id);
         assert_eq!(app.text_editing.as_ref().unwrap().text, "# Site report");

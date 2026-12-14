@@ -190,6 +190,9 @@ impl App {
             let Some(words) = m.extras.text.as_mut().filter(|t| t.markdown) else {
                 return Err(invalid("markdown_source requires an existing Markdown box"));
             };
+            if let Some(link) = words.link.as_ref().filter(|l| l.index != 0) {
+                return Err(invalid(format!("Edit the linked source on {}", link.head)));
+            }
             *words = words.retyped(source);
         }
         if let Some(label) = &item.label {

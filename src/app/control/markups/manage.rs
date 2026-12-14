@@ -1,4 +1,4 @@
-//! Markup grouping, deletion, selection and copying by id or selection.
+//! Markup alignment, grouping, deletion, selection and copying by id or selection.
 //!
 //! Delete removes measurements, shapes, highlights and imported drawings as one
 //! undo step, refusing anything on a hidden or locked layer. Select picks items
@@ -48,6 +48,45 @@ impl App {
             commands.push(command);
         }
         Ok(Removals { commands, ids: rows.into_iter().map(row_name).collect() })
+    }
+
+    pub(super) fn align_markups(&mut self, ids: Vec<String>, page: u32, mode: contract::Alignment, reference: contract::AlignReference, key: Option<String>, validate: bool) -> Result<Reply, Error> {
+        use crate::app::{align::{Operation as Op, Plan, Reference}, context::Target};
+        use contract::{Alignment::*, AlignReference as Ref};
+        self.control_editable()?;
+        let sheet = self.control_page(page)?;
+        let mut rows = self.rows_of(&ids)?;
+        let doc = self.control_document()?;
+        for index in 0..rows.len() {
+            if let RowId::Measure(id) = rows[index] {
+                for peer in doc.session.group_members(id) {
+                    let row = RowId::Measure(peer);
+                    if !rows.contains(&row) { rows.push(row); }
+                    check_batch(rows.len(), MAX_IDS)?;
+                }
+            }
+        }
+        let (axis, op) = match mode {
+            Left => (0, Op::Start), CenterX => (0, Op::Centre), Right => (0, Op::End),
+            Top => (1, Op::Start), CenterY => (1, Op::Centre), Bottom => (1, Op::End),
+            DistributeHorizontal => (0, Op::Distribute), DistributeVertical => (1, Op::Distribute),
+        };
+        let key = key.map(|name| self.row_of(&name)).transpose()?;
+        let reference = match reference {
+            Ref::Page if key.is_none() => Reference::Page,
+            Ref::Selection if key.is_none() => Reference::Selection,
+            Ref::Key if op != Op::Distribute && key.is_some_and(|k| rows.contains(&k)) => Reference::Key,
+            _ => return Err(invalid("Supply key_id only for key alignment and include it among the targets")),
+        };
+        let plan = Plan::for_target(doc, sheet, Target::Picked, &rows, key)
+            .ok_or_else(|| invalid("Use editable shapes or drawings on the requested sheet"))?;
+        let min = if op == Op::Distribute { 3 } else if reference == Reference::Page { 1 } else { 2 };
+        if plan.object_count() < min { return Err(invalid(format!("Need at least {min} objects; a group counts as one"))); }
+        let command = plan.command(&doc.session, axis, op, reference);
+        if validate { return Ok(checks(ids.len(), &[])); }
+        let Some(command) = command else { return Ok(Reply::Edited { ids: vec![] }); };
+        self.doc.as_mut().unwrap().session.apply(command);
+        Ok(Reply::Edited { ids: rows.into_iter().map(row_name).collect() })
     }
 
     pub(super) fn group_markups(&mut self, ids: Vec<String>, grouping: bool) -> Result<Reply, Error> {

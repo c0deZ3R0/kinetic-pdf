@@ -590,6 +590,12 @@ impl App {
     /// markups when there is nothing of the sort to take back.
     pub(super) fn undo_sheets(&mut self, redo: bool) -> bool {
         if !self.doc.as_ref().is_some_and(|d| d.session.can_edit()) { return false; }
+        let doc = self.doc.as_ref().unwrap();
+        if let Some(page) = doc.arrange.story_sheet_step(redo) {
+            if doc.session.story_sheet_step(redo) != Some(page) || self.lifecycle.status() != Status::Idle { return false; }
+            self.undo(redo);
+            return true;
+        }
         let mut took = false;
         self.sheets_mut(|a| took = if redo { a.redo() } else { a.undo() });
         took

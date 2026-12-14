@@ -3,7 +3,7 @@
 //! lines in the same places and put every word in the same spot.
 //!
 //! Tracking, hanging lists and paragraph spacing participate in fitting and line breaks.
-//! Markdown wraps long tokens; ordinary boxes keep them whole. With the box's `fit`
+//! Themed Markdown wraps long tokens; ordinary boxes keep them whole. With the box's `fit`
 //! set, the text is made as big as fits -- all of it together, its sizes
 //! kept in proportion -- so a few words fill the box, and more shrink it.
 //!
@@ -12,15 +12,20 @@
 
 use std::sync::Arc;
 
+mod paginate;
+pub(crate) use paginate::flow;
 use markup_model::markup::Rgb;
 use markup_model::{HAlign, TextBox, VAlign};
 
 use crate::fonts::{Catalogue, Face};
 
 /// Text set in a box.
+#[derive(Clone)]
 pub struct Laid {
     /// What its sizes were multiplied by to fit: 1 if they weren't.
     pub scale: f32,
+    /// Unplaced source after the last available frame (including a forced sheet break).
+    pub overflow: bool,
     pub lines: Vec<Line>,
     /// Logical lines including empty paragraphs, which have no drawable words.
     pub line_count: usize,
@@ -32,11 +37,12 @@ pub struct Laid {
 
 impl Laid {
     pub fn overflows(&self, width: f32, height: f32) -> bool {
-        self.height > height + 0.01 || self.lines.iter().flat_map(|line| &line.words).any(|w| w.x + w.width > width + 0.01)
+        self.overflow || self.height > height + 0.01 || self.lines.iter().flat_map(|line| &line.words).any(|w| w.x + w.width > width + 0.01)
     }
 }
 
 /// One line of text.
+#[derive(Clone)]
 pub struct Line {
     /// Its baseline, in points down from the top of the box's inside.
     pub baseline: f32,
@@ -45,7 +51,10 @@ pub struct Line {
 
 /// A piece of a line in one face and size -- a word, with the space after
 /// it -- and where it starts along the line.
+#[derive(Clone)]
 pub struct Word {
+    /// Markdown block index and inline-code flag, for colour changes without reflow.
+    pub(crate) ink: u32,
     pub face: Arc<Face>,
     /// Points, shrunk to fit.
     pub size: f32,
@@ -68,6 +77,7 @@ pub struct Word {
 
 /// A piece of a paragraph before it's put on a line.
 struct Piece {
+    ink: u32,
     face: Arc<Face>,
     size: f32,
     tracking: f32,
@@ -94,7 +104,18 @@ struct Piece {
 /// it tries scales by breaking lines alone, and sets it once.
 pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Laid {
     let width = width.max(1.0);
-    if text.markdown { return crate::markdown::parse(&text.text()).layout(width, fonts); }
+    if text.markdown {
+        if let Some(fragment) = crate::markdown::linked(text) { return (*fragment).clone(); }
+        let parsed = crate::markdown::parse(&text.text());
+        if parsed.has_page_break() {
+            let theme = text.markdown_theme.as_ref().and_then(|s| crate::markdown::Theme::compile(&s.css).ok()).unwrap_or_default();
+            return parsed.single_frame(width, height, fonts, &theme);
+        }
+        return match &text.markdown_theme {
+            Some(saved) => parsed.layout_with_theme(width, fonts, &crate::markdown::Theme::compile(&saved.css).unwrap_or_default()),
+            None => parsed.layout(width, fonts),
+        };
+    }
     let paragraphs = prepare(text, fonts);
     // Nothing typed yet has no size to fill the box with.
     let typed = text.paragraphs.iter().flat_map(|p| &p.runs).any(|r| !r.text.trim().is_empty());
@@ -185,42 +206,52 @@ fn prepare(text: &TextBox, fonts: &Catalogue) -> Vec<Prepared> {
 
 /// Structured blocks never auto-fit. Every hard break keeps the same hanging indent,
 /// but only the first line gets a list marker. Plain text box behaviour is unchanged.
-pub(crate) fn structured<'a>(blocks: impl Iterator<Item = (&'a crate::markdown::Block, Vec<markup_model::Paragraph>)>, width: f32, fonts: &Catalogue) -> Laid {
+pub(crate) fn structured<'a>(blocks: impl Iterator<Item = crate::markdown::StyledBlock<'a>>, width: f32, fonts: &Catalogue) -> Laid {
     let width = width.max(1.0);
+    set(structured_paragraphs(blocks, width, fonts), width, 1.0)
+}
+
+fn structured_paragraphs<'a>(blocks: impl Iterator<Item = crate::markdown::StyledBlock<'a>>, width: f32, fonts: &Catalogue) -> Vec<Prepared> {
     let mut prepared = Vec::new();
-    for (block, paragraphs) in blocks {
+    for (number, crate::markdown::StyledBlock { block, paragraphs, format, spacing, after }) in blocks.enumerate() {
+        let ink = (number as u32) << 1;
         let mut marker = block.marker.as_ref().and_then(|label| {
-            let prefix = markup_model::Run { text: label.clone(), format: Default::default() };
-            pieces(&markup_model::Paragraph { runs: vec![prefix], align: HAlign::Left }, fonts).pop()
+            let prefix = markup_model::Run { text: label.clone(), format };
+            tagged_pieces(&markup_model::Paragraph { runs: vec![prefix], align: HAlign::Left }, fonts, ink, &[]).pop()
         });
         let indent = block.quotes as f32 * 16.0 + block.depth as f32 * 20.0
             + marker.as_ref().map_or(0.0, |m| (m.advance - 20.0).max(0.0));
         let count = paragraphs.len();
-        for (index, paragraph) in paragraphs.into_iter().enumerate() {
-            let mut parts: Vec<Piece> = Vec::new();
-            let available = (width - indent).max(1.0);
-            let mut unbroken = 0.0;
-            for part in pieces(&paragraph, fonts) {
-                // A single token can cross several emphasis or code runs. Only
-                // allow breaking at a style boundary when it cannot fit intact.
-                if unbroken + part.width > available {
-                    if let Some(previous) = parts.last_mut() { previous.breaks = true; }
-                    unbroken = 0.0;
-                }
-                wrap_long_piece(part, available, &mut parts);
-                if let Some(last) = parts.last() {
-                    unbroken = if last.breaks { 0.0 } else { unbroken + last.advance };
-                }
-            }
+        for (index, (paragraph, inline)) in paragraphs.into_iter().enumerate() {
+            let pieces = tagged_pieces(&paragraph, fonts, ink, &inline);
             let empty = paragraph.runs.first().map_or(12., |r| r.format.size as f32);
             prepared.push(Prepared {
-                pieces: parts, align: paragraph.align, empty, indent, marker: marker.take(), spacing: 1.15,
-                after: if index + 1 == count { 6.0 } else { 0.0 },
+                pieces: wrap_parts(pieces, (width - indent).max(1.)), align: paragraph.align, empty, indent, marker: marker.take(), spacing,
+                after: if index + 1 == count { after } else { 0.0 },
             });
         }
     }
     if let Some(last) = prepared.last_mut() { last.after = 0.0; }
-    set(prepared, width, 1.0)
+    prepared
+}
+
+fn wrap_parts(pieces: Vec<Piece>, available: f32) -> Vec<Piece> {
+    if available == f32::MAX { return pieces; }
+    let mut parts: Vec<Piece> = Vec::with_capacity(pieces.len());
+    let mut unbroken = 0.0;
+    for part in pieces {
+        // A single token can cross several emphasis or code runs. Only
+        // allow breaking at a style boundary when it cannot fit intact.
+        if unbroken + part.width > available {
+            if let Some(previous) = parts.last_mut() { previous.breaks = true; }
+            unbroken = 0.0;
+        }
+        wrap_long_piece(part, available, &mut parts);
+        if let Some(last) = parts.last() {
+            unbroken = if last.breaks { 0.0 } else { unbroken + last.advance };
+        }
+    }
+    parts
 }
 
 /// Give oversized code tokens break opportunities without remeasuring or losing glyphs.
@@ -328,8 +359,13 @@ fn place(mut laid: Laid, valign: VAlign, height: f32) -> Laid {
 /// A paragraph cut where lines may break: after the spaces that follow a
 /// word, or where the format changes.
 fn pieces(paragraph: &markup_model::Paragraph, fonts: &Catalogue) -> Vec<Piece> {
+    tagged_pieces(paragraph, fonts, 0, &[])
+}
+
+fn tagged_pieces(paragraph: &markup_model::Paragraph, fonts: &Catalogue, ink: u32, inline: &[bool]) -> Vec<Piece> {
     let mut out: Vec<Piece> = Vec::new();
-    for run in &paragraph.runs {
+    for (index, run) in paragraph.runs.iter().enumerate() {
+        let ink = ink | u32::from(inline.get(index).copied().unwrap_or(false));
         let f = &run.format;
         let Some(face) = fonts.face(&f.font, f.bold, f.italic) else { continue };
         let size = f.size as f32;
@@ -350,6 +386,7 @@ fn pieces(paragraph: &markup_model::Paragraph, fonts: &Catalogue) -> Vec<Piece> 
                 glyph
             }).collect();
             out.push(Piece {
+                ink,
                 face: Arc::clone(&face),
                 size,
                 glyphs,
@@ -433,6 +470,7 @@ fn set(paragraphs: Vec<Prepared>, width: f32, scale: f32) -> Laid {
                     text: std::mem::take(&mut piece.text),
                     glyphs,
                     width: piece.width * scale,
+                    ink: piece.ink,
                     colour: piece.colour,
                     underline: piece.underline,
                     fake_bold: piece.fake_bold,
@@ -447,7 +485,7 @@ fn set(paragraphs: Vec<Prepared>, width: f32, scale: f32) -> Laid {
         top += paragraph.after * scale;
     }
     let line_count = lines.len() + empty_lines;
-    Laid { scale, lines, height: top, line_count, top: 0.0 }
+    Laid { scale, lines, height: top, line_count, top: 0.0, overflow: false }
 }
 
 #[cfg(test)]

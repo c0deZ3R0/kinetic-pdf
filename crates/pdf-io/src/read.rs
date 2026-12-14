@@ -1,4 +1,4 @@
-//! Reads Kinetic PDF markups, group metadata and viewports, plus standard ISO dimension
+//! Reads Kinetic PDF markups, Markdown links, groups and viewports, plus standard ISO dimension
 //! annotations from other PDF readers. Private curves are restored only
 //! while their sampled polygon, polyline, or ink fallback is intact. Clips
 //! recover their whole source from the stamp, keeping the crop reversible.
@@ -163,6 +163,7 @@ pub fn read(doc: &Document) -> Read {
         }
         settle(&read.scales, m);
     }
+    markup_model::story::restore(&mut read.markups);
     read
 }
 

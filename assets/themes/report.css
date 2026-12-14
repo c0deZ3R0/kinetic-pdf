@@ -1,0 +1,18 @@
+body {
+    font-size: 11pt;
+    line-height: 1.3;
+    color: #263548;
+}
+h1 {
+    font-size: 28pt;
+    color: #12385A;
+}
+h2 {
+    font-size: 18pt;
+    color: #006A83;
+}
+blockquote {
+    color: #526578;
+    font-style: italic;
+}
+code { color: #006A83; }
