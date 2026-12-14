@@ -4,6 +4,7 @@
 //! annotation bounds) land back on the same text when placed as highlight quads,
 //! on a rotated page whose crop box is offset from the origin, and that text
 //! beyond a crop box cutting through a line is never offered as placeable.
+//! Blank-page text checks compare unsaved and reopened appearances.
 //! Renders arrive as native MCP images and feed pixel anchors for markup placement.
 //! Independent checks gate setting a rotated sheet's two scales before Save As and reopen.
 //! Takeoff runs from the sheet's own fills (vectors, with what is painted on top
@@ -596,6 +597,53 @@ fn erasure_was_saved(live: &mut Live, erased: PdfRect) {
     assert!(!shapes.iter().any(|shape| inside(&shape.bounds)), "{shapes:?}");
 }
 
+fn blank_text(live: &mut Live, dir: &std::path::Path) {
+    use serde_json::json;
+    let r = live.call(Command::Workspace { request: kinetic_pdf::control::workspace::Request::NewPdf { size: [300.,200.], pages: 1 } }, false);
+    live.wait(r);
+    let path = dir.join("text.pdf").to_string_lossy().into_owned();
+    let before = live.app.control_state().document;
+    let fonts = tool(live, "kinetic_read_workspace", json!({"operation":"list_fonts","family":"arial"}));
+    let Data::Workspace(kinetic_pdf::control::workspace::Reply::Fonts { faces, .. }) = area_data(&fonts) else { panic!("{fonts}") };
+    assert!(faces.iter().any(|f| f.family == "Arial" && f.weight == 700 && f.bold && f.selectable));
+    let item = json!({"kind":"text.box","page":1,"label":"Visible text",
+        "anchor":{"space":"pdf_points","points":[[30,80],[270,140]]},
+        "settings":{"style":{"width":0},"text":{"format":{"font":"Arial","size":24},"fit":false,"padding":6}}});
+    let measure = |l: &mut Live, item| area_data(&tool(l, "kinetic_read_markups", json!({"operation":"measure_text","item":item})));
+    let Data::Markups(MarkupsReply::TextMeasured { bounds, line_count: 1, overflow: false, substituted: false, .. }) = measure(live, item.clone()) else { panic!("unexpected text layout") };
+    assert_eq!(&bounds[..2], &[6.,6.]);
+    let mut wrapped = item.clone();
+    wrapped["anchor"]["points"][1] = json!([125,160]);
+    assert!(matches!(measure(live, wrapped), Data::Markups(MarkupsReply::TextMeasured { line_count: 2, overflow: false, .. })));
+    let mut tiny = item.clone();
+    tiny["anchor"]["points"][1] = json!([70,100]);
+    tiny["label"] = json!("Unbreakable\n\nword");
+    tiny["settings"]["text"]["format"]["font"] = json!("No such font");
+    assert!(matches!(measure(live,tiny.clone()), Data::Markups(MarkupsReply::TextMeasured { overflow_x:true, overflow_y:true, substituted:true, line_count:3, .. })));
+    tiny["settings"]["text"]["fit"] = json!(true);
+    assert!(matches!(measure(live,tiny), Data::Markups(MarkupsReply::TextMeasured { overflow:false, scale, .. }) if scale < 1.));
+    assert_eq!(live.app.control_state().document, before);
+    tool(live,"kinetic_markups",json!({"operation":"place","items":[item]}));
+    assert!((0..8).any(|_| live.frame_with(vec![]).shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text().trim() == "Visible"))), "viewer did not paint the first word");
+    let b = live.markups(1,None)[0].bounds.unwrap();
+    assert!((b.left-30.).abs()<0.02 && (b.bottom-80.).abs()<0.02 && (b.right-270.).abs()<0.02 && (b.top-140.).abs()<0.02);
+    let render = |l: &mut Live, include_unsaved| image_result(&l.call_raw(Command::RenderPage {
+        page: 1, region: Some(PdfRect { left: 34., bottom: 84., right: 266., top: 136. }),
+        from_render: None, dpi: Some(72.), include_unsaved,
+    }, true));
+    assert!(render(live, false).2.iter().all(|&v| v == 255));
+    let (_, meta, visible) = render(live, true);
+    // At 72 dpi the crop starts 4 pt inside the frame. Allow side bearings and raster rounding.
+    let ink = visible.chunks_exact(3).enumerate().filter(|(_, rgb)| rgb[0] < 160);
+    let right = ink.map(|(i, _)| i % meta.size_px[0] as usize).max().expect("visible text");
+    assert!((right as f32 + 4. - bounds[2]).abs() < 4., "{right} vs {bounds:?}");
+    let r = live.call(Command::SaveAs {path:path.clone(),overwrite:false},true);
+    live.wait(r);
+    let r = live.call(Command::Open {path},false);
+    live.wait(r);
+    assert!(render(live, false).2 == visible);
+}
+
 #[test]
 fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     // Bind PDFium from its usual location before redirecting LOCALAPPDATA:
@@ -639,6 +687,7 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     assert!(initialized["result"]["protocolVersion"].is_string());
     assert_eq!(initialized["result"]["serverInfo"]["name"], "Kinetic PDF");
     assert_eq!(initialized["result"]["serverInfo"]["version"], env!("CARGO_PKG_VERSION"));
+    blank_text(&mut live, directory.path());
     clips::roundtrip(&mut live, directory.path());
     let windows = live.rpc(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"kinetic_list_windows","arguments":{}}}));
     assert_eq!(windows["result"]["structuredContent"]["windows"][0]["window_id"], live.app.control_state().instance);
@@ -771,60 +820,26 @@ fn live_mcp_controls_read_search_annotate_insert_label_save_and_reopen() {
     let Some(Data::Pins(kinetic_pdf::control::pins::Reply::Listed { pins, .. })) = live.call(Command::Pins { request: findings }, true).data else { panic!("missing findings") };
     assert_eq!(pins.len(), 1, "updates must not add duplicate context");
     assert_eq!(pins[0].finding.as_ref().unwrap().note, "Verified location on the drawing");
-    // Exercise the standalone PowerShell runner against this same live MCP endpoint.
-    let script_path = directory.path().join("demo.json");
-    std::fs::write(
-        &script_path,
-        serde_json::to_vec(&serde_json::json!({
+    // Exercise playback through the same native HTTP client as the other operations.
+    let script = serde_json::from_value(serde_json::json!({
             "version":1,"window":null,"steps":[
                 {"step":"command","command":{"command":"go_to_page","page":2}},
                 {"step":"cue","caption":"測定 demo","shortcut":"Ctrl+K","pointer":[0.5,0.5]},
                 {"step":"command","command":{"command":"invoke","action":"quick_access"}},
                 {"step":"pause","ms":300}
             ]
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    let runner = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/play-demo.ps1");
-    let quoted = |path: &std::path::Path| path.to_string_lossy().replace('\'', "''");
-    let code = format!("& '{}' -Endpoint '{}' -ScriptPath '{}' -Token (ConvertTo-SecureString $env:KINETIC_TEST_DEMO_TOKEN -AsPlainText -Force)",quoted(&runner),live.server.url(),quoted(&script_path));
-    let token = live.auth.strip_prefix("Bearer ").unwrap().to_string();
-    let (finished, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let output = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                &code,
-            ])
-            .env("KINETIC_TEST_DEMO_TOKEN", token)
-            .env_remove("PSModulePath")
-            .output()
-            .unwrap();
-        finished.send(output).unwrap();
-    });
+        })).unwrap();
+    live.call(Command::RunDemo { script }, true);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let output = loop {
-        live.tick();
-        if let Ok(output) = rx.try_recv() {
-            break output;
+    loop {
+        use kinetic_pdf::demo::Status;
+        let Some(Data::Demo(Some(progress))) = live.call(Command::DemoStatus, false).data else { panic!("missing demo progress") };
+        match progress.status {
+            Status::Complete => break,
+            Status::Running => assert!(Instant::now() < deadline, "demo timed out"),
+            _ => panic!("demo stopped: {progress:?}"),
         }
-        assert!(
-            Instant::now() < deadline,
-            "PowerShell demo runner did not finish"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    };
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(String::from_utf8_lossy(&output.stdout).contains("Demo complete"));
+    }
     assert_eq!(live.app.control_state().current_page, 2);
     assert!(live.app.control_state().palette_open);
     // Read an actual file independently of the UI's session state.

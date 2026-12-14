@@ -7,7 +7,7 @@
 //! changes, deletion, selection and copying for the user, the Quantities table and its CSV
 //! export, and a single-shape preview, commit and discard. Areas can be placed
 //! straight from vector outlines and counts from repeated symbol matches. Coordinates are PDF
-//! points in unrotated user space, bottom-left origin, crop offsets included.
+//! points in unrotated user space, except measured text bounds local to the box.
 //! Every list and batch is bounded by the limits below. No app state lives here.
 //!
 //! PATH: src/control/markups.rs
@@ -95,6 +95,8 @@ pub enum Request {
         #[serde(default)]
         limit: Option<u32>,
     },
+    /// Measure a proposed text.box or text.callout placement without editing. Bounds are [left,top,right,bottom] in points from the box's top left, y down, before clipping.
+    MeasureText { item: Placement },
     /// Read live edit-shaped properties for 1–16 ids, or the current selection if ids is omitted.
     /// Optional fields are edit paths, e.g. settings.style.fill, settings.style.fill_opacity,
     /// settings.text.align, depth_m, slope_degrees. Unknown paths are refused; known
@@ -174,7 +176,7 @@ impl Request {
         match self {
             Request::CopyProperties { validate_only, .. } | Request::Place { validate_only, .. } | Request::Replace { validate_only, .. } | Request::Edit { validate_only, .. } | Request::Reshape { validate_only, .. } => !validate_only,
             Request::Delete { .. } | Request::Commit { .. } | Request::ExportCsv { .. } => true,
-            Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
+            Request::MeasureText { .. } | Request::Properties { .. } | Request::List { .. } | Request::Select { .. } | Request::Copy { .. } | Request::Quantities { .. } | Request::Preview { .. } | Request::Discard => false,
         }
     }
 
@@ -191,7 +193,7 @@ impl Request {
     pub fn requires_target(&self) -> bool {
         let render_anchor = |item: &Placement| matches!(item.anchor, Anchor::RenderPixels { .. });
         match self {
-            Request::Preview { item } => render_anchor(item),
+            Request::Preview { item } | Request::MeasureText { item } => render_anchor(item),
             Request::Place { items, .. } | Request::Replace { items, .. } => self.mutates() || items.iter().any(render_anchor),
             _ => self.mutates(),
         }
@@ -618,6 +620,12 @@ pub struct Preview {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(tag = "result", rename_all = "snake_case")]
 pub enum Reply {
+    TextMeasured {
+        bounds: [f32; 4], line_count: usize, scale: f32,
+        overflow: bool, overflow_x: bool, overflow_y: bool,
+        family: String, postscript: String, weight: u16, substituted: bool,
+        restriction: Option<String>, missing_glyphs: usize,
+    },
     Properties { items: Vec<LiveProperties> },
     PropertyValues { items: Vec<PropertyValues> },
     Listed {

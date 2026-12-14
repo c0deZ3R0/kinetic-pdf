@@ -3,7 +3,7 @@
 //! Runs `control::markups::Request` on the UI thread through the same Session
 //! commands and guards as the UI: edits need an editable document, refuse items on
 //! hidden or locked layers, keep undo (one step per batch) and never touch PDFium.
-//! Placement, preview and commit share one core (`place`); `place` also traces
+//! Text measurement, placement, preview and commit share one core (`place`); `place` also traces
 //! areas from vector shapes (`trace`), counts matching symbols, and stages replacements before removing anything. Ids are measurement ids (`KPDF-...`), or
 //! numbers for highlights and drawings held the older way (`older`).
 //!
@@ -13,6 +13,7 @@ mod anchor;
 mod edit;
 mod list;
 mod manage;
+mod measure_text;
 mod older;
 mod place;
 mod preview;
@@ -140,6 +141,7 @@ impl App {
                 let filter = list::Filter { page, region, layer, kinds, preset, label };
                 self.list_markups(filter, vertices, totals, offset, limit)?
             }
+            R::MeasureText { item } => self.measure_text_placement(&item)?,
             R::Properties { ids, fields, compact } => self.markup_properties(ids.map(|i| self.resolve_markup_ids(i)), &fields, compact)?,
             R::CopyProperties { source, ids, fields, validate_only } => self.copy_properties(&source, self.resolve_markup_ids(ids), &fields, validate_only)?,
             R::Place { items, validate_only } => self.place_markups(items, validate_only)?,

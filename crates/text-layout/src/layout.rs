@@ -6,6 +6,9 @@
 //! wider than the box stays whole on a line of its own. With the box's `fit`
 //! set, the text is made as big as fits -- all of it together, its sizes
 //! kept in proportion -- so a few words fill the box, and more shrink it.
+//!
+//! PATH: crates/text-layout/src/layout.rs
+//! CONSUMED BY: viewer, PDF appearances and MCP text measurement
 
 use std::sync::Arc;
 
@@ -19,6 +22,10 @@ pub struct Laid {
     /// What its sizes were multiplied by to fit: 1 if they weren't.
     pub scale: f32,
     pub lines: Vec<Line>,
+    /// Logical lines including empty paragraphs, which have no drawable words.
+    pub line_count: usize,
+    /// Vertical alignment offset inside the padding.
+    pub top: f32,
     /// How tall the text is, in points.
     pub height: f32,
 }
@@ -56,6 +63,8 @@ struct Piece {
     face: Arc<Face>,
     size: f32,
     text: String,
+    /// Advances in ems until the fit scale is known.
+    glyphs: Vec<(u16, f32)>,
     /// Wide without its trailing space, and with it.
     width: f32,
     advance: f32,
@@ -80,7 +89,7 @@ pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Lai
     // Nothing typed yet has no size to fill the box with.
     let typed = text.paragraphs.iter().flat_map(|p| &p.runs).any(|r| !r.text.trim().is_empty());
     if !text.fit || !typed {
-        return place(set(&paragraphs, width, 1.0), text.valign, height);
+        return place(set(paragraphs, width, 1.0), text.valign, height);
     }
     // The widest single word, which no line break can help.
     let widest = paragraphs.iter().flat_map(|p| &p.pieces).map(|p| p.width).fold(0.0, f32::max);
@@ -97,7 +106,7 @@ pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Lai
         (LEAST, 1.0)
     };
     if over >= MOST && fits(MOST) {
-        return place(set(&paragraphs, width, MOST), text.valign, height);
+        return place(set(paragraphs, width, MOST), text.valign, height);
     }
     // The largest scale it fits at, found by halving: a dozen steps pin it
     // to within a fraction of a percent.
@@ -109,7 +118,7 @@ pub fn layout(text: &TextBox, width: f32, height: f32, fonts: &Catalogue) -> Lai
             over = middle;
         }
     }
-    place(set(&paragraphs, width, fitting), text.valign, height)
+    place(set(paragraphs, width, fitting), text.valign, height)
 }
 
 /// How far fitting text to its box scales it, down and up.
@@ -129,11 +138,12 @@ fn prepare(text: &TextBox, fonts: &Catalogue) -> Vec<Prepared> {
         .iter()
         .map(|paragraph| {
             let pieces = pieces(paragraph, fonts);
-            let format = paragraph.runs.first().map(|r| r.format.clone()).unwrap_or_else(|| text.format());
-            let empty = match fonts.face(&format.font, format.bold, format.italic) {
-                Some(face) if pieces.is_empty() => (face.ascent - face.descent + face.line_gap) * format.size as f32,
-                _ => 0.0,
-            };
+            let empty = if pieces.is_empty() {
+                let format = paragraph.runs.first().map(|r| r.format.clone()).unwrap_or_else(|| text.format());
+                fonts.face(&format.font, format.bold, format.italic).map_or(0.0, |face| {
+                    (face.ascent - face.descent + face.line_gap) * format.size as f32
+                })
+            } else { 0.0 };
             Prepared { pieces, align: paragraph.align, empty }
         })
         .collect()
@@ -201,6 +211,7 @@ fn place(mut laid: Laid, valign: VAlign, height: f32) -> Laid {
         VAlign::Middle => room / 2.0,
         VAlign::Bottom => room,
     };
+    laid.top = down;
     for line in &mut laid.lines {
         line.baseline += down;
     }
@@ -221,12 +232,20 @@ fn pieces(paragraph: &markup_model::Paragraph, fonts: &Catalogue) -> Vec<Piece> 
             if word.is_empty() {
                 return;
             }
-            let trimmed = word.trim_end_matches(' ');
+            let mut width = 0.0;
+            let mut advance = 0.0;
+            let glyphs = word.chars().map(|ch| {
+                let glyph = face.glyph(ch);
+                advance += glyph.1;
+                if ch != ' ' { width = advance; }
+                glyph
+            }).collect();
             out.push(Piece {
                 face: Arc::clone(&face),
                 size,
-                width: face.width(trimmed, size),
-                advance: face.width(word, size),
+                glyphs,
+                width: width * size,
+                advance: advance * size,
                 text: std::mem::take(word),
                 colour: f.colour,
                 underline: f.underline,
@@ -253,18 +272,24 @@ fn pieces(paragraph: &markup_model::Paragraph, fonts: &Catalogue) -> Vec<Piece> 
 /// The text set at `scale` in lines `width` points wide, from the top: the
 /// lines it breaks into at the sizes set in `width` over the scale, each
 /// measure scaled.
-fn set(paragraphs: &[Prepared], width: f32, scale: f32) -> Laid {
+fn set(paragraphs: Vec<Prepared>, width: f32, scale: f32) -> Laid {
     let mut lines: Vec<Line> = Vec::new();
+    let mut empty_lines = 0;
+    let mut ranges = Vec::new();
     let mut top = 0.0f32;
     for paragraph in paragraphs {
-        let pieces = &paragraph.pieces;
+        let mut pieces = paragraph.pieces;
         if pieces.is_empty() {
             top += paragraph.empty * scale;
+            empty_lines += 1;
             continue;
         }
-        for range in breaks(pieces, width / scale) {
+        // Finish breaking before moving the prepared strings and glyphs into the result.
+        ranges.clear();
+        ranges.extend(breaks(&pieces, width / scale));
+        for range in &ranges {
             let final_line = range.end == pieces.len();
-            let line = &pieces[range];
+            let line = &mut pieces[range.clone()];
             let (ascent, descent, gap) = metrics(line);
             let (ascent, descent, gap) = (ascent * scale, descent * scale, gap * scale);
             let last = line.len() - 1;
@@ -283,16 +308,14 @@ fn set(paragraphs: &[Prepared], width: f32, scale: f32) -> Laid {
             let mut words = Vec::with_capacity(line.len());
             for piece in line {
                 let size = piece.size * scale;
-                let glyphs = piece.text.chars().map(|ch| {
-                    let (glyph, advance) = piece.face.glyph(ch);
-                    (glyph, advance * size)
-                });
+                let mut glyphs = std::mem::take(&mut piece.glyphs);
+                for (_, advance) in &mut glyphs { *advance *= size; }
                 words.push(Word {
                     face: Arc::clone(&piece.face),
                     size,
                     x,
-                    text: piece.text.clone(),
-                    glyphs: glyphs.collect(),
+                    text: std::mem::take(&mut piece.text),
+                    glyphs,
                     width: piece.width * scale,
                     colour: piece.colour,
                     underline: piece.underline,
@@ -305,7 +328,8 @@ fn set(paragraphs: &[Prepared], width: f32, scale: f32) -> Laid {
             top += ascent + descent + gap;
         }
     }
-    Laid { scale, lines, height: top }
+    let line_count = lines.len() + empty_lines;
+    Laid { scale, lines, height: top, line_count, top: 0.0 }
 }
 
 #[cfg(test)]
@@ -323,6 +347,27 @@ mod tests {
     }
 
     #[test]
+    fn prepared_glyphs_keep_spaces_and_scaled_advances() {
+        if !catalogue().has("Arial") { return; }
+        let mut text = TextBox::plain("Café   kerb\n\nNew", &arial(13.0), HAlign::Left);
+        for fit in [false, true] {
+            text.fit = fit;
+            let laid = layout(&text, 320., 90., catalogue());
+            assert_eq!(laid.line_count, 3);
+            assert_eq!(laid.lines[0].words[0].text, "Café   ");
+            for word in laid.lines.iter().flat_map(|line| &line.words) {
+                let expected = word.face.width(word.text.trim_end_matches(' '), 13.) * laid.scale;
+                assert_eq!(word.width, expected);
+                let glyphs: Vec<_> = word.text.chars().map(|c| {
+                    let (id, advance) = word.face.glyph(c);
+                    (id, advance * word.size)
+                }).collect();
+                assert_eq!(word.glyphs, glyphs);
+            }
+        }
+    }
+
+    #[test]
     fn lines_break_between_words_and_paragraphs_start_new_lines() {
         if !catalogue().has("Arial") {
             return;
@@ -333,7 +378,7 @@ mod tests {
         let lines = lines_of(&laid);
         assert!(lines.len() >= 3, "{lines:?}");
         assert_eq!(lines.last().map(String::as_str), Some("New"), "a paragraph starts a line");
-        assert!(laid.lines.iter().all(|l| l.words.last().map_or(true, |w| w.x + w.width <= 90.01)), "every line within the box");
+        assert!(laid.lines.iter().all(|l| l.words.last().is_none_or(|w| w.x + w.width <= 90.01)), "every line within the box");
         assert!(laid.lines.windows(2).all(|pair| pair[1].baseline > pair[0].baseline));
         assert_eq!(laid.scale, 1.0);
     }
