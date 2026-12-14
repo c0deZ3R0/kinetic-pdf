@@ -1,4 +1,4 @@
-//! The pdfium thread.
+//! The PDFium thread, including sheet-order-dependent field publication.
 //!
 //! pdfium is not thread-safe -- pdfium-render serialises every call behind one
 //! global lock -- so a pool of render threads would only queue up behind each
@@ -1350,6 +1350,7 @@ fn extract_pages_to(
     export.prune_objects();
     let mut bytes = Vec::new();
     export.save_to(&mut bytes).map_err(|e| e.to_string())?;
+    let bytes = refresh_numbering(bytes, &export)?;
     let extracted = pdfium.load_pdf_from_byte_slice(&bytes, None)
         .map_err(|e| format!("the extracted PDF could not be read: {e}"))?;
     if extracted.pages().len() as usize != sheets.len() {
@@ -1369,9 +1370,68 @@ fn rearranged_bytes(pdfium: &Pdfium, bytes: &[u8], sheets: &[crate::arrange::She
     crate::page_labels::write(&mut doc, &labels)?;
     let mut out = Vec::with_capacity(bytes.len());
     doc.save_to(&mut out).map_err(|e| e.to_string())?;
-    Ok(out)
+    refresh_numbering(out, &doc)
 }
 
+/// Physical sheet numbers only become final after rearrangement. Replace bound
+/// appearances by name, leaving unrelated annotation and content streams alone.
+fn refresh_numbering(bytes: Vec<u8>, doc: &pdf_content::lopdf::Document) -> Result<Vec<u8>, String> {
+    use pdf_io::write::{Changes, Removal};
+    if !doc.objects.values().any(|o| o.as_dict().ok().and_then(|d| d.get(b"KPDF").ok())
+        .and_then(|o| o.as_dict().ok()).is_some_and(|k| k.has(markup_model::automation::FIELDS))) {
+        return Ok(bytes);
+    }
+    let read = pdf_io::read(doc);
+    let markups: Vec<_> = read.markups.iter().filter(|m| m.extras.text.is_some() && markup_model::automation::fields(m).is_some()).collect();
+    if markups.is_empty() { return Ok(bytes); }
+    let removed: Vec<_> = markups.iter().map(|m| Removal {
+        page: m.page, nm: m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm()),
+    }).collect();
+    let changes = Changes { viewport_pages: &[], markups: &markups, removed: &removed, layers: None };
+    pdf_io::append(bytes, &read.scales, &changes, chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn automation_refreshes_numbering_after_reorder_and_keeps_template_text() {
+    use markup_model::{automation, Geometry, Markup, MarkupKind, Pt, TextBox, ScaleStore};
+    use pdf_content::lopdf::Document;
+    let original = pdf_io::markdown::Page::new("Cover", [400., 600.], 32.).unwrap();
+    let mut doc = Document::load_mem(original.bytes()).unwrap();
+    crate::arrange::append_pages(&mut doc, &[[400.,600.]]).unwrap();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let pts = vec![Pt::new(30.,30.),Pt::new(370.,30.),Pt::new(370.,130.),Pt::new(30.,130.)];
+    let mut frame = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
+    let source = "Café {{Project}} • {{page}}/{{pages}}";
+    frame.extras.text = Some(TextBox::markdown(source));
+    automation::bind(&mut frame, &[("Project".into(), "Rail".into())].into()).unwrap();
+    automation::set_master(&mut frame, Some("Footer"));
+    let changes = pdf_io::write::Changes { viewport_pages: &[], markups: &[&frame], removed: &[], layers: None };
+    let bytes = pdf_io::append(bytes, &ScaleStore::default(), &changes, 1).unwrap();
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    // lopdf's extract_text doesn't traverse the owned search Form XObjects.
+    let extract = |bytes: &[u8], page| {
+        let pdf = bind().unwrap().load_pdf_from_byte_slice(bytes, None).unwrap();
+        let page = pdf.pages().get(page).unwrap();
+        let text = page.text().unwrap();
+        text.all()
+    };
+    let first = extract(&bytes, 0);
+    assert!(first.contains("1/2"), "{first:?}");
+    crate::arrange::rearrange(&mut doc, &[crate::arrange::Sheet::of_page(1), crate::arrange::Sheet::of_page(0)]).unwrap();
+    let mut out = Vec::new();
+    doc.save_to(&mut out).unwrap();
+    let saved_bytes = refresh_numbering(out, &doc).unwrap();
+    let reopened = Document::load_mem(&saved_bytes).unwrap();
+    let read = pdf_io::read(&reopened);
+    assert_eq!(read.markups.len(), 1);
+    let saved = &read.markups[0];
+    assert_eq!(saved.extras.text.as_ref().unwrap().text(), source);
+    assert_eq!(automation::master(saved), Some("Footer"));
+    let text = extract(&saved_bytes, 1);
+    assert!(text.contains("2/2") && !text.contains("1/2"), "{text}");
+    assert_eq!(text.matches("Rail").count(), 1);
+}
 
 /// A print window freezes its document once, then reuses the prepared bytes
 /// for previews and spooling. Toggling markups replaces this single cache.

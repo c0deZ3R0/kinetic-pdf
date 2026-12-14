@@ -45,7 +45,8 @@ mod tests {
     fn the_read_tool_only_reads_and_writes_go_to_the_other_tool() {
         let [read, write]: [Tool; 2] = tools().try_into().ok().unwrap();
         assert_eq!(operations(&read), ["preferences", "list_tools", "tool_schema", "list_fonts"]);
-        assert_eq!(operations(&write).len(), 8);
+        assert_eq!(operations(&write).len(), 9);
+        assert!(operations(&write).contains(&"new_from_template".to_owned()));
         let delete = serde_json::json!({"request": {"operation": "delete_preset", "preset": {"name": "Slab"}, "confirm": true}});
         refuses_write_on_read_tool::<control::workspace::Request>(&SPLIT, delete);
     }

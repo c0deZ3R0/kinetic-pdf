@@ -78,6 +78,12 @@ fn each_advertised_writable_property_survives_read_edit_read() {
         ("settings.style.pattern_colour", json!([0.125, 0.5, 0.625])), ("settings.style.pattern_opacity", json!(0.75)),
         ("settings.style.pattern_size", json!(9.625)), (ALIGN, json!("Right")), ("settings.text.valign", json!("Bottom")),
         ("settings.text.padding", json!(2.625)), ("settings.text.fit", json!(false)),
+        ("settings.text.format.tracking", json!(0.125)), ("settings.text.flow.line_spacing", json!(1.5)),
+        ("settings.text.flow.indent", json!(12.0)), ("settings.text.flow.paragraph_spacing", json!(4.0)),
+        ("settings.text.flow.list", json!("Bullets")),
+        ("settings.style.gradient", json!({"radial":true, "angle":0.0, "centre":[0.5,0.5], "stops":[
+            {"at":0.0, "colour":[1.0,0.0,0.0], "opacity":1.0}, {"at":1.0, "colour":[0.0,1.0,0.0], "opacity":0.0}
+        ]})),
         ("depth_m", json!(0.125)), ("slope_degrees", json!(30.0)),
     ];
     let mut covered = std::collections::BTreeSet::new();

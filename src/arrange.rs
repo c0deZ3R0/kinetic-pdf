@@ -17,11 +17,44 @@
 //! page are held against its place in the file (`AnnotKey`), so taking pages
 //! out or moving them would move every annotation after them. Until that is
 //! sorted out, an arrangement is applied by writing the file and opening it
-//! again, which is why `rearrange` takes a whole document.
+//! again, which is why `rearrange` takes a whole document. Linked Markdown
+//! pages must remain in story order; continuation inserts pair with session undo.
+//!
+//! PATH: src/arrange.rs
+//! CONSUMED BY: sheet view, control adapter and structural save worker.
 
 use std::collections::BTreeSet;
 
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId};
+
+/// A partial chain cannot be persisted safely. A complete removal is fine, as
+/// is moving a whole chain. Check before changing a single PDF dictionary.
+fn check_story_order(doc: &Document, pages: &[ObjectId], sheets: &[Sheet]) -> Result<(), String> {
+    let mut stories = std::collections::HashMap::<&[u8], Vec<(i64, usize)>>::new();
+    for (i, page) in pages.iter().enumerate() {
+        let Ok(entries) = doc.get_dictionary(*page).and_then(|d| d.get(b"Annots")).and_then(|o| doc.dereference(o)).and_then(|(_,o)| o.as_array()) else { continue };
+        for entry in entries {
+            let Ok(data) = doc.dereference(entry).and_then(|(_,o)| o.as_dict()).and_then(|d| d.get(b"KPDF")).and_then(Object::as_dict) else { continue };
+            if let (Ok(owner), Ok(index)) = (data.get(b"Story").and_then(Object::as_str), data.get(b"Frame").and_then(Object::as_i64)) {
+                stories.entry(owner).or_default().push((index, i));
+            }
+        }
+    }
+    if stories.is_empty() { return Ok(()); }
+    let mut positions = vec![Vec::new(); pages.len()];
+    for (i, sheet) in sheets.iter().enumerate() {
+        if let Some(p) = positions.get_mut(sheet.page) { p.push(i); }
+    }
+    for mut chain in stories.into_values() {
+        if chain.iter().all(|(_, page)| positions[*page].is_empty()) { continue; }
+        chain.sort_unstable();
+        if chain.iter().any(|(_, page)| positions[*page].len() != 1)
+            || chain.windows(2).any(|w| positions[w[0].1][0] > positions[w[1].1][0]) {
+            return Err("Keep linked Markdown sheets together in reading order. Unlink the story before removing, reversing or duplicating individual sheets.".into());
+        }
+    }
+    Ok(())
+}
 
 /// Undo steps kept for the page order. An order is a few bytes a sheet, so
 /// even a drawing set's worth of steps is small.
@@ -137,6 +170,8 @@ pub struct Arrangement {
 /// An order and what was picked out at the time, so undo puts back both.
 #[derive(Clone, Debug)]
 struct Step {
+    /// First page of a Markdown continuation, paired with one session step.
+    story: Option<usize>,
     sheets: Vec<Sheet>,
     selected: BTreeSet<usize>,
 }
@@ -295,7 +330,7 @@ impl Arrangement {
     /// Remembers the order before a change, for undo.
     fn remember(&mut self) {
         self.revision += 1;
-        self.undo.push(Step { sheets: self.sheets.clone(), selected: self.selected.clone() });
+        self.undo.push(Step { story: None, sheets: self.sheets.clone(), selected: self.selected.clone() });
         if self.undo.len() > HISTORY {
             self.undo.remove(0);
         }
@@ -413,6 +448,21 @@ impl Arrangement {
         true
     }
 
+    pub(crate) fn story_sheet_step(&self, redo: bool) -> Option<usize> {
+        (if redo { self.redo.last() } else { self.undo.last() })?.story
+    }
+
+    /// One arrangement step for the complete, already validated continuation.
+    pub(crate) fn insert_story_pages(&mut self, at: usize, size: [f32; 2], count: usize) {
+        let first = self.file_pages() + self.new_pages.len();
+        self.remember();
+        self.undo.last_mut().unwrap().story = Some(first);
+        self.new_pages.extend(std::iter::repeat_n(size, count));
+        self.sheets.splice(at..at, (first..first + count).map(Sheet::of_page));
+        self.selected = (at..at + count).collect();
+        self.anchor = Some(at);
+    }
+
     /// Moves the picked sheets so they start in the gap at `to` -- counted
     /// before anything is taken out, which is the gap the user is looking at
     /// while dragging.
@@ -440,7 +490,7 @@ impl Arrangement {
     pub fn undo(&mut self) -> bool {
         let Some(step) = self.undo.pop() else { return false };
         self.revision += 1;
-        self.redo.push(Step { sheets: self.sheets.clone(), selected: self.selected.clone() });
+        self.redo.push(Step { story: step.story, sheets: self.sheets.clone(), selected: self.selected.clone() });
         self.sheets = step.sheets;
         self.selected = step.selected;
         self.anchor = None;
@@ -450,7 +500,7 @@ impl Arrangement {
     pub fn redo(&mut self) -> bool {
         let Some(step) = self.redo.pop() else { return false };
         self.revision += 1;
-        self.undo.push(Step { sheets: self.sheets.clone(), selected: self.selected.clone() });
+        self.undo.push(Step { story: step.story, sheets: self.sheets.clone(), selected: self.selected.clone() });
         self.sheets = step.sheets;
         self.selected = step.selected;
         self.anchor = None;
@@ -511,6 +561,9 @@ pub fn rearrange(doc: &mut Document, sheets: &[Sheet]) -> Result<(), String> {
         _ => return Err("this file's page tree isn't where the catalog says".into()),
     };
     let pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    if pages.len() != sheets.len() || sheets.iter().enumerate().any(|(i,s)| i != s.page) {
+        check_story_order(doc, &pages, sheets)?;
+    }
 
     // What a page inherits has to come down onto the page before the tree is
     // flattened under one node, or a page taking its size from a /Pages node
@@ -687,6 +740,18 @@ mod tests {
 
     fn picked(ats: &[usize]) -> BTreeSet<usize> {
         ats.iter().copied().collect()
+    }
+
+    #[test]
+    fn linked_sheets_must_survive_once_in_reading_order_or_be_removed_together() {
+        let mut doc = Document::with_version("1.7");
+        let pages = (0..2).map(|index| {
+            let annot = doc.add_object(dictionary! { "KPDF" => dictionary! { "Story" => Object::string_literal("story"), "Frame" => index } });
+            doc.add_object(dictionary! { "Annots" => vec![Object::Reference(annot)] })
+        }).collect::<Vec<_>>();
+        let valid = |order: &[usize]| check_story_order(&doc, &pages, &order.iter().copied().map(Sheet::of_page).collect::<Vec<_>>()).is_ok();
+        assert!(valid(&[0,1]) && valid(&[]));
+        assert!(!valid(&[1,0]) && !valid(&[0,0,1]) && !valid(&[1]));
     }
 
     #[test]

@@ -9,7 +9,7 @@
 //! relative to the sheet on one that isn't. Either way it keeps the size it
 //! had on paper, and what it measures comes from the sheet it lands on. Pasted
 //! groups get fresh identities, retaining their names and visual orientation
-//! without remaining linked to their originals. Lone members are detached.
+//! without remaining linked to their originals. Pasted artwork is not a master member.
 //! Cropped clips carry both the whole drawing and its visible box. UI paste
 //! can also import foreign PNG/DIB images and files copied in Explorer;
 //! control paste stays private.
@@ -349,7 +349,7 @@ impl App {
             self.toast("Nothing to paste: copy markups or an image first.".to_owned());
             return;
         };
-        let pointer = self.ctx.pointer_latest_pos().and_then(|pos| self.page_rects.iter().find(|(_, rect)| rect.contains(pos)).map(|(&sheet, _)| (sheet, pos)));
+        let pointer = self.ctx.pointer_latest_pos().and_then(|pos| self.page_rects.keys().copied().find(|&s| self.drawing_area(s).is_some_and(|r| r.contains(pos))).map(|sheet| (sheet, pos)));
         let sheet = pointer.map_or(self.current_page, |(sheet, _)| sheet);
         let Some(doc) = self.doc.as_ref() else { return };
         let (Some(space), Some(&rect)) = (SheetSpace::of(doc, sheet), self.page_rects.get(&sheet)) else { return };
@@ -439,6 +439,9 @@ impl App {
                     // A new markup of the sheet it lands on, measured by its
                     // scale.
                     markup.id = MarkupId::new();
+                    markup_model::automation::set_master(&mut markup, None);
+                    if markup_model::frames::names(&markup).next().is_some() { markup_model::frames::detach(&mut markup); }
+                    if let Some(words) = &mut markup.extras.text { words.link = None; }
                     markup.group_id = markup.group_id.and_then(|id| groups[&(markup.page, id)]);
                     if markup.group_id.is_some() {
                         markup.group_angle += space.clockwise_turn();

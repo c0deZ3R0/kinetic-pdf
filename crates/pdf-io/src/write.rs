@@ -1,7 +1,7 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
-//! /KPDF retains exact anchors, controls, count marker style and group metadata.
+//! /KPDF retains exact anchors, controls, gradients, count marker style and group metadata.
 //! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
@@ -22,6 +22,25 @@ use crate::measure::measure_dict;
 use crate::values::{name, pdf_date, points, real, reals, text};
 use crate::Error;
 
+/// Matching colour and luminosity shadings in a unit square. A stitching function
+/// maps each adjacent pair of stops to its own linear interpolation interval.
+fn shading(g: &markup_model::markup::Gradient, alpha: bool) -> Dictionary {
+    let (a, b) = g.axis();
+    let coords = if g.radial { reals([a[0], a[1], 0.0, a[0], a[1], b[0] - a[0]].map(f64::from)) }
+        else { reals([a[0], a[1], b[0], b[1]].map(f64::from)) };
+    let value = |s: &markup_model::markup::ColourStop| if alpha { reals([f64::from(s.opacity)]) } else { reals(s.colour.map(f64::from)) };
+    let functions: Vec<Object> = g.stops.windows(2).map(|p| dictionary! {
+        "FunctionType" => 2, "Domain" => reals([0.0, 1.0]), "C0" => value(&p[0]), "C1" => value(&p[1]), "N" => 1,
+    }.into()).collect();
+    let bounds: Vec<Object> = g.stops[1..g.stops.len() - 1].iter().map(|s| real(s.at.into())).collect();
+    let encode: Vec<Object> = functions.iter().flat_map(|_| [0.into(), 1.into()]).collect();
+    dictionary! {
+        "ShadingType" => if g.radial { 3 } else { 2 }, "ColorSpace" => if alpha { "DeviceGray" } else { "DeviceRGB" },
+        "Coords" => coords, "Extend" => vec![Object::Boolean(true), Object::Boolean(true)],
+        "Function" => dictionary! { "FunctionType" => 3, "Domain" => reals([0.0, 1.0]), "Functions" => functions, "Bounds" => bounds, "Encode" => encode },
+    }
+}
+
 /// The annotation subtype a kind is written as, and the ISO measurement
 /// intent where the standard has one.
 ///
@@ -40,7 +59,7 @@ fn subtype(kind: MarkupKind, geometry: &Geometry) -> Result<(&'static str, Optio
         (MarkupKind::Radius | MarkupKind::Diameter, Geometry::Line { .. }) => Ok(("Line", None)),
         (MarkupKind::Radius | MarkupKind::Diameter, Geometry::Ellipse { .. }) => Ok(("Circle", None)),
         (MarkupKind::Radius | MarkupKind::Diameter, _) => Ok(("PolyLine", None)),
-        (MarkupKind::Count, _) => Ok(("Polygon", None)),
+        (MarkupKind::Count | MarkupKind::Polygon, _) => Ok(("Polygon", None)),
         // A clip is a drawing placed on the page, which is what a stamp is:
         // any viewer shows it from its appearance.
         (MarkupKind::Clip, _) => Ok(("Stamp", None)),
@@ -128,6 +147,8 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
     };
 
     let mut by_page: HashMap<ObjectId, AnnotationChanges> = HashMap::new();
+    let mut reading_order = HashMap::new();
+    let mut paper = HashMap::new();
     for gone in removed {
         by_page.entry(page_id(gone.page)?).or_default().removed.insert(&gone.nm);
     }
@@ -160,12 +181,28 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 
     for &m in markups {
         let page = page_id(m.page)?;
+        if let Some(link) = markup_model::story::link(m) {
+            if link.story.is_none() { return Err(Error::Invalid("Cannot rewrite an incomplete Markdown chain".into())); }
+            let name = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
+            reading_order.insert(name, (&link.head, link.index));
+        }
+        let search_start = by_page.entry(page).or_default().search.len();
         let annot = match m.kind {
             MarkupKind::Clip => clip_annotation(&mut update, m, page, now_ms)?,
-            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms)?,
+            MarkupKind::Text => crate::text::text_annotation(&mut update, &mut fonts, m, page, now_ms, pages.len(), &mut by_page.entry(page).or_default().search)?,
             _ => annotation(&mut update, &mut measures, m, page, now_ms)?,
         };
         let mut annot = annot;
+        // An off-paper appearance remains editable but never prints or feeds
+        // the page's invisible search layer. Straddlers use normal PDF clipping.
+        let previous = update.get_prev_documents();
+        let crop = paper.entry(page).or_insert_with(|| crate::read::page_box(previous, page));
+        if let (Some(crop), Some(bounds)) = (crop.as_ref(), crate::read::rect_of(previous, &annot)) {
+            if !crop.intersects(&bounds) {
+                annot.set("F", 2); // Hidden, with Print clear.
+                by_page.entry(page).or_default().search.truncate(search_start);
+            }
+        }
         crate::layers::tag(&mut annot, m.layer, &groups);
         // All annotation writers, including text and clips, share these keys.
         if let Ok(Object::Dictionary(kpdf)) = annot.get_mut(b"KPDF") {
@@ -193,7 +230,9 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         }
         changes.added.push(Some(update.new_document.add_object(annot).into()));
     }
-    for (page, changes) in by_page {
+    for (page, mut changes) in by_page {
+        // Annotation stacking is independent of the selectable text's reading order.
+        if !reading_order.is_empty() { changes.search.sort_by_key(|(nm, _)| reading_order.get(nm).copied()); }
         changes.apply(&mut update, page)?;
     }
 
@@ -204,7 +243,7 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
 
 fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Markup, page: ObjectId, now_ms: i64) -> Result<Dictionary, Error> {
     let fallback = curve::fallback(m.kind, &m.geometry)?;
-    if matches!(m.kind, MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume) {
+    if matches!(m.kind, MarkupKind::Area | MarkupKind::Polygon | MarkupKind::Perimeter | MarkupKind::Volume) {
         if let Geometry::Polygon { pts, holes } = &m.geometry {
             if pts.len() < 3 || holes.iter().any(|h| h.len() < 3) {
                 return Err(Error::Invalid("a straight polygon ring needs at least three vertices".into()));
@@ -242,6 +281,19 @@ fn annotation(update: &mut IncrementalDocument, measures: &mut Measures, m: &Mar
     let compiled_marker = count::compile_markup(m);
     let look = appearance_for_save(m, quantity.as_deref(), compiled_marker.as_ref());
     let mut dict = form_dict(&look);
+    if let Some(g) = m.style.gradient.as_ref().filter(|_| crate::appearance::gradient_bounds(m).is_some()) {
+        let resources = dict.get_mut(b"Resources")?.as_dict_mut()?;
+        resources.set("Shading", dictionary! { "Gradient" => shading(g, false) });
+        if g.stops.iter().any(|s| s.opacity < 1.0) {
+            let mask = update.new_document.add_object(Stream::new(dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => reals([0.0, 0.0, 1.0, 1.0]),
+                "Group" => dictionary! { "S" => "Transparency", "CS" => "DeviceGray", "I" => true },
+                "Resources" => dictionary! { "Shading" => dictionary! { "Alpha" => shading(g, true) } },
+            }, b"/Alpha sh\n".to_vec()));
+            resources.get_mut(b"ExtGState")?.as_dict_mut()?.get_mut(b"GSfill")?.as_dict_mut()?
+                .set("SMask", dictionary! { "S" => "Luminosity", "G" => mask });
+        }
+    }
     // A tiling pattern has to be an object of its own, so it is added here and
     // named in the form's resources.
     if !look.patterns.is_empty() {
@@ -371,6 +423,43 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
     let placement = art.placement(corners).ok_or_else(|| Error::Invalid("a clip with no size".into()))?;
     let bounds = Rect::around(corners).ok_or_else(|| Error::Invalid("a clip with no corners".into()))?;
 
+    let form = drawing_form(update, art, placement)?;
+    clip_dictionary(m, page, now_ms, corners, bounds, art, form)
+}
+
+/// Make the current editable text inside a frame available to the vector
+/// capture worker, without reading stale annotations from the PDF revision.
+pub fn frame_text(items: &[Markup], bounds: Rect, pages: usize) -> Result<Vec<u8>, Error> {
+    let mut update = IncrementalDocument::new();
+    let mut fonts = crate::text::Embedded::default();
+    let mut forms = Dictionary::new();
+    let mut ops = String::new();
+    let page = update.new_document.new_object_id();
+    for (i, item) in items.iter().enumerate() {
+        let annotation = crate::text::text_annotation(&mut update, &mut fonts, item, page, 0, pages, &mut Vec::new())?;
+        let form = annotation.get(b"AP")?.as_dict()?.get(b"N")?.clone();
+        forms.set(format!("T{i}"), form);
+        ops.push_str(&format!("q /T{i} Do Q\n"));
+    }
+    let doc = &mut update.new_document;
+    doc.version = "1.7".into();
+    let contents = doc.add_object(Stream::new(Dictionary::new(), ops.into_bytes()));
+    let root = doc.add_object(dictionary! { "Type" => "Pages", "Count" => 1, "Kids" => vec![Object::Reference(page)] });
+    doc.set_object(page, dictionary! {
+        "Type" => "Page", "Parent" => root, "Contents" => contents,
+        "MediaBox" => reals([bounds.min.x, bounds.min.y, bounds.max.x, bounds.max.y]),
+        "Resources" => dictionary! { "XObject" => forms },
+    });
+    let catalog = doc.add_object(dictionary! { "Type" => "Catalog", "Pages" => root });
+    doc.trailer.set("Root", catalog);
+    doc.prune_objects();
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).map_err(|e| Error::Invalid(e.to_string()))?;
+    Ok(bytes)
+}
+
+/// Native vector artwork shared by free-standing views and Markdown embeds.
+pub(crate) fn drawing_form(update: &mut IncrementalDocument, art: &markup_model::markup::ClipArt, placement: [f64; 6]) -> Result<ObjectId, Error> {
     let drawing = Document::load_mem(&art.pdf)?;
     let &drawing_page = drawing.get_pages().get(&1).ok_or_else(|| Error::Invalid("a clip's drawing has no page".into()))?;
     let mut content = drawing.get_page_content(drawing_page);
@@ -393,8 +482,10 @@ fn clip_annotation(update: &mut IncrementalDocument, m: &Markup, page: ObjectId,
         content,
     );
     let _ = form.compress();
-    let form = update.new_document.add_object(form);
+    Ok(update.new_document.add_object(form))
+}
 
+fn clip_dictionary(m: &Markup, page: ObjectId, now_ms: i64, corners: &[markup_model::Pt], bounds: Rect, art: &markup_model::markup::ClipArt, form: ObjectId) -> Result<Dictionary, Error> {
     let created = m.meta.created_ms.unwrap_or(now_ms);
     // Crop and Source are additive: older readers can still use the BBox.
     let mut kpdf = dictionary! {
@@ -506,6 +597,9 @@ pub(crate) fn kpdf(
     // annotation's, so a fill fainter than its outline has nowhere standard to
     // go. Written only when they differ from the line, so a plain shape costs
     // nothing.
+    if let Some(g) = m.style.gradient.as_ref().filter(|g| g.valid()) {
+        if let Ok(json) = serde_json::to_string(g) { k.set("Gradient", text(&json)); }
+    }
     if (m.style.fill_opacity - m.style.opacity).abs() > f32::EPSILON {
         k.set("FillOpacity", real(f64::from(m.style.fill_opacity)));
     }
@@ -563,6 +657,7 @@ pub(crate) fn kpdf(
 /// existing slot; all other additions keep their original append behavior.
 #[derive(Default)]
 struct AnnotationChanges<'a> {
+    search: Vec<(String, ObjectId)>,
     removed: HashSet<&'a str>,
     added: Vec<Option<Object>>,
     replacements: HashMap<String, Option<usize>>,
@@ -571,6 +666,7 @@ struct AnnotationChanges<'a> {
 impl AnnotationChanges<'_> {
     fn apply(mut self, update: &mut IncrementalDocument, page: ObjectId) -> Result<(), Error> {
         update.opt_clone_object_to_new_document(page)?;
+        crate::markdown::search::apply(update, page, &self.removed, self.search)?;
         let dict = update.new_document.get_dictionary(page)?;
         let own_object = dict.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
         let entries: &[Object] = match own_object {

@@ -49,10 +49,11 @@ pub(super) enum Tab {
     Layers,
     Pins,
     Signatures,
+    Markdown,
 }
 
 impl Tab {
-    pub const ALL: [Self; 7] = [Self::Details, Self::Tools, Self::Find, Self::Scale, Self::Layers, Self::Pins, Self::Signatures];
+    pub const ALL: [Self; 8] = [Self::Details, Self::Tools, Self::Find, Self::Scale, Self::Layers, Self::Pins, Self::Signatures, Self::Markdown];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -297,7 +298,7 @@ mod tests {
         let mut dock = DockLayout::default();
         dock.reveal(Tools);
         assert!(dock.move_to(Tools, Left, 3));
-        assert_eq!(dock.rail(Left), [Details, Find, Scale, Tools, Layers, Pins, Signatures]);
+        assert_eq!(dock.rail(Left), [Details, Find, Scale, Tools, Layers, Pins, Signatures, Markdown]);
         assert_eq!(dock.visible(Left, Upper), Some(Tools));
         assert!(!dock.move_to(Tools, Left, 3));
         dock.move_to(Tools, Right, usize::MAX);
@@ -364,7 +365,7 @@ mod tests {
             "right":{"tabs":["Find", "Pins", "Details"], "lower_tabs":"bad",
                      "upper":"Find", "lower":"Pins", "width":1e100, "ratio":2}
         }"#).unwrap();
-        assert_eq!(dock.rail(Left), [Pins, Tools, Scale, Layers, Signatures]);
+        assert_eq!(dock.rail(Left), [Pins, Tools, Scale, Layers, Signatures, Markdown]);
         assert_eq!(dock.rail(Right), [Find, Details]);
         assert_eq!(dock.visible(Left, Upper), None);
         assert_eq!(dock.visible(Left, Lower), Some(Pins));

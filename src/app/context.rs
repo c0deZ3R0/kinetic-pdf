@@ -50,6 +50,8 @@ pub(super) enum Action {
     Delete(Target),
     Group,
     Ungroup,
+    DrawingFrames(MarkupId),
+    AdjustImage(MarkupId),
     SwapImage(MarkupId),
     CropImage(MarkupId),
     /// Forward or back within its layer; see `layers.rs`.
@@ -74,8 +76,18 @@ impl Target {
     pub(super) fn items_for(self, app: &App) -> Vec<Item> {
         let mut items = self.items();
         if let Self::Measurement(id) = self {
+            if let Some(doc) = &app.doc {
+                if let Some(m) = doc.session.measures().get(id).filter(|m| doc.session.can_edit() && m.group_id.is_none() && doc.session.layers().is_editable(m)) {
+                    let label = if markup_model::frames::source(m).is_some() { Some("Detach drawing view…") }
+                        else if markup_model::frames::names(m).next().is_some() { Some("Rename drawing frame…") }
+                        else if m.kind == markup_model::MarkupKind::Box { Some("Define or place drawing frame…") }
+                        else { None };
+                    if let Some(label) = label { items.insert(0, Item { label, action: Action::DrawingFrames(id), apart: false }); }
+                }
+            }
             if app.image_ui_ready() && app.can_replace_image(id) {
-                items.insert(0, Item { label: "Swap image…", action: Action::SwapImage(id), apart: false });
+                items.insert(0, Item { label: "Adjust image and mask…", action: Action::AdjustImage(id), apart: false });
+                items.insert(1, Item { label: "Swap image…", action: Action::SwapImage(id), apart: false });
                 if app.can_crop(id) {
                     items.insert(1, Item { label: "Crop image", action: Action::CropImage(id), apart: false });
                 }
@@ -153,6 +165,11 @@ impl App {
     /// pages, which borrows the document.
     pub(super) fn act_on_context(&mut self, action: Action) {
         match action {
+            Action::DrawingFrames(id) => {
+                self.pick(&[RowId::Measure(id)]);
+                self.open_drawing_frames();
+            }
+            Action::AdjustImage(id) => self.adjust_image(id),
             Action::SwapImage(id) => self.pick_image_file(Some(id)),
             Action::CropImage(id) => {
                 if self.can_crop(id) { self.start_crop(id); }

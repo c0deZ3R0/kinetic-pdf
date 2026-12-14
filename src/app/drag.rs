@@ -1,5 +1,5 @@
 //! Dispatches page drags for markup transforms, curve handles and highlight selection.
-//! Converts pointer positions through sheet geometry and closes merged edits.
+//! Applies Ctrl smart guides, converts through sheet geometry and closes merged edits.
 //!
 //! PATH: src/app/drag.rs
 //! CONSUMED BY: the page viewer and app placement tools.
@@ -46,6 +46,13 @@ pub(super) fn drag_segments(doc: &Doc, drag: &Drag) -> Vec<(usize, Range<usize>)
         | Drag::CalloutTip { .. }
         | Drag::Reshape(_) => Vec::new(),
     }
+}
+
+/// Constrain a drag in PDF space without changing its anchor or quadrant.
+pub(super) fn square_corner((x, y): (f32, f32), end: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (end.0 - x, end.1 - y);
+    let side = dx.abs().max(dy.abs());
+    (x + side.copysign(dx), y + side.copysign(dy))
 }
 
 /// The box with these two corners, in PDF user space.
@@ -102,7 +109,7 @@ impl App {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
                 let spacing = PEN_SPACING * self.points_per_screen(sheet);
                 if let (Some((x, y)), Some(Drag::Markup { markup, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
-                    follow(markup, [x, y], spacing);
+                    follow(markup, [x, y], spacing, ui.input(|i| i.modifiers.shift));
                 }
             } else if let Some(Drag::MeasureVertex { id, ring, index, sheet }) = self.drag {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
@@ -140,8 +147,12 @@ impl App {
                 if let (Some(point), Some(Drag::Clip { end, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
                     *end = point;
                 }
-            } else if let Some(Drag::MovePicked { sheet, from }) = self.drag {
+            } else if let Some(Drag::MovePicked { sheet, from, .. }) = self.drag {
                 ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+                let pos = if ui.input(|i| i.modifiers.command) {
+                    let painter = ui.painter_at(self.viewer_rect);
+                    align::snap_move(self, &painter, sheet, from, pos).unwrap_or(pos)
+                } else { pos };
                 self.move_picked(sheet, from, pos);
             } else if let Some(Drag::Pick { sheet, .. }) = self.drag {
                 // A box stays on the page it started on.
@@ -160,8 +171,9 @@ impl App {
                 }
             } else if let Some(Drag::AreaRectangle { sheet, .. }) = self.drag {
                 ui.ctx().set_cursor_icon(CursorIcon::Crosshair);
-                if let (Some(point), Some(Drag::AreaRectangle { end, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
-                    *end = point;
+                let square = self.measure_tool == Some(MeasureTool::Area) && ui.input(|i| i.modifiers.shift);
+                if let (Some(point), Some(Drag::AreaRectangle { start, end, .. })) = (self.pdf_point(sheet, pos), self.drag.as_mut()) {
+                    *end = if square { square_corner(*start, point) } else { point };
                 }
             } else if let Some(Drag::Box { sheet, .. }) = self.drag {
                 // A box stays on the page it started on.

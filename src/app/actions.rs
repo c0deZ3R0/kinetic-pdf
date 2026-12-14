@@ -118,7 +118,7 @@ impl Action {
             FindNext, FindPrevious, Undo, Redo, PickAll, DeletePicked, Details, KeptTools, Scale, Quantities, About, Settings, WhatsNew, Select, Highlighter, Text(false), Text(true), Compare, Area(clip::AreaTool::Clip), Area(clip::AreaTool::Cut), Area(clip::AreaTool::Erase), Paste, PasteInPlace, InsertImage, SwapImage, CropImage, Quit,
             SideBySide, Pin, Pins, Signatures,
         ];
-        let measure = [MeasureTool::Calibrate, MeasureTool::CalibrateVertical, MeasureTool::Verify].into_iter().chain(MEASURE_TOOLS).map(Measure);
+        let measure = [MeasureTool::Calibrate, MeasureTool::CalibrateVertical, MeasureTool::Verify].into_iter().chain(MEASURE_TOOLS).chain([MeasureTool::Polygon]).map(Measure);
         fixed.into_iter().chain(MarkupKind::TOOLS.into_iter().map(Draw)).chain(measure).collect()
     }
 
@@ -340,10 +340,7 @@ impl App {
             Action::FitWidth => self.request_fit(ZoomMode::FitWidth),
             Action::FitPage => self.request_fit(ZoomMode::FitPage),
             Action::ShrinkWide => self.set_shrink_wide(!self.shrink_wide),
-            Action::SideBySide => {
-                self.hold_still(None);
-                self.side_by_side = !self.side_by_side;
-            }
+            Action::SideBySide => self.set_side_by_side(!self.side_by_side),
             Action::GoToPage => self.page_box_focus = true,
             Action::FirstPage => self.go_to_page(0),
             Action::LastPage => self.go_to_end(),

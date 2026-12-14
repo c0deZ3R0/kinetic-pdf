@@ -1,4 +1,4 @@
-//! Batch clip inputs and receipts for atomic placement within one document.
+//! Batch clip inputs and receipts for placement and raster operations.
 //!
 //! PATH: src/control/content_batch.rs
 //! CONSUMED BY: control::content, app::control::content_batch and the MCP content schema
@@ -35,4 +35,6 @@ pub struct Placed {
     /// One-based destination sheet and axis-aligned bounds in its PDF space.
     pub page: u32,
     pub bounds: PdfRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<super::content::ImageAdjustments>,
 }

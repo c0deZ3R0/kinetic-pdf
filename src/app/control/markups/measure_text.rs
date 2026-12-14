@@ -32,7 +32,7 @@ impl App {
         }
         // Use layout's fit tolerance, not the clipped appearance or the border.
         let overflow_x = left < -0.01 || right > width + 0.01;
-        let overflow_y = laid.top + laid.height > height + 0.01;
+        let overflow_y = laid.overflow || laid.top + laid.height > height + 0.01;
         let bounds = [left, laid.top, right, laid.top + laid.height].map(|v| v + padding as f32);
         Ok(Reply::TextMeasured {
             bounds, line_count: laid.line_count, scale: laid.scale,

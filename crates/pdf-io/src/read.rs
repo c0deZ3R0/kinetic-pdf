@@ -1,4 +1,4 @@
-//! Reads Kinetic PDF markups, group metadata and viewports, plus standard ISO dimension
+//! Reads Kinetic PDF markups, Markdown links, groups and viewports, plus standard ISO dimension
 //! annotations from other PDF readers. Private curves are restored only
 //! while their sampled polygon, polyline, or ink fallback is intact. Clips
 //! recover their whole source from the stamp, keeping the crop reversible.
@@ -43,7 +43,7 @@ const ANNOT_KEYS: &[&[u8]] = &[
 
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
-    b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
+    b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Gradient", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
     b"Corners", b"Crop", b"Source", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
     count::KEY, curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
@@ -85,7 +85,7 @@ impl Scales {
 }
 
 /// The page's crop box, or media box, inherited from its parents if need be.
-fn page_box(doc: &Document, page: ObjectId) -> Option<Rect> {
+pub(crate) fn page_box(doc: &Document, page: ObjectId) -> Option<Rect> {
     let mut id = Some(page);
     let mut seen = 0;
     for key in [b"CropBox".as_slice(), b"MediaBox"] {
@@ -163,6 +163,7 @@ pub fn read(doc: &Document) -> Read {
         }
         settle(&read.scales, m);
     }
+    markup_model::story::restore(&mut read.markups);
     read
 }
 
@@ -200,7 +201,7 @@ fn is_measurement(doc: &Document, dict: &Dictionary) -> bool {
 fn kind_from(doc: &Document, dict: &Dictionary, kpdf: Option<&Dictionary>) -> Option<MarkupKind> {
     use MarkupKind::*;
     if let Some(kind) = kpdf.and_then(|k| read_name(doc, k, b"Kind")) {
-        let all = [Length, Polylength, Area, Perimeter, Count, Angle, Radius, Diameter, Volume, Text, Cloud, Highlight, Pen, Box, Ellipse, Line, Arrow, Clip];
+        let all = [Length, Polylength, Area, Perimeter, Count, Angle, Radius, Diameter, Volume, Text, Cloud, Highlight, Pen, Box, Ellipse, Polygon, Line, Arrow, Clip];
         return all.into_iter().find(|k| kind_name(*k).as_bytes() == kind);
     }
     match read_name(doc, dict, b"IT")? {
@@ -306,7 +307,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
     let points_of = |key: &[u8]| dict.get(key).ok().and_then(|o| read_points(doc, o));
     let geometry = match kind {
         MarkupKind::Length | MarkupKind::Polylength | MarkupKind::Line | MarkupKind::Arrow => open_path_geometry(doc, dict, kpdf, kind)?,
-        MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => polygon_geometry(doc, dict, kpdf)?,
+        MarkupKind::Polygon | MarkupKind::Area | MarkupKind::Perimeter | MarkupKind::Volume => polygon_geometry(doc, dict, kpdf)?,
         MarkupKind::Count => {
             // A count's marks are its own, in /KPDF; /Vertices carries them too
             // for anything that only knows the standard.
@@ -390,6 +391,8 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         // The inside's own transparency and pattern have no place in the
         // standard annotation, so they live in /KPDF. A file without them
         // fills as solidly as its line does, which is how it looked.
+        gradient: kpdf.and_then(|k| read_text(doc, k, b"Gradient")).filter(|s| s.len() <= 4096)
+            .and_then(|s| serde_json::from_str::<markup_model::markup::Gradient>(&s).ok()).filter(|g| g.valid()),
         fill_opacity: kpdf
             .and_then(|k| number(doc, k, b"FillOpacity"))
             .map_or_else(|| number(doc, dict, b"CA").map_or(1.0, |v| v as f32), |v| v as f32),
@@ -466,6 +469,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         changed_externally: false,
         raw: unknown_entries(dict, ANNOT_KEYS),
         raw_kpdf,
+        embedded_frames: None,
         clip,
         text: words,
     };
@@ -612,7 +616,7 @@ fn settle(scales: &ScaleStore, m: &mut Markup) {
 }
 
 /// An annotation's /Rect as a box in user space.
-fn rect_of(doc: &Document, dict: &Dictionary) -> Option<Rect> {
+pub(crate) fn rect_of(doc: &Document, dict: &Dictionary) -> Option<Rect> {
     let v = dict.get(b"Rect").ok().and_then(|o| numbers(doc, o))?;
     match v[..] {
         [x1, y1, x2, y2] => Some(Rect::from_corners(Pt::new(x1, y1), Pt::new(x2, y2))),

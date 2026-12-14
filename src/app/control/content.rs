@@ -1,6 +1,6 @@
 //! Page content control - erase, cut and clip regions of a page, and put what
 //! was cut or clipped down, through the area tools' own path (`clip.rs`),
-//! or place and swap imported images as clips.
+//! or place, swap, adjust and mask imported images as clips.
 //!
 //! Each operation does what its tool does: erase is the session's `Erase`,
 //! cut erases and lifts the page's drawing to the clipboard, clip lifts the
@@ -110,6 +110,8 @@ impl App {
             #[cfg(feature = "mcp")]
             Request::CancelUpload { upload_id } => self.cancel_upload(&upload_id)?,
             Request::InsertImage { page, image, at, width, rotation } => return Ok((None, Some(self.start_image_insert(page, image, at, width, rotation)?))),
+            Request::InspectImage { id } => return Ok((None, Some(self.start_adjustment(&id, Default::default(), true)?))),
+            Request::AdjustImage { id, changes, validate_only } => return Ok((None, Some(self.start_adjustment(&id, changes, validate_only)?))),
             Request::ReplaceImage { id, image } => return Ok((None, Some(self.start_image_replace(&id, image)?))),
             Request::PlaceBatch { items } => return Ok((None, Some(self.start_clip_batch(items)?))),
             Request::CancelBatch { id } => { self.cancel_clip_batch(id)?; Reply::BatchCancelled }

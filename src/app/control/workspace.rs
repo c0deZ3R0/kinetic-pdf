@@ -81,6 +81,13 @@ impl App {
             R::Preferences => self.workspace_preferences(),
             R::SetPreferences { units, author } => self.set_preferences(units, author)?,
             R::SetLayout { side_by_side, shrink_wide } => self.set_layout(side_by_side, shrink_wide),
+            R::NewFromTemplate { validate_only } => {
+                self.control_may_replace_document()?;
+                self.control.operation_slot()?;
+                self.template_copy(validate_only).map_err(invalid)?;
+                if !validate_only { started = Some(self.control.begin(operations::Wait::Open, self.generation)); }
+                Reply::TemplateCopy { validate_only }
+            }
             R::NewPdf { size, pages } => {
                 started = Some(self.new_blank_pdf(size, pages)?);
                 Reply::Creating { pages }
@@ -125,6 +132,7 @@ impl App {
             precision: precision_text(self.units.precision()),
             author: self.author.trim().to_owned(),
             side_by_side: self.side_by_side,
+            scratchpad: !self.side_by_side,
             shrink_wide: self.shrink_wide,
             recent_files,
         }
@@ -151,10 +159,7 @@ impl App {
 
     /// As the View menu's toggles do.
     fn set_layout(&mut self, side_by_side: Option<bool>, shrink_wide: Option<bool>) -> Reply {
-        if let Some(on) = side_by_side.filter(|on| *on != self.side_by_side) {
-            self.hold_still(None);
-            self.side_by_side = on;
-        }
+        if let Some(on) = side_by_side { self.set_side_by_side(on); }
         if let Some(on) = shrink_wide {
             self.set_shrink_wide(on);
         }
@@ -262,12 +267,33 @@ mod tests {
     fn layout_follows_the_view_menu_and_needs_no_target() {
         let (mut app, _) = app_with_a_document();
         let before = app.control_state().document;
-        let Reply::Preferences { side_by_side, shrink_wide, .. } = run(&mut app, R::SetLayout { side_by_side: Some(true), shrink_wide: Some(false) }).unwrap() else { panic!() };
+        let Reply::Preferences { side_by_side, shrink_wide, scratchpad, .. } = run(&mut app, R::SetLayout { side_by_side: Some(true), shrink_wide: Some(false) }).unwrap() else { panic!() };
         assert!(side_by_side && !shrink_wide);
         assert!(app.side_by_side && !app.shrink_wide);
+        assert!(!scratchpad);
         run(&mut app, R::SetLayout { side_by_side: None, shrink_wide: Some(true) }).unwrap();
         assert!(app.side_by_side && app.shrink_wide, "only what is given changes");
         assert_eq!(app.control_state().document, before, "the document is untouched");
+    }
+
+    #[test]
+    fn automation_template_uses_a_private_copy_of_the_saved_snapshot() {
+        let (mut app, _) = app_with_a_document();
+        let page = pdf_io::markdown::Page::new("Reusable cover", [400., 600.], 32.).unwrap();
+        let source = tempfile::tempdir().unwrap();
+        let path = source.path().join("Template.pdf");
+        std::fs::write(&path, page.bytes()).unwrap();
+        let doc = app.doc.as_mut().unwrap();
+        doc.path = path.clone();
+        doc.snapshot = crate::document::Snapshot::new(page.bytes().to_vec());
+        run(&mut app, R::NewFromTemplate { validate_only: true }).unwrap();
+        assert!(app.temporary_documents.is_empty());
+        run(&mut app, R::NewFromTemplate { validate_only: false }).unwrap();
+        let copy = app.temporary_documents.last().unwrap().path().join("Untitled.pdf");
+        assert!(app.is_untitled(&copy));
+        assert_eq!(std::fs::read(&copy).unwrap(), page.bytes());
+        std::fs::write(copy, b"changed project").unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), page.bytes());
     }
 
     #[test]
@@ -296,6 +322,9 @@ mod tests {
         let Reply::Tools { saved, available } = run(&mut app, R::ListTools).unwrap() else { panic!() };
         assert_eq!(saved.len(), 2);
         assert!(available.iter().any(|tool| tool.kind == "measure.area"));
+        assert!(available.iter().any(|tool| tool.kind == "text.markdown"));
+        run(&mut app, R::SelectTool { kind: "text.markdown".into() }).unwrap();
+        assert!(app.markdown_tool);
         assert!(matches!(run(&mut app, R::ToolSchema).unwrap(), Reply::Schema { schema } if schema.is_object()));
 
         let rename = |name: Option<&str>, group: Option<&str>| R::RenamePreset { preset: preset("Slab", "Concrete"), name: name.map(Into::into), group: group.map(Into::into) };
@@ -308,6 +337,7 @@ mod tests {
 
         run(&mut app, R::SelectPreset { preset: moved.clone() }).unwrap();
         assert_eq!(app.measure_tool, Some(crate::app::scale::MeasureTool::Area));
+        assert!(!app.markdown_tool);
         run(&mut app, R::SelectTool { kind: "draw.rectangle".into() }).unwrap();
         assert_eq!(run(&mut app, R::SelectTool { kind: "nonsense".into() }).unwrap_err().code, ErrorCode::InvalidParameters);
 

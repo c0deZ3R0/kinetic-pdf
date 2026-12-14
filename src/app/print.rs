@@ -1,4 +1,8 @@
-//! The print window owns an immutable document snapshot and its live preview.
+//! The print window freezes the document and refreshed drawings for preview and output.
+//!
+//! PATH: src/app/print.rs
+//! CONSUMED BY: app print actions, preview UI and print worker requests.
+
 use super::*;
 use crate::printing::{
     self, Colour, Configured, Duplex, Options, Orientation, PageFilter, Placement, Printer,
@@ -243,6 +247,7 @@ impl PrintDialog {
 }
 impl App {
     pub(super) fn show_print_options(&mut self) {
+        if !self.frames_ready() { return self.toast("Wait for drawing frames to refresh before printing".into()); }
         if !self.action_enabled(palette::Action::Print) {
             return;
         }

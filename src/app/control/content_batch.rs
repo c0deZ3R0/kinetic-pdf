@@ -102,7 +102,7 @@ impl Job {
         let mut clip = Markup::new(dst.page, MarkupKind::Clip, geometry);
         clip.layer = dst.layer;
         clip.extras.clip = Some(lifted.art);
-        let receipt = Placed { index: i, id: clip.id.to_nm(), page: dst.sheet, bounds };
+        let receipt = Placed { effects: None, index: i, id: clip.id.to_nm(), page: dst.sheet, bounds };
         self.staged.push((clip, receipt));
         let Some(plan) = self.todo.pop_front() else { return Ok(true) };
         self.current = send_one(&self.sender, plan).map_err(|e| at(i + 1, e))?;

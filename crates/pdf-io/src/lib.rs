@@ -1,4 +1,4 @@
-//! Markups and measurement scales to and from PDF.
+//! Markups and measurement scales to and from PDF, plus native Markdown pages.
 //!
 //! Markups use standard ISO 32000 annotations and appearances so other
 //! viewers can show them. Where applicable, they carry a dimension /IT and
@@ -24,6 +24,7 @@
 pub mod appearance;
 pub mod layers;
 pub mod measure;
+pub mod markdown;
 pub mod read;
 pub mod values;
 pub mod write;

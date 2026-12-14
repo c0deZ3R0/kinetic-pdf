@@ -91,6 +91,9 @@ fn patched(m: &Markup, patch: &serde_json::Value) -> Result<Markup, Error> {
             if let Some(text) = &m.extras.text {
                 let mut updated = settings.text.apply(text);
                 if patch.pointer("/text/align").is_some() { updated = updated.aligned(settings.text.align); }
+                if patch.pointer("/text/format/tracking").is_some() {
+                    for run in updated.paragraphs.iter_mut().flat_map(|p| &mut p.runs) { run.format.tracking = settings.text.format.tracking; }
+                }
                 restyled.extras.text = Some(updated);
             }
         }
@@ -181,6 +184,16 @@ impl App {
         }
         if let Some(patch) = &item.settings {
             m = patched(&m, patch)?;
+        }
+        if let Some(source) = &item.markdown_source {
+            checked_text(source, "markdown_source")?;
+            let Some(words) = m.extras.text.as_mut().filter(|t| t.markdown) else {
+                return Err(invalid("markdown_source requires an existing Markdown box"));
+            };
+            if let Some(link) = words.link.as_ref().filter(|l| l.index != 0) {
+                return Err(invalid(format!("Edit the linked source on {}", link.head)));
+            }
+            *words = words.retyped(source);
         }
         if let Some(label) = &item.label {
             checked_text(label, "label")?;
@@ -296,6 +309,8 @@ impl App {
             return Err(invalid(format!("Page {} does not show {}; use a page that does", item.page, item.id)));
         }
         let geometry = doc.sheet_geometry(sheet).ok_or_else(|| Error::new(ErrorCode::Busy, "Page geometry is loading; read the page and retry"))?;
+        let scratch = !inside_page(&m, geometry.bounds) || matches!(&item.change,
+            GeometryChange::Replace { anchor: crate::control::markups::Anchor::ScratchpadPoints { .. } });
         match &item.change {
             GeometryChange::Replace { anchor } => {
                 let (resolved, _) = self.resolve_on_sheet(sheet, anchor)?;
@@ -381,7 +396,8 @@ impl App {
                 pts.extend(resolved.points.iter().map(|p| Pt::new(p[0].into(), p[1].into())));
             }
         }
-        if !inside_page(&m, geometry.bounds) {
+        let limit = if scratch { super::anchor::scratch_bounds(geometry) } else { geometry.bounds };
+        if !inside_page(&m, limit) {
             return Err(invalid("The change takes the item off the visible page; keep it inside page_bounds"));
         }
         check_shape(&m)?;

@@ -1,5 +1,5 @@
-//! A repeatable benchmark of zooming in, with
-//! `KINETIC_PDF_ZOOM_BENCH=<page>[:<rest seconds>[:<steps>]]`: the view goes to
+//! A repeatable benchmark of zooming in or out, with
+//! `KINETIC_PDF_ZOOM_BENCH=<page>[:<rest seconds>[:<steps>[:out][:markdown]]]`: the view goes to
 //! that page (counted from 1) at 10%, waits there while pages are
 //! drawn ahead, then zooms to the deepest zoom -- in one step, or in `steps`
 //! frames, which is what spinning the wheel in fast looks like. It times how
@@ -9,7 +9,11 @@
 //!
 //! Nothing here depends on the pointer: the zoom is anchored at the middle of
 //! the view, which is also where drawing ahead aims when no pointer is over
-//! the page, so the same thing is measured every time.
+//! the page, so the same thing is measured every time. `out` reverses the
+//! endpoints; `markdown` opens the first Markdown source in the dock.
+//!
+//! PATH: src/app/zoom_bench.rs
+//! CONSUMED BY: app frame and release performance checks.
 
 use eframe::egui;
 
@@ -50,6 +54,8 @@ pub(super) struct ZoomBench {
     /// Frames the zoom is spread over: one is a jump, more is a fast wheel.
     steps: usize,
     stage: Stage,
+    reverse: bool,
+    markdown: bool,
 }
 
 impl ZoomBench {
@@ -59,7 +65,9 @@ impl ZoomBench {
         let page = fields.next()?.trim().parse::<usize>().ok()?;
         let rest = fields.next().and_then(|f| f.trim().parse().ok()).unwrap_or(REST);
         let steps = fields.next().and_then(|f| f.trim().parse().ok()).unwrap_or(1usize).max(1);
-        Some(ZoomBench { page: page.saturating_sub(1), rest, steps, stage: Stage::Opening })
+        let modes: Vec<_> = fields.collect();
+        Some(ZoomBench { page: page.saturating_sub(1), rest, steps, stage: Stage::Opening,
+            reverse: modes.contains(&"out"), markdown: modes.contains(&"markdown") })
     }
 }
 
@@ -74,23 +82,28 @@ impl App {
         let (now, pages) = (Self::now(ctx), doc.sizes.len());
         let squares: usize = doc.render.tiles.values().map(|t| t.handle.size()[0] * t.handle.size()[1] * 4).sum();
         let kept_squares = doc.render.tiles.len();
-        let (smallest, deepest) = (FROM, ZOOMS[ZOOMS.len() - 1]);
+        let maximum = ZOOMS[ZOOMS.len() - 1];
+        let (start, end) = if bench.reverse { (maximum, FROM) } else { (FROM, maximum) };
+        if bench.markdown && matches!(bench.stage, Stage::Resting { .. }) {
+            let id = doc.session.measures().iter().find(|(m, _)| markup_model::story::words(m).is_some()).map(|(m, _)| m.id);
+            if let Some(id) = id { self.edit_text(id); bench.markdown = false; eprintln!("zoom bench: Markdown dock open"); }
+        }
         ctx.request_repaint();
         match bench.stage {
             Stage::Opening => {
                 let page = bench.page.min(pages.saturating_sub(1));
                 bench.stage = Stage::Resting { until: now + bench.rest };
                 self.zoom_mode = super::ZoomMode::Custom;
-                self.change_zoom(smallest, None);
+                self.change_zoom(start, None);
                 self.go_to_page(page);
-                eprintln!("zoom bench: page {} of {pages}, resting {:.1} s at {:.0}%", page + 1, bench.rest, smallest * 100.0);
+                eprintln!("zoom bench: page {} of {pages}, resting {:.1} s at {:.0}%", page + 1, bench.rest, start * 100.0);
             }
             Stage::Resting { until } if now >= until => {
                 eprintln!("zoom bench: drawn ahead before zooming: {kept_squares} squares, {} MB", squares >> 20);
                 bench.stage = match bench.steps {
                     1 => {
                         // Anchored at the middle of the view, as drawing ahead aims.
-                        self.change_zoom(deepest, None);
+                        self.change_zoom(end, None);
                         Stage::Zoomed { at: now, sharp_frames: 0, stood_in: 0.0 }
                     }
                     steps => Stage::Zooming { at: now, left: steps, stood_in: 0.0 },
@@ -102,7 +115,7 @@ impl App {
             Stage::Zooming { at, left, stood_in } => {
                 let stood_in = stood_in + f64::from(self.view_stood_in) * ctx.input(|i| i.stable_dt).min(0.1) as f64;
                 let step = (bench.steps - left + 1) as f32 / bench.steps as f32;
-                self.change_zoom(smallest * (deepest / smallest).powf(step), None);
+                self.change_zoom(start * (end / start).powf(step), None);
                 bench.stage = match left - 1 {
                     0 => Stage::Zoomed { at, sharp_frames: 0, stood_in },
                     left => Stage::Zooming { at, left, stood_in },
@@ -114,7 +127,7 @@ impl App {
                 bench.stage = Stage::Zoomed { at, sharp_frames: sharp, stood_in };
                 let waited = (now - at) * 1000.0;
                 if sharp >= SHARP_FRAMES {
-                    eprintln!("zoom bench: {:.0}% -> {:.0}% over {} frames, sharp after {waited:.0} ms", smallest * 100.0, deepest * 100.0, bench.steps);
+                    eprintln!("zoom bench: {:.0}% -> {:.0}% over {} frames, sharp after {waited:.0} ms", start * 100.0, end * 100.0, bench.steps);
                     eprintln!("zoom bench: standing in for a drawing for {:.0} ms of that", stood_in * 1000.0);
                     eprintln!("zoom-bench-ms: {waited:.0}");
                     eprintln!("zoom-bench-stood-in-ms: {:.0}", stood_in * 1000.0);

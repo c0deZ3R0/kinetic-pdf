@@ -1,4 +1,4 @@
-//! Image insertion and swapping for the viewer and control adapter.
+//! Image insertion, swapping and reversible raster edits for the viewer and control adapter.
 //!
 //! Picker files, clipboard pixels and pasted or dropped Explorer files are
 //! imported off-thread. Each gesture commits once to its original revision.
@@ -6,6 +6,8 @@
 //! PATH: src/app/insert_image.rs
 //! CONSUMED BY: window drop handling, app actions, toolbar, clipboard and content control
 
+mod editor;
+pub(super) use editor::Editor;
 use std::io::Read;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 
@@ -19,6 +21,7 @@ use super::*;
 enum Destination {
     Place { sheet: usize, at: Option<[f32; 2]> },
     Replace(MarkupId),
+    Adjust(MarkupId),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -33,6 +36,7 @@ pub(super) const MAX_PASTED_FILES: usize = 8;
 
 enum Imported {
     Single(Result<ClipArt, ImportError>),
+    Edit(Result<Box<image_import::effects::Raster>, ImportError>),
     Files { results: Vec<Result<ClipArt, ImportError>>, total: usize },
 }
 
@@ -89,7 +93,7 @@ impl App {
     }
 
     pub(super) fn image_ui_ready(&self) -> bool {
-        self.image_edits_allowed() && self.image_job.is_none() && !self.sheet_mode()
+        self.image_edits_allowed() && self.image_job.is_none() && self.image_editor.is_none() && !self.sheet_mode()
     }
 
     pub(super) fn can_replace_image(&self, id: MarkupId) -> bool {
@@ -164,11 +168,17 @@ impl App {
 
     /// Swaps the art without moving the visible frame or changing its order.
     pub(super) fn replace_image(&mut self, id: MarkupId, art: ClipArt) -> bool {
+        self.update_image(id, art, false)
+    }
+
+    pub(super) fn update_image(&mut self, id: MarkupId, art: ClipArt, keep_crop: bool) -> bool {
         if !self.can_replace_image(id) { return false; }
         let doc = self.doc.as_mut().unwrap();
         let mut changed = doc.session.measures().get(id).unwrap().clone();
         let old = changed.extras.clip.as_ref().unwrap();
-        let replacement = old.replaced_by(art);
+        // Only swapping the source fits a new aspect ratio. Colour and mask edits
+        // leave an off-centre crop in exactly the same source coordinates.
+        let replacement = if keep_crop { art.with_crop(old.crop) } else { old.replaced_by(art) };
         if &replacement != old {
             changed.extras.clip = Some(replacement);
             changed.meta.modified_ms = Some(chrono::Utc::now().timestamp_millis());
@@ -252,6 +262,15 @@ impl App {
             return;
         }
         let art = match result {
+            Imported::Edit(result) => {
+                if let Destination::Adjust(id) = job.destination {
+                    match result {
+                        Ok(raster) => self.image_editor = Some(Editor::new(id, job.revision, raster)),
+                        Err(error) => self.toast(error.to_string()),
+                    }
+                }
+                return;
+            }
             Imported::Single(Ok(art)) => art,
             Imported::Single(Err(error)) => { self.toast(error.to_string()); return; }
             Imported::Files { results, total } => {
@@ -264,6 +283,7 @@ impl App {
         let placed = match job.destination {
             Destination::Place { sheet, at } => self.place_image(art, sheet, at, None).is_some(),
             Destination::Replace(id) => self.replace_image(id, art),
+            Destination::Adjust(id) => self.update_image(id, art, true),
         };
         if !placed { self.toast("Image not imported: the target is no longer editable".into()); }
     }
@@ -435,6 +455,57 @@ mod tests {
         assert_eq!(edges, [(788, 588), (800, 600)]);
         let session = &mut app.doc.as_mut().unwrap().session;
         assert!(session.undo() && session.measures().is_empty());
+    }
+
+    #[test]
+    fn image_editor_applies_a_mask_as_one_reversible_edit() {
+        use egui::{Event, Modifiers, PointerButton};
+        let mut app = turned_sheet();
+        let ctx = app.ctx.clone();
+        let original = image_import::import(ImageSource::Rgba { width: 80, height: 40, pixels: [240, 20, 100, 255].repeat(3200) }).unwrap();
+        let id = app.place_image(original, 0, None, None).unwrap();
+        let mut before = app.doc.as_ref().unwrap().session.measures().get(id).unwrap().clone();
+        before.extras.clip.as_mut().unwrap().crop = [3.0, 4.0, 38.0, 24.0];
+        app.doc.as_mut().unwrap().session.apply(Command::ChangeMeasure(Box::new(before.clone())));
+        let wait = |app: &mut App| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.image_job.is_some() {
+                app.poll_image_import();
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+        };
+        app.act_on_context(context::Action::AdjustImage(id));
+        wait(&mut app);
+        assert!(app.image_editor.is_some());
+        let mut frame = |events| {
+            let raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100.0, 900.0))), events, ..Default::default() };
+            super::super::tests::HeadlessOutput(ctx.run_ui(raw, |ui| app.show_image_editor(ui.ctx())))
+        };
+        // Let the centred modal settle as its scroll area measures the controls.
+        for _ in 0..10 { frame(vec![]); }
+        for label in ["Diamond", "Apply"] {
+            let output = frame(vec![]);
+            let pos = output.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            }).unwrap_or_else(|| panic!("missing {label}"));
+            frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                frame(vec![Event::PointerButton { pos, pressed, button: PointerButton::Primary, modifiers: Modifiers::NONE }]);
+            }
+        }
+        assert!(app.image_editor.is_none(), "Apply must close the editor");
+        assert!(app.image_job.is_some(), "Apply must queue the edit");
+        wait(&mut app);
+        let session = &mut app.doc.as_mut().unwrap().session;
+        let after = session.measures().get(id).unwrap();
+        assert_eq!(after.geometry, before.geometry);
+        assert_eq!(after.extras.clip.as_ref().unwrap().crop, [3.0, 4.0, 38.0, 24.0]);
+        let raster = image_import::effects::Raster::read(after.extras.clip.as_ref().unwrap()).unwrap();
+        assert_eq!(raster.effects.mask.len(), 4);
+        assert!(session.undo());
+        assert_eq!(session.measures().get(id), Some(&before));
     }
 
     #[test]

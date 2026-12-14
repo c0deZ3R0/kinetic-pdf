@@ -31,9 +31,7 @@ impl App {
      * Toolbar
      * -------------------------------------------------------------- */
 
-    /// The menu bar along the very top: a File menu, a View menu, and what the
-    /// file is doing at the other end. The window's own title bar already says
-    /// which file is open, so it isn't said again here.
+    /// File, View, Insert and Tools menus with document status at the far end.
     pub(super) fn toolbar(&mut self, ui: &mut Ui) {
         self.poll_image_import();
         let frame = Frame::NONE
@@ -63,11 +61,14 @@ impl App {
         menu(ui, "File", 180.0, |ui| {
             self.menu_action(ui, Action::NewPdf, false);
             self.menu_action(ui, Action::Open, false);
+            if ui.add_enabled(self.doc.as_ref().is_some_and(|d| d.session.can_edit()), egui::Button::new("Import Markdown…")).clicked() {
+                ui.close();
+                self.import_markdown();
+            }
             self.recent_menu(ui);
             self.menu_action(ui, Action::Save, false);
             self.menu_action(ui, Action::SaveAs, false);
             self.menu_action(ui, Action::Print, false);
-            self.menu_action(ui, Action::Signatures, self.prefs.dock.is_visible(dock::Tab::Signatures));
             ui.separator();
             // The table itself carries no buttons any more, so the way to a
             // spreadsheet is here, beside the other things done to the file.
@@ -94,9 +95,18 @@ impl App {
         });
     }
 
-    /// What's done with the document as a whole: comparing it with another.
+    /// Authoring requires an open document; digital IDs do not.
     fn tools_menu(&mut self, ui: &mut Ui) {
         menu(ui, "Tools", 200.0, |ui| {
+            if ui.add_enabled(self.doc.is_some(), egui::Button::new("Drawing frames…")).clicked() {
+                ui.close();
+                self.open_drawing_frames();
+            }
+            if ui.add_enabled(self.doc.is_some(), egui::Button::new("Document automation…")).clicked() {
+                ui.close();
+                self.open_automation();
+            }
+            ui.separator();
             self.menu_action(ui, Action::Signatures, self.prefs.dock.is_visible(dock::Tab::Signatures));
             ui.separator();
             let comparing = self.compare.is_some();

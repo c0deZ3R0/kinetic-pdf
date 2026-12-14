@@ -5,7 +5,7 @@
 //! quads are taken as given, each a valid box.
 //! Render pixels are resolved by the caller first, since only the live app knows
 //! which render an id belongs to; vector shapes are traced by `place` itself
-//! (`trace`) and refused here. Everything resolved must lie on the visible page.
+//! (`trace`) and refused here. Only explicit scratchpad points may extend off paper.
 //!
 //! PATH: src/app/control/markups/anchor.rs
 //! CONSUMED BY: src/app/control/markups/place.rs (placement core)
@@ -33,6 +33,13 @@ fn invalid(message: &str) -> Error {
 /// been converted to `PdfPoints`.
 pub(super) fn resolve(anchor: &Anchor, geometry: PageGeometry, chars: Option<&[TextChar]>) -> Result<Resolved, Error> {
     let resolved = match anchor {
+        Anchor::ScratchpadPoints { points } => {
+            let mut workspace = geometry;
+            workspace.bounds = scratch_bounds(geometry);
+            let result = Resolved { points: points.clone(), quads: Vec::new() };
+            check_on_page(&result, workspace)?;
+            return Ok(result);
+        }
         Anchor::PdfPoints { points } => Resolved { points: points.clone(), quads: Vec::new() },
         Anchor::PageFractions { points } => from_fractions(points, geometry)?,
         Anchor::Text { quote, occurrence } => from_quote(quote, *occurrence, chars)?,
@@ -89,6 +96,13 @@ fn from_quote(quote: &str, occurrence: u32, chars: Option<&[TextChar]>) -> Resul
         return Err(Error::new(ErrorCode::Unsupported, "The matched text has no selectable glyph bounds; use a geometric anchor"));
     }
     Ok(Resolved { points: Vec::new(), quads })
+}
+
+/// Bound untrusted coordinates for numeric safety, independently of pan range.
+pub(super) fn scratch_bounds(g: PageGeometry) -> PdfBox {
+    const LIMIT: f32 = 1_000_000.;
+    let b = g.bounds;
+    PdfBox { left: b.left - LIMIT, right: b.right + LIMIT, bottom: b.bottom - LIMIT, top: b.top + LIMIT }
 }
 
 fn check_on_page(resolved: &Resolved, geometry: PageGeometry) -> Result<(), Error> {

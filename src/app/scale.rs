@@ -54,6 +54,8 @@ pub(super) enum MeasureTool {
     Polylength,
     /// Measure an area, and the distance round it.
     Area,
+    /// Use the area gesture to draw a closed, unmeasured path.
+    Polygon,
     /// Cut a hole out of an area already measured.
     Cutout,
     /// Divide markups crossed by an open path.
@@ -825,7 +827,7 @@ impl App {
             Some(Drag::Calibrate { sheet, to, .. }) => (sheet, to),
             None => {
                 let Some(pos) = ui.ctx().pointer_latest_pos() else { return };
-                let Some((&sheet, _)) = self.page_rects.iter().find(|(_, rect)| rect.contains(pos)) else { return };
+                let Some(sheet) = self.page_rects.keys().copied().find(|&s| self.drawing_area(s).is_some_and(|r| r.contains(pos))) else { return };
                 let Some(point) = self.pdf_point(sheet, pos) else { return };
                 (sheet, point)
             }

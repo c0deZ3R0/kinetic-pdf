@@ -1,14 +1,15 @@
-//! Text boxes written as FreeText annotations: an appearance drawn from the
+//! Native PDF text for page content and FreeText annotations, drawn from the
 //! same layout the app draws them with, in the fonts they're set in,
 //! embedded so every viewer shows the same thing. A curved leader is drawn
 //! in /AP with a straight /CL fallback. /KPDF keeps the formatted words and
-//! exact leader control, and /Contents keeps the plain text.
+//! exact leader control, and /Contents keeps the plain text. Markdown boxes
+//! also supply a non-painting page text layer for search and selection.
 //!
 //! Each font is embedded once a file: a save looks for the program in the
 //! file before putting it in again, so boxes written on later saves share it.
 //!
 //! PATH: crates/pdf-io/src/text.rs
-//! CONSUMED BY: the incremental PDF annotation writer
+//! CONSUMED BY: the incremental annotation writer and structured page authoring
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
@@ -36,13 +37,16 @@ pub(crate) struct Embedded {
 const TAG: &[u8] = b"KPDFFont";
 
 /// A text box as a FreeText annotation, on page `page`.
-pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut Embedded, m: &Markup, page: ObjectId, now_ms: i64) -> Result<Dictionary, Error> {
+pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut Embedded, m: &Markup, page: ObjectId, now_ms: i64, pages: usize, search: &mut Vec<(String, ObjectId)>) -> Result<Dictionary, Error> {
     let words = m.extras.text.as_ref().ok_or_else(|| Error::Invalid("a text box without its text".into()))?;
     let Geometry::Polygon { pts: corners, .. } = &m.geometry else {
         return Err(Error::Invalid("a text box whose geometry isn't its corners".into()));
     };
     let frame = Frame::of(corners).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
-    let drawn = drawing(words, m, &frame);
+    let resolved = markup_model::automation::resolve(m, words, m.page as usize, pages);
+    let display = resolved.as_ref().unwrap_or(words);
+    let mut drawings = Dictionary::new();
+    let drawn = drawing(display, m, &frame, update, &mut drawings)?;
 
     // Each face's font, as the appearance names it.
     let mut fonts = Dictionary::new();
@@ -51,6 +55,7 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
         fonts.set(format!("F{at}"), font);
     }
     let mut resources = dictionary! { "ExtGState" => drawn.states.clone() };
+    if !drawings.is_empty() { resources.set("XObject", drawings); }
     if !fonts.is_empty() {
         resources.set("Font", fonts);
     }
@@ -69,6 +74,15 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
         let rect = Rect::around(&placed).ok_or_else(|| Error::Invalid("a text box with no size".into()))?;
         (drawn.bbox, frame.matrix(), drawn.content, rect)
     };
+    if let Some(index) = drawn.search.filter(|s| !s.is_empty()) {
+        let nm = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
+        let mut form = Stream::new(dictionary! {
+            "Type" => "XObject", "Subtype" => "Form", "BBox" => reals(drawn.bbox),
+            "Matrix" => reals(frame.matrix()), "Resources" => resources.clone(), "KPDFSearchOwner" => text(&nm),
+        }, index.into_bytes());
+        let _ = form.compress();
+        search.push((nm, update.new_document.add_object(form)));
+    }
     let mut form = Stream::new(
         dictionary! {
             "Type" => "XObject",
@@ -90,7 +104,7 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
         "NM" => text(&m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm())),
         "T" => text(&m.meta.author),
         "Subj" => text(if m.meta.subject.is_empty() { "Text box" } else { &m.meta.subject }),
-        "Contents" => text(&words.text()),
+        "Contents" => text(&display.text()),
         "CreationDate" => pdf_date(created),
         "M" => pdf_date(m.meta.modified_ms.unwrap_or(now_ms)),
         // Printed.
@@ -125,6 +139,11 @@ pub(crate) fn text_annotation(update: &mut IncrementalDocument, embedded: &mut E
     let result = quantities(m, None);
     let mut kpdf = crate::write::kpdf(m, &result, None, None);
     kpdf.set("Corners", crate::values::points(corners));
+    // A cheap integrity check for structural saves, without parsing source or fonts.
+    if let Some(link) = &words.link {
+        kpdf.set("Story", Object::string_literal(link.head.as_bytes()));
+        kpdf.set("Frame", link.index as i64);
+    }
     let json = serde_json::to_string(words).map_err(|e| Error::Invalid(format!("the text: {e}")))?;
     kpdf.set("Text", text(&json));
     d.set("KPDF", kpdf);
@@ -148,6 +167,7 @@ struct Used {
 /// it.
 struct Drawn {
     content: String,
+    search: Option<String>,
     faces: Vec<Used>,
     states: Dictionary,
     bbox: [f64; 4],
@@ -157,7 +177,7 @@ struct Drawn {
 }
 
 /// The appearance of box `words`, styled as `m`, in the box's own space.
-fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
+fn drawing(words: &TextBox, m: &Markup, frame: &Frame, update: &mut IncrementalDocument, drawings: &mut Dictionary) -> Result<Drawn, Error> {
     let (w, h) = (frame.width, frame.height);
     let style = &m.style;
     let mut ops = String::new();
@@ -173,8 +193,42 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
     // The text, set as the app sets it, and kept within the box.
     let pad = words.padding.max(0.0);
     let laid = layout(words, (w - 2.0 * pad).max(1.0) as f32, (h - 2.0 * pad).max(1.0) as f32, catalogue());
-    let mut faces: Vec<Used> = Vec::new();
     let _ = writeln!(ops, "q 0 0 {} {} re W n", n(w), n(h));
+    let mut search = words.markdown.then(String::new);
+    // Readers which extract annotations as well as page content must not
+    // report this text twice. Only the selectable page layer owns the words.
+    if words.markdown { ops.push_str("/Span << /ActualText () >> BDC\n"); }
+    for (index, slot) in laid.drawings.iter().enumerate() {
+        if let Some(art) = m.extras.embedded_frames.as_ref().and_then(|arts| arts.get(&slot.name)) {
+            let [x, y, scale] = slot.fit(art.size);
+            let placement = [scale, 0., 0., scale, pad + x, h - pad - y - f64::from(laid.top)];
+            let form = crate::write::drawing_form(update, art, placement)?;
+            drawings.set(format!("View{index}"), Object::Reference(form));
+            let _ = writeln!(ops, "q /View{index} Do Q");
+        } else {
+            let bottom = h - pad - f64::from(laid.top + slot.top + slot.height);
+            let _ = writeln!(ops, "q 0.8 0.2 0.1 RG 1 w {} {} {} {} re S Q", n(pad), n(bottom), n(slot.width.into()), n(slot.height.into()));
+        }
+    }
+    let faces = write_lines(&mut ops, &laid, pad, h - pad, search.as_mut());
+    if words.markdown { ops.push_str("EMC\n"); }
+    ops.push_str("Q\n");
+    Ok(finish_drawing(words, m, frame, ops, faces, states, search))
+}
+
+/// Both paths consume the measured glyphs, never a second line-breaking pass.
+fn write_lines(ops: &mut String, laid: &text_layout::Laid, left: f64, top: f64, mut search: Option<&mut String>) -> Vec<Used> {
+    if !laid.cells.is_empty() {
+        ops.push_str("q 0.5 w 0.608 0.667 0.745 RG 0.898 0.929 0.969 rg\n");
+        for cell in &laid.cells {
+            let x = left + f64::from(cell.left);
+            let y = top - f64::from(laid.top + cell.top + cell.height);
+            let paint = if cell.row == 0 { "B" } else { "S" };
+            ops.push_str(&format!("{} {} {} {} re {paint}\n", n(x), n(y), n(cell.width.into()), n(cell.height.into())));
+        }
+        ops.push_str("Q\n");
+    }
+    let mut faces: Vec<Used> = Vec::new();
     for line in &laid.lines {
         for word in &line.words {
             let at = match faces.iter().position(|u| Arc::ptr_eq(&u.face, &word.face)) {
@@ -189,14 +243,17 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
                 let _ = write!(codes, "{glyph:04X}");
                 faces[at].glyphs.entry(*glyph).or_insert((*advance / word.size.max(f32::EPSILON), ch));
             }
-            let (x, y) = (pad + f64::from(word.x), h - pad - f64::from(line.baseline));
+            let (x, y) = (left + f64::from(word.x), top - f64::from(line.baseline));
             let [r, g, b] = word.colour.map(f64::from);
             let colour = format!("{} {} {}", n(r), n(g), n(b));
             // A face's bold or italic that isn't installed is made up: the
             // outline stroked as well as filled, the letters leant over.
-            let bold = if word.fake_bold { format!(" 2 Tr {} w {colour} RG", n(f64::from(word.size) * 0.03)) } else { String::new() };
+            let bold = if word.fake_bold { format!(" 2 Tr {} w {colour} RG", n(f64::from(word.size) * 0.03)) } else { " 0 Tr".into() };
             let lean = if word.fake_italic { 0.21 } else { 0.0 };
-            let _ = writeln!(ops, "BT /F{at} {} Tf {colour} rg{bold} 1 0 {lean} 1 {} {} Tm <{codes}> Tj ET", n(word.size.into()), n(x), n(y));
+            let _ = writeln!(ops, "BT /F{at} {} Tf {} Tc {colour} rg{bold} 1 0 {lean} 1 {} {} Tm <{codes}> Tj ET", n(word.size.into()), n(word.tracking.into()), n(x), n(y));
+            if let Some(index) = search.as_deref_mut().filter(|_| y >= 0.0) {
+                let _ = writeln!(index, "BT /F{at} {} Tf {} Tc 3 Tr 1 0 {lean} 1 {} {} Tm <{codes}> Tj ET", n(word.size.into()), n(word.tracking.into()), n(x), n(y));
+            }
             if word.underline {
                 let face = &word.face;
                 let (offset, thickness) = (f64::from(face.underline_offset * word.size), f64::from(face.underline_thickness * word.size));
@@ -204,8 +261,28 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
             }
         }
     }
-    ops.push_str("Q\n");
+    faces
+}
 
+/// A standalone page's content and private resource dictionary, not an annotation.
+/// The caller owns the page: these font names must not replace existing resources.
+pub(crate) fn page_text(update: &mut IncrementalDocument, laid: &text_layout::Laid, left: f64, top: f64) -> Result<(Stream, Dictionary), Error> {
+    let mut ops = String::from("q\n");
+    let faces = write_lines(&mut ops, laid, left, top, None);
+    ops.push_str("Q\n");
+    let mut embedded = Embedded::default();
+    let mut fonts = Dictionary::new();
+    for (at, used) in faces.iter().enumerate() {
+        fonts.set(format!("F{at}"), font(update, &mut embedded, used)?);
+    }
+    let mut stream = Stream::new(Dictionary::new(), ops.into_bytes());
+    let _ = stream.compress();
+    Ok((stream, dictionary! { "Font" => fonts }))
+}
+
+fn finish_drawing(words: &TextBox, m: &Markup, frame: &Frame, mut ops: String, faces: Vec<Used>, states: Dictionary, search: Option<String>) -> Drawn {
+    let (w, h) = (frame.width, frame.height);
+    let style = &m.style;
     // The border, inside the box's edge, and the arrow out of it.
     let [r, g, b] = style.stroke.map(f64::from);
     let line_colour = format!("{} {} {}", n(r), n(g), n(b));
@@ -249,7 +326,7 @@ fn drawing(words: &TextBox, m: &Markup, frame: &Frame) -> Drawn {
             bbox = [bbox[0].min(tx - reach), bbox[1].min(ty - reach), bbox[2].max(tx + reach), bbox[3].max(ty + reach)];
         }
     }
-    Drawn { content: ops, faces, states, bbox, callout_from, leader_bounds }
+    Drawn { content: ops, search, faces, states, bbox, callout_from, leader_bounds }
 }
 
 /// A Type 0 font for the glyphs of `used`, its program embedded -- once a

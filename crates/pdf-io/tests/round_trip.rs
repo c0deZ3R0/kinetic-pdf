@@ -554,6 +554,25 @@ fn shapes_drawn_on_the_page_are_written_as_the_annotations_other_programs_write_
 }
 
 #[test]
+fn curved_polygon_is_a_drawing_even_on_a_calibrated_page() {
+    let geometry = Geometry::CurvedPolygon {
+        pts: vec![Pt::new(60., 60.), Pt::new(160., 60.), Pt::new(100., 180.)],
+        controls: vec![Some(Pt::new(110., 35.)), None, None], holes: vec![], hole_controls: vec![],
+    };
+    let shape = Markup::new(0, MarkupKind::Polygon, geometry.clone());
+    let bytes = pdf_io::append(blank_pdf(612, 792), &setup().scales, &pdf_io::write::Changes { markups: &[&shape], ..Default::default() }, NOW).unwrap();
+    let doc = Document::load_mem(&bytes).unwrap();
+    let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+    let annot = doc.get_dictionary(page.get(b"Annots").unwrap().as_array().unwrap()[0].as_reference().unwrap()).unwrap();
+    assert_eq!(annot.get(b"Subtype").unwrap().as_name().unwrap(), b"Polygon");
+    assert!(annot.has(b"AP") && annot.has(b"Vertices") && !annot.has(b"Measure") && !annot.has(b"IT"));
+    let read = pdf_io::read(&doc);
+    assert_eq!(read.markups.len(), 1);
+    assert_eq!(read.markups[0].kind, MarkupKind::Polygon);
+    assert_eq!(read.markups[0].geometry, geometry);
+}
+
+#[test]
 fn structural_group_membership_can_be_saved_and_cleared_without_touching_other_metadata() {
     let mut s = setup();
     s.markups.insert(1, drawn_shapes().remove(0));

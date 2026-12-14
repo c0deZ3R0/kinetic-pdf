@@ -132,6 +132,8 @@ pub enum MarkupKind {
     Pen,
     Box,
     Ellipse,
+    /// A closed drawing, with straight or curved edges, without a quantity.
+    Polygon,
     /// A plain line drawn on the page, with nothing measured.
     Line,
     Arrow,
@@ -162,6 +164,7 @@ impl MarkupKind {
             MarkupKind::Pen => "Pen",
             MarkupKind::Box => "Rectangle",
             MarkupKind::Ellipse => "Ellipse",
+            MarkupKind::Polygon => "Polygon",
             MarkupKind::Line => "Line",
             MarkupKind::Arrow => "Arrow",
             MarkupKind::Clip => "Clip",
@@ -665,6 +668,53 @@ pub enum WidthUnit {
     ScreenPixels,
 }
 
+/// Gradient in the geometry's unit bounds (bottom left origin). Colour and alpha
+/// interpolate independently, including through fully transparent stops.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Gradient {
+    pub radial: bool,
+    pub angle: f32,
+    pub centre: [f32; 2],
+    pub stops: Vec<ColourStop>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ColourStop {
+    pub at: f32,
+    pub colour: Rgb,
+    pub opacity: f32,
+}
+
+impl Gradient {
+    pub fn valid(&self) -> bool {
+        let unit = |t: &f32| (0.0..=1.0).contains(t);
+        self.angle.is_finite() && self.centre.iter().all(unit) && (2..=8).contains(&self.stops.len())
+            && self.stops[0].at == 0.0 && self.stops.last().unwrap().at == 1.0
+            && self.stops.windows(2).all(|pair| pair[0].at < pair[1].at)
+            && self.stops.iter().all(|s| unit(&s.opacity) && s.colour.iter().all(unit))
+    }
+
+    /// Linear endpoints or the centre and outer radius of a radial shading.
+    pub fn axis(&self) -> ([f32; 2], [f32; 2]) {
+        if self.radial {
+            let [x, y] = self.centre;
+            return (self.centre, [x + x.max(1.0 - x).hypot(y.max(1.0 - y)), y]);
+        }
+        let (sin, cos) = self.angle.to_radians().sin_cos();
+        let half = (sin.abs() + cos.abs()) * 0.5;
+        ([0.5 - cos * half, 0.5 - sin * half], [0.5 + cos * half, 0.5 + sin * half])
+    }
+
+    pub fn sample(&self, t: f32) -> ColourStop {
+        let t = t.clamp(0.0, 1.0);
+        let i = self.stops.partition_point(|s| s.at < t).clamp(1, self.stops.len() - 1);
+        let (a, b) = (self.stops[i - 1], self.stops[i]);
+        let f = (t - a.at) / (b.at - a.at);
+        let mix = |x: f32, y: f32| x + f * (y - x);
+        ColourStop { at: t, colour: std::array::from_fn(|i| mix(a.colour[i], b.colour[i])), opacity: mix(a.opacity, b.opacity) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Style {
     /// Explicit count artwork. Absent means the historical count appearance.
@@ -672,6 +722,8 @@ pub struct Style {
     pub count_marker: Option<crate::count::CountMarker>,
     pub stroke: Rgb,
     pub fill: Option<Rgb>,
+    #[serde(default)]
+    pub gradient: Option<Gradient>,
     /// 0..1, the line's own, as /CA.
     pub opacity: f32,
     /// 0..1, the inside's own, as /ca. Kept apart from the line's so a
@@ -743,6 +795,7 @@ impl Default for Style {
             fill: None,
             opacity: 1.0,
             fill_opacity: 1.0,
+            gradient: None,
             pattern: FillPattern::default(),
             pattern_colour: None,
             pattern_opacity: 1.0,
@@ -857,6 +910,9 @@ pub struct Extras {
     /// itself, not how anything looks.
     #[serde(skip)]
     pub clip: Option<ClipArt>,
+    /// Resolved only on a publication snapshot; the editable source keeps its references.
+    #[serde(skip)]
+    pub embedded_frames: Option<Arc<crate::frames::Artwork>>,
     /// What a text box says, and how it's set.
     #[serde(default)]
     pub text: Option<crate::text::TextBox>,

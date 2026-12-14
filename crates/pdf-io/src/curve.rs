@@ -93,7 +93,7 @@ pub(crate) fn fallback(kind: MarkupKind, geometry: &Geometry) -> Result<Option<G
             if kind == Pen { Geometry::Ink { strokes: vec![pts] } } else { Geometry::Polyline { pts } }
         }
         Geometry::CurvedPolygon { pts, controls, holes, hole_controls } => {
-            if !matches!(kind, Area | Perimeter | Volume) || !valid_polygon(pts, controls, holes, hole_controls) {
+            if !matches!(kind, Polygon | Area | Perimeter | Volume) || !valid_polygon(pts, controls, holes, hole_controls) {
                 return Err(invalid());
             }
             let (sampled_pts, sampled_holes) = geometry.flattened_polygon().ok_or_else(invalid)?;

@@ -1,5 +1,5 @@
 //! Page content contract - erase, cut and clip regions of a page, and put
-//! what was cut or clipped down again, or import an image as editable clip art.
+//! what was cut or clipped down again, or import, adjust and mask raster clips.
 //!
 //! These do what the Erase, Cut and Clip area tools do. Erasing and cutting
 //! take the page's own drawing out of a region as an ordinary undoable edit,
@@ -22,6 +22,29 @@ pub const MAX_OUTLINE_POINTS: usize = 1_000;
 
 /// Encoded MCP request body limit, including the JSON envelope.
 pub const MAX_IMAGE_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+
+/// Partial raster changes. Omitted fields retain current values unless reset is true.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "mcp", derive(rmcp::schemars::JsonSchema))]
+#[serde(default, deny_unknown_fields)]
+pub struct ImageAdjustments {
+    /// Start from the original, clearing colours, opacity and mask before applying changes.
+    pub reset: bool,
+    /// 0..1, default 1.
+    pub opacity: Option<f32>,
+    /// -1..1, default 0.
+    pub brightness: Option<f32>,
+    /// 0..2, default 1.
+    pub contrast: Option<f32>,
+    /// 0..2, default 1.
+    pub saturation: Option<f32>,
+    /// RGB bytes. Set strength to apply the tint.
+    pub tint: Option<[u8; 3]>,
+    /// Tint strength 0..1, default 0.
+    pub strength: Option<f32>,
+    /// Closed polygon: 3–64 [x,y] points in 0..1 from the top left of the uncropped source, y down. [] removes it. Not redaction.
+    pub mask: Option<Vec<[f32; 2]>>,
+}
 
 /// Image contents after transport decoding. The app checks the declared
 /// format against the bytes before starting the importer.
@@ -109,6 +132,10 @@ pub enum Request {
     /// Swap the source of one editable clip, keeping its visible frame, layer,
     /// rotation and order. Poll the operation for the clip id. No clipboard.
     ReplaceImage { id: String, image: ImagePayload },
+    /// Read current raster effects and mask without editing. Poll the operation for items[0].effects.
+    InspectImage { id: String },
+    /// Rebuild from the original PNG, JPEG or clipboard raster, preserving placement and crop. Poll for the resulting effects. validate_only returns proposed effects without editing.
+    AdjustImage { id: String, changes: ImageAdjustments, #[serde(default)] validate_only: bool },
     /// Capture up to 16 regions and place them as editable clips in one undo step. No clipboard or save. Poll the returned operation for ordered placement receipts.
     PlaceBatch { items: Vec<super::content_batch::Item> },
     /// Cancel a still-pending batch using its operation id. A completed batch cannot be cancelled; use Undo.
@@ -147,6 +174,8 @@ impl Request {
     /// Writes need the latest document target and may be wrapped in `once`.
     pub fn mutates(&self) -> bool {
         match self {
+            Request::InspectImage { .. } => false,
+            Request::AdjustImage { validate_only, .. } => !validate_only,
             Request::Erase { .. } | Request::Cut { .. } | Request::Paste { .. } => true,
             Request::Clip { place_at, .. } => place_at.is_some(),
             Request::PlaceBatch { .. } | Request::InsertImage { .. } | Request::ReplaceImage { .. } => true,
@@ -160,7 +189,7 @@ impl Request {
     pub fn requires_target(&self) -> bool {
         #[cfg(feature = "mcp")]
         if matches!(self, Request::UploadImage { .. } | Request::CancelUpload { .. }) { return true; }
-        self.mutates() || matches!(self, Request::Clip { .. })
+        self.mutates() || matches!(self, Request::Clip { .. } | Request::InspectImage { .. } | Request::AdjustImage { .. })
     }
 }
 

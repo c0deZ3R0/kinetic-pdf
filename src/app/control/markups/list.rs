@@ -60,6 +60,7 @@ impl Entry<'_> {
     /// The tool that draws it, as `list_tools` names tools.
     fn tool(&self) -> Option<String> {
         match self {
+            Entry::Measure(m, _) if m.extras.text.as_ref().is_some_and(|t| t.markdown) => Some("text.markdown".into()),
             Entry::Measure(m, _) => ToolKey::of_markup(m).map(|key| key.stored()),
             Entry::Highlight(_) => Some(ToolKey::Highlight.stored()),
             Entry::Drawing(e) => Some(ToolKey::Draw(e.markup.kind).stored()),
@@ -243,6 +244,10 @@ impl App {
             let entry = matching[at];
             let mut item = Item {
                 id: String::new(),
+                group_id: None,
+                markdown_source: None,
+                markdown_theme: None,
+                markdown_head: None,
                 page: page_of(entry.file_page()),
                 kind: entry.kind(),
                 tool: entry.tool(),
@@ -278,6 +283,13 @@ impl App {
                         }
                     }
                     item.id = m.id.to_nm();
+                    item.group_id = m.group_id.map(|group| group.to_nm());
+                    if m.extras.text.as_ref().is_some_and(|t| t.markdown) {
+                        let link = markup_model::story::link(m);
+                        item.markdown_head = link.map(|l| l.head.clone());
+                        if link.is_none_or(|l| l.index == 0) { item.markdown_source = Some(item.label.clone()); }
+                        item.markdown_theme = m.extras.text.as_ref().and_then(|t| t.markdown_theme.clone());
+                    }
                     item.item_code = m.meta.item_code.clone();
                     item.author = m.meta.author.clone();
                     item.depth_m = m.extras.depth_m;

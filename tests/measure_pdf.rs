@@ -1,6 +1,6 @@
 //! Measurement markups written by `pdf-io` open in pdfium as the annotations
 //! they claim to be, and draw from their appearance streams where they are.
-//! Includes independent count-symbol fills on cropped, rotated pages.
+//! Includes transparent gradients and independent count-symbol fills on cropped, rotated pages.
 //!
 //! PATH: tests/measure_pdf.rs
 //! CONSUMED BY: Cargo's PDFium integration tests.
@@ -59,6 +59,35 @@ fn render(page: &PdfPage, annotations: bool) -> impl Fn(f64, f64) -> [u8; 3] {
     move |x, y| {
         let at = ((f64::from(HEIGHT) - y) as usize * w + x as usize) * 4;
         [rgba[at], rgba[at + 1], rgba[at + 2]]
+    }
+}
+
+#[test]
+fn gradients_preserve_stops_and_render_transparency_over_the_page() {
+    use markup_model::markup::{Gradient, ColourStop};
+    let pdfium = kinetic_pdf::worker::bind().unwrap();
+    for radial in [false, true] {
+        let mut m = Markup::new(0, MarkupKind::Box, Geometry::Polygon {
+            pts: Rect::from_corners(Pt::new(100.0, 100.0), Pt::new(500.0, 500.0)).corners().to_vec(), holes: Vec::new(),
+        });
+        m.style.fill = Some([1.0, 0.0, 0.0]);
+        m.style.gradient = Some(Gradient { radial, angle: 0.0, centre: [0.5, 0.5], stops: vec![
+            ColourStop { at: 0.0, colour: [1.0, 0.0, 0.0], opacity: 1.0 },
+            ColourStop { at: 0.5, colour: [0.0, 0.0, 1.0], opacity: 1.0 },
+            ColourStop { at: 1.0, colour: [0.0, 0.0, 1.0], opacity: 0.0 },
+        ] });
+        let bytes = pdf_io::append(blank_page_pdf(WIDTH.into(), HEIGHT.into()), &ScaleStore::default(),
+            &pdf_io::write::Changes { markups: &[&m], ..Default::default() }, 0).unwrap();
+        let reopened = pdf_io::read(&pdf_content::lopdf::Document::load_mem(&bytes).unwrap());
+        assert_eq!(reopened.markups[0].style.gradient, m.style.gradient);
+        let doc = pdfium.load_pdf_from_byte_slice(&bytes, None).unwrap();
+        let page = doc.pages().get(0).unwrap();
+        let pixel = render(&page, true);
+        let (start, middle, end) = if radial { (pixel(300.0, 300.0), pixel(441.0, 300.0), pixel(495.0, 495.0)) }
+            else { (pixel(105.0, 300.0), pixel(300.0, 300.0), pixel(495.0, 300.0)) };
+        assert!(start[0] > 220 && start[2] < 30, "start {start:?}");
+        assert!(middle[2] > 220 && middle[0] < 30, "middle {middle:?}");
+        assert!(end.iter().all(|&c| c > 220), "end {end:?}");
     }
 }
 

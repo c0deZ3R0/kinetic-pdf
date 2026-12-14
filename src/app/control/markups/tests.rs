@@ -51,6 +51,41 @@ fn place(app: &mut App, items: Vec<Placement>) -> Vec<String> {
     }
 }
 
+#[test]
+fn automation_fields_masters_mixed_rotations_detach_and_undo() {
+    use markup_model::automation as model;
+    let mut app = setup();
+    app.doc.as_mut().unwrap().geometry[1] = Some(PageGeometry { rotation: 1, bounds: PdfBox { left: 20., bottom: 100., right: 620., top: 900. } });
+    let mut text = item("text.markdown", 1, points(&[[50., 70.], [210., 140.]]));
+    text.label = "{{Project}} {{page}}/{{pages}}".into();
+    let id = place(&mut app, vec![text]).remove(0);
+    let fields = |dry| Request::SetFields { ids: vec![id.clone()], values: [("Project".into(), "Road".into())].into(), reset: false, validate_only: dry };
+    run(&mut app, fields(true)).unwrap();
+    assert!(model::fields(&measure(&app, &id)).is_none());
+    run(&mut app, fields(false)).unwrap();
+    let master = |dry| Request::ApplyMaster { id: id.clone(), name: "Footer".into(), sheets: vec![2], detach: false, validate_only: dry };
+    run(&mut app, master(true)).unwrap();
+    assert_eq!(measures(&app), 1);
+    let Reply::Edited { ids } = run(&mut app, master(false)).unwrap() else { panic!() };
+    let copy = measure(&app, &ids[1]);
+    let bounds = copy.geometry.bounds().unwrap();
+    assert!((bounds.min.x - 530.).abs() < 0.01 && (bounds.min.y - 120.).abs() < 0.01, "{bounds:?}");
+    assert_eq!(model::resolve(&copy, copy.extras.text.as_ref().unwrap(), 1, 2).unwrap().text(), "Road 2/2");
+    let Reply::DocumentAutomation { values, bound, masters } = run(&mut app, Request::DocumentAutomation).unwrap() else { panic!() };
+    assert_eq!(values["Project"], "Road");
+    assert_eq!(bound.len(), 2);
+    assert_eq!(masters["Footer"].len(), 2);
+    run(&mut app, Request::SetFields { ids: vec![], values: Default::default(), reset: true, validate_only: false }).unwrap();
+    assert_eq!(model::fields(&measure(&app, &ids[1])).unwrap()["Project"], "");
+    undo(&mut app);
+    run(&mut app, Request::ApplyMaster { id: ids[1].clone(), name: String::new(), sheets: vec![], detach: true, validate_only: false }).unwrap();
+    assert!(model::master(&measure(&app, &ids[1])).is_none());
+    undo(&mut app);
+    assert_eq!(model::master(&measure(&app, &ids[1])), Some("Footer"));
+    undo(&mut app);
+    assert_eq!(measures(&app), 1);
+}
+
 fn measures(app: &App) -> usize {
     app.doc.as_ref().unwrap().session.measures().len()
 }
@@ -461,6 +496,178 @@ fn a_highlight_from_two_corners_previews_as_its_band() {
  * ------------------------------------------------------------------ */
 
 #[test]
+fn align_and_distribute_validate_and_undo_by_id() {
+    use contract::{Alignment::*, AlignReference::*};
+    let mut app = setup();
+    let ids = place(&mut app, [80., 115., 320.].map(|x| item("draw.rectangle", 1, points(&[[x, x], [x + 20., x + 20.]]))).to_vec());
+    let request = |mode, reference, key_id, validate_only| Request::Align { ids: ids.clone().into(), page: 1, mode, reference, key_id, validate_only };
+    let at = |app: &App, i: usize| measure(app, &ids[i]).geometry.bounds().unwrap().min;
+    run(&mut app, request(DistributeHorizontal, Selection, None, true)).unwrap();
+    assert_eq!(at(&app, 1).x, 115.);
+    run(&mut app, request(DistributeHorizontal, Selection, None, false)).unwrap();
+    assert!((at(&app, 1).x - 200.).abs() < 0.001);
+    undo(&mut app);
+    assert_eq!(at(&app, 1).x, 115.);
+    run(&mut app, request(Top, Key, Some(ids[1].clone()), false)).unwrap();
+    assert!((at(&app, 2).y - 115.).abs() < 0.001);
+    assert!(run(&mut app, request(Left, Key, None, false)).is_err());
+}
+
+#[test]
+fn markdown_report_preflight_inserts_editable_tables_and_undo_restores_the_document() {
+    let mut app = setup();
+    let original = app.doc.as_ref().unwrap().arrange.sheets().len();
+    let source = format!("# Cover\n\n<!-- pagebreak -->\n\n| Item | Total |\n| --- | ---: |\n| {} | 452 |\n\n<div>literal</div>", "wrapped ".repeat(180));
+    let request = |margin, validate_only| Request::MarkdownReport {
+        source: source.clone(), size: Some([300., 240.]), margin: Some(margin), after: Some(1),
+        theme: Some("Report".into()), css: None, validate_only,
+    };
+    assert!(run(&mut app, request(130., false)).is_err());
+    let Reply::MarkdownReport { sheets, warnings, ids, .. } = run(&mut app, request(24., true)).unwrap() else { panic!() };
+    assert_eq!(sheets[0], 2);
+    assert!(sheets.len() > 2 && !warnings.is_empty() && ids.is_empty());
+    assert_eq!(app.doc.as_ref().unwrap().arrange.sheets().len(), original);
+    assert_eq!(measures(&app), 0);
+    let Reply::MarkdownReport { sheets: actual, ids, .. } = run(&mut app, request(24., false)).unwrap() else { panic!() };
+    assert_eq!(actual, sheets);
+    assert_eq!(ids.len(), actual.len());
+    let head = measure(&app, &ids[0]);
+    assert_eq!(head.extras.text.as_ref().unwrap().text(), source);
+    assert!(!stories::inspect(app.doc.as_ref().unwrap(), head.id).unwrap().overflow);
+    app.undo(false);
+    assert_eq!(measures(&app), 0);
+    assert_eq!(app.doc.as_ref().unwrap().arrange.sheets().len(), original);
+    assert!(app.undo_sheets(true));
+    assert_eq!(measures(&app), ids.len());
+}
+
+#[test]
+fn markdown_columns_share_source_and_respond_to_edits_resize_and_deletion() {
+    let mut app = setup();
+    let source = "one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+    let frame = |page, x, y, right, top, s: &str| Placement { label: s.into(), ..item("text.markdown", page, points(&[[x,y],[right,top]])) };
+    let ids = place(&mut app, vec![frame(1,50.,500.,185.,566.,source), frame(1,195.,500.,330.,566.,""), frame(2,50.,200.,380.,590.,"")]);
+    let link = |ids: Vec<String>, validate_only| Request::LinkMarkdown { ids, validate_only };
+    assert!(run(&mut app, link(vec![ids[0].clone(),ids[2].clone(),ids[1].clone()], false)).is_err());
+    assert!(run(&mut app, link(vec![ids[0].clone(),ids[0].clone()], false)).is_err());
+    run(&mut app, link(ids.clone(), true)).unwrap();
+    assert!(markup_model::story::link(&measure(&app, &ids[0])).is_none());
+    run(&mut app, link(ids.clone(), false)).unwrap();
+    let text = |app: &App, n: usize| -> String {
+        let m = measure(app, &ids[n]);
+        let laid = text_layout::markdown::linked(m.extras.text.as_ref().unwrap()).unwrap();
+        laid.lines.iter().flat_map(|l| &l.words).map(|w| w.text.as_str()).collect()
+    };
+    let all = |app: &App| (0..3).map(|n| text(app, n)).collect::<String>();
+    let before = text(&app, 1);
+    assert_eq!(all(&app), source);
+    let change = |source: &str| Request::Edit { items: vec![Edit { markdown_source: Some(source.into()), ..edit(&ids[0]) }], validate_only: false };
+    run(&mut app, change(&format!("First paragraph.\n\n{source}"))).unwrap();
+    assert_ne!(text(&app, 1), before);
+    assert_eq!(all(&app), format!("First paragraph.{source}"));
+    undo(&mut app);
+    assert_eq!(text(&app, 1), before);
+    let mut narrow = measure(&app, &ids[0]);
+    let Geometry::Polygon { pts, .. } = &mut narrow.geometry else { panic!() };
+    pts[1].x -= 70.; pts[2].x -= 70.;
+    app.doc.as_mut().unwrap().session.apply(Command::ChangeMeasure(Box::new(narrow)));
+    assert_ne!(text(&app, 1), before);
+    assert_eq!(all(&app), source);
+    undo(&mut app);
+    assert_eq!(text(&app, 1), before);
+    let forced = "Intro\n\n<!-- pagebreak -->\n\nFinal sheet";
+    run(&mut app, change(forced)).unwrap();
+    assert_eq!(text(&app, 1), "");
+    assert_eq!(text(&app, 2), "Final sheet");
+    let last = measure(&app, &ids[2]).id;
+    app.edit_text(last);
+    assert_eq!(app.text_editing.as_ref().unwrap().text, forced);
+    app.finish_text_edit();
+    run(&mut app, Request::Delete { ids: vec![ids[0].clone()].into() }).unwrap();
+    assert_eq!(measure(&app, &ids[1]).extras.text.unwrap().text(), forced);
+    undo(&mut app);
+    assert_eq!(text(&app, 2), "Final sheet");
+    run(&mut app, Request::UnlinkMarkdown { id: ids[2].clone(), validate_only: false }).unwrap();
+    assert!(markup_model::story::link(&measure(&app, &ids[0])).is_none());
+    assert_eq!(measure(&app, &ids[0]).extras.text.unwrap().text(), forced);
+    undo(&mut app);
+    assert_eq!(text(&app, 2), "Final sheet");
+}
+
+#[test]
+fn markdown_continuation_dry_run_and_joint_page_undo() {
+    let mut app = setup();
+    let id = place(&mut app, vec![Placement { label: "Intro\n\n<!-- pagebreak -->\n\nTwo\n\n<!-- pagebreak -->\n\nThree".into(), ..item("text.markdown", 1, points(&[[70.,70.],[280.,210.]])) }]).remove(0);
+    let flow = || Request::MarkdownFlow { id: id.clone() };
+    let more = |validate_only| Request::ContinueMarkdown { id: id.clone(), size: Some([450.,650.]), margin: Some(42.), automatic: true, validate_only };
+    let pages = |app: &App| app.doc.as_ref().unwrap().arrange.len();
+    let initial = pages(&app);
+    assert!(matches!(run(&mut app, flow()).unwrap(), Reply::MarkdownFlow { overflow: true, .. }));
+    assert!(matches!(run(&mut app, more(true)).unwrap(), Reply::MarkdownFlow { new_pages: 2, .. }));
+    assert_eq!(pages(&app), initial);
+    run(&mut app, more(false)).unwrap();
+    assert_eq!(pages(&app), initial+2);
+    assert_eq!(measures(&app), 3);
+    assert!(matches!(run(&mut app, flow()).unwrap(), Reply::MarkdownFlow { overflow: false, .. }));
+    app.undo(false);
+    assert_eq!(pages(&app), initial);
+    assert_eq!(measures(&app), 1);
+    assert!(app.undo_sheets(true));
+    assert_eq!(pages(&app), initial+2);
+    assert_eq!(measures(&app), 3);
+    assert!(app.undo_sheets(false));
+    assert_eq!(measures(&app), 1);
+}
+
+#[test]
+fn markdown_themes_preflight_place_inherit_and_undo_atomically() {
+    let mut app = setup();
+    let Reply::Themes { themes, default } = run(&mut app, Request::ListThemes).unwrap() else { panic!() };
+    assert_eq!(default, "Kinetic");
+    assert!(themes.contains_key("Report"));
+    let frame = Placement { label: "# Report".into(), ..item("text.markdown", 1, points(&[[70.,70.],[280.,210.]])) };
+    let styled = Placement { settings: Some(serde_json::json!({"markdown_theme":{"name":"Report"}})), ..frame.clone() };
+    assert!(matches!(run(&mut app, Request::MeasureText { item: styled.clone() }), Ok(Reply::TextMeasured { overflow: false, .. })));
+    let ids = place(&mut app, vec![styled, Placement { page: 2, ..frame.clone() }]);
+    let request = |css: &str, validate_only| Request::ApplyTheme { name: "Office".into(), css: Some(css.into()), ids: None, document: true, validate_only };
+    let css = "h1 { color:#202060; font-size:17pt; }";
+    let name = |app: &App, id: &str| measure(app, id).extras.text.unwrap().markdown_theme.unwrap().name;
+    assert!(run(&mut app, request("@import 'file';", false)).is_err());
+    run(&mut app, request(css, true)).unwrap();
+    assert_eq!(name(&app, &ids[0]), "Report");
+    run(&mut app, request(css, false)).unwrap();
+    assert!(listed(&mut app, list_all()).0.iter().all(|i| i.markdown_theme.as_ref().unwrap().css == css));
+    run(&mut app, Request::ApplyTheme { name: "Compact".into(), css: None, ids: Some(ids.clone().into()), document: false, validate_only: false }).unwrap();
+    let next = place(&mut app, vec![frame]);
+    assert_eq!(name(&app, &next[0]), "Office");
+    undo(&mut app);
+    undo(&mut app);
+    assert!(ids.iter().all(|id| name(&app, id) == "Office"));
+    undo(&mut app);
+    assert_eq!(name(&app, &ids[0]), "Report");
+    assert_eq!(name(&app, &ids[1]), "Kinetic");
+}
+
+#[test]
+fn markdown_source_can_be_read_validated_and_changed_without_moving_its_box() {
+    let mut app = setup();
+    let frame = Placement { label: "# Before".into(), ..item("text.markdown", 1, points(&[[70.,70.],[280.,210.]])) };
+    assert!(matches!(run(&mut app, Request::MeasureText { item: frame.clone() }), Ok(Reply::TextMeasured { overflow: false, .. })));
+    assert_eq!(measures(&app), 0);
+    let id = place(&mut app, vec![frame]).remove(0);
+    let geometry = measure(&app, &id).geometry;
+    assert_eq!(listed(&mut app, list_all()).0[0].tool.as_deref(), Some("text.markdown"));
+    let request = |validate_only| Request::Edit { items: vec![Edit { markdown_source: Some("# After\n\n*Done*".into()), ..edit(&id) }], validate_only };
+    run(&mut app, request(true)).unwrap();
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# Before"));
+    run(&mut app, request(false)).unwrap();
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# After\n\n*Done*"));
+    assert_eq!(measure(&app, &id).geometry, geometry);
+    app.undo(false);
+    assert_eq!(listed(&mut app, list_all()).0[0].markdown_source.as_deref(), Some("# Before"));
+}
+
+#[test]
 fn listing_filters_measures_reports_problems_and_totals_by_preset() {
     let mut app = setup();
     run_ok(&mut app, api::Command::SetUnverifiedPageScale { page: 1, horizontal: 100.0, vertical: None });
@@ -577,6 +784,30 @@ fn copied_items_go_on_the_clipboard_for_the_content_area_to_paste_on_another_pag
 }
 
 #[test]
+fn grouping_by_selection_and_ungrouping_by_member_are_atomic() {
+    let mut app = setup();
+    let line = |page, y| item("draw.line", page, points(&[[60.0, y], [110.0, y]]));
+    let ids = place(&mut app, vec![line(1, 100.0), line(1, 150.0), line(2, 200.0)]);
+    assert!(run(&mut app, Request::Group { ids: ids.clone().into() }).is_err());
+    let original = measure(&app, &ids[0]);
+    run(&mut app, Request::Select { ids: ids[..2].to_vec().into(), reveal: false }).unwrap();
+    let group: Request = serde_json::from_value(serde_json::json!({"operation":"group", "ids":"current_selection"})).unwrap();
+    assert!(group.requires_target() && group.mutates());
+    assert!(matches!(run(&mut app, group), Ok(Reply::Grouped { ids }) if ids.len() == 2));
+    let grouped = measure(&app, &ids[0]);
+    assert!(grouped.group_id.is_some());
+    assert_eq!(grouped.group_id, measure(&app, &ids[1]).group_id);
+    let ungroup = || Request::Ungroup { ids: vec![ids[1].clone()].into() };
+    assert!(matches!(run(&mut app, ungroup()), Ok(Reply::Ungrouped { ids }) if ids.len() == 2));
+    assert_eq!(measure(&app, &ids[0]), original);
+    undo(&mut app);
+    assert_eq!(measure(&app, &ids[0]), grouped);
+    lock_active_layer(&mut app);
+    assert!(run(&mut app, ungroup()).is_err());
+    assert_eq!(measure(&app, &ids[0]), grouped);
+}
+
+#[test]
 fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
     let mut app = setup();
     let ids = place(&mut app, vec![
@@ -598,7 +829,7 @@ fn deleting_removes_measures_and_highlights_in_one_step_and_respects_locks() {
 }
 
 fn edit(id: &str) -> Edit {
-    Edit { id: id.into(), preset: None, settings: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
+    Edit { id: id.into(), preset: None, settings: None, markdown_source: None, label: None, name: None, author: None, item_code: None, layer: None, depth_m: None, slope_degrees: None }
 }
 
 #[test]
@@ -761,6 +992,84 @@ fn a_settings_patch_restyles_only_what_it_names_and_is_validated_as_presets_are(
     assert_eq!(measure(&app, &ids[0]), after, "refused patches change nothing");
     undo(&mut app);
     assert_eq!(measure(&app, &ids[0]).style.stroke, before.style.stroke);
+}
+
+#[test]
+fn drawing_frames_capture_edit_rename_embed_publish_and_detach_without_cycles() {
+    use markup_model::frames as model;
+    use pdf_content::lopdf::Document;
+    let mut app = setup();
+    let page = pdf_io::markdown::Page::new("Existing page", [450.,680.], 32.).unwrap();
+    app.doc.as_mut().unwrap().snapshot = crate::document::Snapshot::new(page.bytes().to_vec());
+    let frame = item("draw.rectangle", 1, points(&[[60.,90.],[230.,210.]]));
+    let line = item("draw.line", 1, points(&[[85.,105.],[185.,155.]]));
+    let dest = item("draw.rectangle", 1, points(&[[230.,100.],[400.,220.]]));
+    let mut report = item("text.markdown", 1, points(&[[60.,265.],[400.,595.]]));
+    report.label = "# Detail\n\n![[Drawing.pdf#frame=Pit]]\n\nEnd".into();
+    let ids = place(&mut app, vec![frame,line,dest,report]);
+    let define = |name:&str, validate_only| Request::DefineFrame { id:ids[0].clone(),name:name.into(),validate_only };
+    run(&mut app, define("Pit", true)).unwrap();
+    assert!(model::names(&measure(&app, &ids[0])).next().is_none());
+    run(&mut app, define("Pit", false)).unwrap();
+    let refresh = |app: &mut App| {
+        for _ in 0..500 {
+            app.refresh_frames();
+            if app.frames_ready() { return; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("frame did not become ready");
+    };
+    refresh(&mut app);
+    let art = |app: &App| app.doc.as_ref().unwrap().session.frame_art.as_ref().unwrap()["Pit"].clone();
+    let initial = art(&app);
+    run(&mut app, Request::PlaceFrame { id: ids[2].clone(), name: "Pit".into(), validate_only:false }).unwrap();
+    assert_eq!(model::source(&measure(&app,&ids[2])), Some(measure(&app,&ids[0]).id));
+    refresh(&mut app);
+    run(&mut app, define("New name", false)).unwrap();
+    reshaped(&mut app, vec![reshape(&ids[1], GeometryChange::Replace { anchor: points(&[[90.,100.],[110.,200.]]) })]).unwrap();
+    refresh(&mut app);
+    assert_ne!(initial.id, art(&app).id);
+    let Reply::DrawingFrames { ready, names, missing, .. } = run(&mut app, Request::DrawingFrames).unwrap() else { panic!() };
+    assert!(ready && missing.is_empty(), "{missing:?}");
+    assert_eq!(names["Pit"], names["New name"]);
+    let changes = app.doc.as_ref().unwrap().session.changes(String::new());
+    let refs: Vec<_> = changes.measures.written.iter().collect();
+    let changes = pdf_io::write::Changes { markups:&refs, removed:&[], viewport_pages:&[], layers:None };
+    let pdf = pdf_io::append(page.bytes().to_vec(), &markup_model::ScaleStore::default(), &changes, 1).unwrap();
+    let reopened = Document::load_mem(&pdf).unwrap();
+    let restored = pdf_io::read(&reopened);
+    assert_eq!(restored.markups.iter().filter_map(model::source).count(), 1);
+    assert!(reopened.objects.values().any(|o| o.as_stream().ok().is_some_and(|s| {
+        let bytes = s.decompressed_content().unwrap_or_else(|_|s.content.clone());
+        String::from_utf8_lossy(&bytes).contains("/View0 Do")
+    })), "embedded drawing missing from the actual appearance");
+    run(&mut app,Request::DetachFrame { id:ids[2].clone(),validate_only:false }).unwrap();
+    assert!(model::source(&measure(&app,&ids[2])).is_none());
+    undo(&mut app);
+    assert!(model::source(&measure(&app,&ids[2])).is_some());
+}
+
+#[test]
+fn scratchpad_anchor_is_an_explicit_bounded_opt_in_and_undoable() {
+    let mut app = setup();
+    let working = |x| Anchor::ScratchpadPoints { points: vec![[x,200.], [x+50.,250.]] };
+    let id = place(&mut app, vec![item("draw.line", 1, working(-120.))]).remove(0);
+    let before = measure(&app, &id).geometry;
+    let replace = |anchor| reshape(&id, GeometryChange::Replace { anchor });
+    assert!(reshaped(&mut app, vec![replace(working(-2_000_000.))]).is_err());
+    let below = Anchor::ScratchpadPoints { points: vec![[40., 0.], [90., 20.]] };
+    assert!(reshaped(&mut app, vec![replace(points(&[[40., 0.], [90., 20.]]))]).is_err());
+    reshaped(&mut app, vec![replace(below)]).unwrap();
+    assert_eq!(measure(&app, &id).geometry.bounds().unwrap().min.y, 0.);
+    undo(&mut app);
+    assert_eq!(measure(&app, &id).geometry, before);
+    reshaped(&mut app, vec![replace(working(-4000.))]).unwrap();
+    undo(&mut app);
+    assert!(reshaped(&mut app, vec![replace(points(&[[-160.,200.],[-110.,250.]]))]).is_err());
+    reshaped(&mut app, vec![replace(working(15.))]).unwrap();
+    assert_ne!(measure(&app, &id).geometry, before);
+    undo(&mut app);
+    assert_eq!(measure(&app, &id).geometry, before);
 }
 
 fn reshape(id: &str, change: GeometryChange) -> Reshape {
