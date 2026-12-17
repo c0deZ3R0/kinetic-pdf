@@ -2051,6 +2051,20 @@ mod tests {
     }
 
     #[test]
+    fn save_plan_writes_markups_back_to_front_like_the_window() {
+        // PDF readers, print and flattened renders paint /Annots in file order.
+        let mut s = opened();
+        for z in [6., 2., 5., 0., 3., 1., 4.] {
+            let mut m = measure(20.0 + z);
+            m.extras.z = z;
+            s.apply(Command::AddMeasure(Box::new(m)));
+        }
+        let shown: Vec<_> = s.measures().stacked(0, s.layers()).into_iter().map(|m| m.id).collect();
+        let written: Vec<_> = s.changes("me".into()).measures.written.iter().map(|m| m.id).collect();
+        assert_eq!(written, shown);
+    }
+
+    #[test]
     fn grouping_modern_markups_is_one_undoable_membership_edit() {
         let mut s = opened();
         let mut length = measure(20.0);
