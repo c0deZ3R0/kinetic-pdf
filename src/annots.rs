@@ -8,7 +8,8 @@
 //! PDFium work stays on the worker thread. Saves and off-screen assistant
 //! renders share the per-page annotation edits and the incremental updates
 //! that add markups and measurements (`append_unsaved`); rendering never
-//! saves them.
+//! saves them. Both write Kinetic's markups on each changed page in the
+//! window's stacking order (`pdf_io::write::append_stacked`).
 //!
 //! PATH: src/annots.rs
 //! CONSUMED BY: PDF worker, render helper and PDFium integration tests.
@@ -318,7 +319,9 @@ pub fn append_unsaved(bytes: Vec<u8>, changes: &Changes) -> Result<Appended, Str
             let store = scales.as_ref().map_or(&measures.unchanged_scales, |s| &s.scales);
             let layers = changes.layers.as_ref();
             let changes = pdf_io::write::Changes { viewport_pages: &pages, markups: &written, removed: &removed, layers };
-            pdf_io::append(bytes, store, &changes, now).map_err(|e| e.to_string())?
+            // Saves, print and renders paint /Annots in order: put each changed
+            // page's own markups back to front as the window stacks them.
+            pdf_io::write::append_stacked(bytes, store, &changes, now).map_err(|e| e.to_string())?
         }
     };
     // Rewriting a measurement changes the page's cached appearance too.

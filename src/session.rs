@@ -8,7 +8,8 @@
 //! Save plans are diffed against the saved state, including scale changes
 //! that affect measurement appearances, so undoing back to the saved state
 //! leaves nothing to save. An open split path plans replacements on one page
-//! and applies them together as a batch.
+//! and applies them together as a batch. Measurements to write are listed
+//! back to front by page, in the window's stacking order.
 //!
 //! Each highlight and markup has a `uid` for as long as the document is open.
 //! A save moves annotations within the file, so their keys change; the session
@@ -1380,6 +1381,9 @@ impl Session {
                 }
             }
         }
+        // Back to front by page, as the window draws them; `pdf_io` also
+        // restacks what the file already holds on each page written.
+        written.sort_by(|a, b| a.page.cmp(&b.page).then_with(|| self.layers.stacking(a, b)));
         let removed = self.measures_to_remove(&written);
         let unchanged_scales = if !scales_changed && !written.is_empty() { self.scales.clone() } else { ScaleStore::default() };
         Changes {
@@ -2062,6 +2066,60 @@ mod tests {
         let shown: Vec<_> = s.measures().stacked(0, s.layers()).into_iter().map(|m| m.id).collect();
         let written: Vec<_> = s.changes("me".into()).measures.written.iter().map(|m| m.id).collect();
         assert_eq!(written, shown);
+    }
+
+    #[test]
+    fn written_pdf_stacks_annotations_like_the_window_after_edits_and_layer_moves() {
+        use pdf_content::lopdf::Document;
+        let names = |bytes: &[u8]| -> Vec<String> {
+            let doc = Document::load_mem(bytes).unwrap();
+            let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+            let entries = doc.dereference(page.get(b"Annots").unwrap()).unwrap().1.as_array().unwrap();
+            entries.iter().map(|e| {
+                let dict = doc.dereference(e).unwrap().1.as_dict().unwrap();
+                pdf_content::lopdf::decode_text_string(dict.get(b"NM").unwrap()).unwrap()
+            }).collect()
+        };
+        let shown = |s: &Session| -> Vec<String> { s.measures().stacked(0, s.layers()).into_iter().map(|m| m.id.to_nm()).collect() };
+        let write = |s: &Session, bytes: Vec<u8>| crate::annots::append_unsaved(bytes, &s.changes("me".into())).unwrap().bytes;
+        let save = |s: &mut Session| {
+            s.begin_save("me".into()).unwrap();
+            assert!(s.saved(&[], Vec::new(), Vec::new()));
+        };
+
+        let mut s = opened();
+        let mut layers = s.layers().clone();
+        let (walls, notes) = (layers.add("Walls"), layers.add("Notes"));
+        s.apply(Command::SetLayers(layers));
+        let mut ids = Vec::new();
+        for layer in [notes, walls, notes, walls] {
+            let mut m = measure(30.0 + 10.0 * ids.len() as f64);
+            m.layer = layer;
+            ids.push(m.id);
+            s.apply(Command::AddMeasure(Box::new(m)));
+        }
+        let bytes = write(&s, pdf_content::fixtures::blank_page_pdf(600, 800));
+        assert_eq!(names(&bytes), shown(&s), "new markups");
+        save(&mut s);
+
+        // Written again, the backmost keeps its place rather than jumping to the front.
+        let back = shown(&s)[0].clone();
+        let mut edited = s.measures().iter().map(|(m, _)| m).find(|m| m.id.to_nm() == back).unwrap().clone();
+        edited.meta.author = "Changed".into();
+        s.apply(Command::ChangeMeasure(Box::new(edited)));
+        let bytes = write(&s, bytes);
+        assert_eq!(names(&bytes), shown(&s), "after an edit");
+        save(&mut s);
+
+        // Moving a layer changes no markup, but does change how the page stacks.
+        let before = names(&bytes);
+        let mut layers = s.layers().clone();
+        let (back_layer, front_layer) = if layers.rank(walls) < layers.rank(notes) { (walls, notes) } else { (notes, walls) };
+        assert!(layers.place(back_layer, markup_model::Place::Above(front_layer)));
+        s.apply(Command::SetLayers(layers));
+        let bytes = write(&s, bytes);
+        assert_ne!(names(&bytes), before);
+        assert_eq!(names(&bytes), shown(&s), "after a layer move");
     }
 
     #[test]

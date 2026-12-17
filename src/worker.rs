@@ -21,6 +21,8 @@
 //! Discovery is not validation. Explicit SaveAs/extraction additionally guard
 //! destination bytes and source aliases via output_safety; ordinary Save retains
 //! its existing source comparison and atomic replacement without export scans.
+//! Field numbering refreshed after rearrange/extract rewrites bound frames in
+//! their own /Annots slots and window stacking order (`append_stacked`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1388,7 +1390,52 @@ fn refresh_numbering(bytes: Vec<u8>, doc: &pdf_content::lopdf::Document) -> Resu
         page: m.page, nm: m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm()),
     }).collect();
     let changes = Changes { viewport_pages: &[], markups: &markups, removed: &removed, layers: None };
-    pdf_io::append(bytes, &read.scales, &changes, chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())
+    // Stacked, so each rewritten frame keeps its /Annots slot and place in the stack.
+    pdf_io::write::append_stacked(bytes, &read.scales, &changes, chrono::Utc::now().timestamp_millis()).map_err(|e| e.to_string())
+}
+
+#[test]
+fn refreshed_numbering_keeps_frames_stacking_and_foreign_slots() {
+    use markup_model::{automation, Geometry, Markup, MarkupKind, Pt, ScaleStore, TextBox};
+    use pdf_content::lopdf::{dictionary, Document, Object};
+    let pts = vec![Pt::new(30., 30.), Pt::new(370., 30.), Pt::new(370., 130.), Pt::new(30., 130.)];
+    let mut frame = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
+    frame.extras.text = Some(TextBox::markdown("{{Project}} {{page}}/{{pages}}"));
+    automation::bind(&mut frame, &[("Project".into(), "Rail".into())].into()).unwrap();
+    frame.extras.z = 0.;
+    let mut line = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(20., 20.), b: Pt::new(380., 140.) });
+    line.extras.z = 1.;
+    let changes = pdf_io::write::Changes { markups: &[&frame, &line], ..Default::default() };
+    let bytes = pdf_io::append(pdf_content::fixtures::blank_page_pdf(400, 600), &ScaleStore::default(), &changes, 1).unwrap();
+    // Someone else's note between the frame (behind) and the line (in front).
+    let mut doc = Document::load_mem(&bytes).unwrap();
+    let page = doc.get_pages()[&1];
+    let foreign = doc.add_object(dictionary! {
+        "Type" => "Annot", "Subtype" => "Text", "Rect" => vec![5.into(), 5.into(), 12.into(), 12.into()],
+        "NM" => Object::string_literal("foreign"),
+    });
+    doc.get_dictionary_mut(page).unwrap().get_mut(b"Annots").unwrap().as_array_mut().unwrap().insert(1, Object::Reference(foreign));
+    let mut bytes = Vec::new();
+    doc.save_to(&mut bytes).unwrap();
+    let names = |doc: &Document| -> Vec<String> {
+        let page = doc.get_dictionary(doc.get_pages()[&1]).unwrap();
+        let entries = doc.dereference(page.get(b"Annots").unwrap()).unwrap().1.as_array().unwrap();
+        entries.iter().map(|e| {
+            let dict = doc.dereference(e).unwrap().1.as_dict().unwrap();
+            pdf_content::lopdf::decode_text_string(dict.get(b"NM").unwrap()).unwrap()
+        }).collect()
+    };
+    let expected = [frame.id.to_nm(), "foreign".into(), line.id.to_nm()];
+    let doc = Document::load_mem(&bytes).unwrap();
+    assert_eq!(names(&doc), expected);
+
+    // Plain append would remove the frame and add it last: in front of the
+    // line, with the foreign note shifted to index 0.
+    let refreshed = Document::load_mem(&refresh_numbering(bytes, &doc).unwrap()).unwrap();
+    assert_eq!(names(&refreshed), expected);
+    let read = pdf_io::read(&refreshed);
+    let frame_read = read.markups.iter().find(|m| m.id == frame.id).unwrap();
+    assert!(automation::fields(frame_read).is_some(), "still bound");
 }
 
 #[test]

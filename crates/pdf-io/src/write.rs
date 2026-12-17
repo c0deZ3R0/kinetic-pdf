@@ -1,17 +1,22 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
+//! `append_stacked` keeps every replacement's slot and orders Kinetic's own annotations on
+//! each page it changes back to front as the window stacks them (layer, /Z, ID), within the
+//! slots they already hold; other annotations, and /NM values repeated on a page, stay put.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
 //! /KPDF retains exact anchors, controls, gradients, count marker style and group metadata.
 //! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
-//! CONSUMED BY: pdf_io::append, document saves, verification renders and persistence tests
+//! CONSUMED BY: pdf_io::append, document saves and transient renders (`src/annots.rs`,
+//! via `append_stacked`), verification renders and persistence tests
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 
 use markup_model::hash::geom_hash_hex;
 use markup_model::markup::{MetaValue, WidthUnit};
-use markup_model::{quantities, Geometry, Markup, MarkupKind, PageIndex, Rect, ScaleId, ScaleRef, ScaleStore};
+use markup_model::{quantities, Geometry, Layer, LayerId, LayerStack, Markup, MarkupId, MarkupKind, PageIndex, Rect, ScaleId, ScaleRef, ScaleStore};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, IncrementalDocument, Object, ObjectId, Stream};
 
 pub use pdf_content::objects::copy_object;
@@ -19,7 +24,7 @@ pub use pdf_content::objects::copy_object;
 use crate::appearance::{appearance_for_save, form_dict};
 use crate::{count, curve};
 use crate::measure::measure_dict;
-use crate::values::{name, pdf_date, points, real, reals, text};
+use crate::values::{get, name, number, pdf_date, points, read_text, real, reals, resolve, text};
 use crate::Error;
 
 /// Matching colour and luminosity shadings in a unit square. A stitching function
@@ -129,6 +134,23 @@ pub struct Changes<'a> {
 /// Replacing an unambiguous clip on the same page keeps its `/Annots` slot;
 /// it does not change how the page stacks the other entries.
 pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i64) -> Result<Vec<u8>, Error> {
+    write(bytes, scales, changes, now_ms, false)
+}
+
+/// `append`, then Kinetic's own annotations on every page it changes are put
+/// back to front as the window stacks them (`LayerStack::stacking`), within
+/// the `/Annots` slots they already hold. Any markup replaced under an
+/// unambiguous /NM on the same page takes its old slot, not just clips and
+/// measurements, so foreign entries keep their indices. When `changes.layers` ranks the
+/// layers differently from the file, that is every page with annotations.
+///
+/// Only annotations whose /NM is a markup ID and which carry /KPDF move.
+/// Others, and a name the page holds more than once, keep their slots.
+pub fn append_stacked(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i64) -> Result<Vec<u8>, Error> {
+    write(bytes, scales, changes, now_ms, true)
+}
+
+fn write(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i64, restack: bool) -> Result<Vec<u8>, Error> {
     let Changes { viewport_pages, markups, removed, layers } = *changes;
     let previous = Document::load_mem(&bytes)?;
     let pages = previous.get_pages();
@@ -220,7 +242,10 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
             }
         }
         let changes = by_page.entry(page).or_default();
-        if m.kind == MarkupKind::Clip || m.kind.is_measurement() {
+        // Restacking keeps every replacement in its slot, so a foreign
+        // annotation after it doesn't shift; plain appends only clips and
+        // measurements, as before.
+        if restack || m.kind == MarkupKind::Clip || m.kind.is_measurement() {
             let nm = m.extras.foreign_nm.clone().unwrap_or_else(|| m.id.to_nm());
             if changes.removed.contains(nm.as_str()) {
                 let index = changes.added.len();
@@ -230,10 +255,17 @@ pub fn append(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i6
         }
         changes.added.push(Some(update.new_document.add_object(annot).into()));
     }
+    let stacking = restack.then(|| Stacking::new(update.get_prev_documents(), layers, markups));
+    if stacking.as_ref().is_some_and(|s| s.reranked) {
+        // A layer moved: any page's own annotations may now stack differently.
+        for &page in pages.values() {
+            by_page.entry(page).or_default();
+        }
+    }
     for (page, mut changes) in by_page {
         // Annotation stacking is independent of the selectable text's reading order.
         if !reading_order.is_empty() { changes.search.sort_by_key(|(nm, _)| reading_order.get(nm).copied()); }
-        changes.apply(&mut update, page)?;
+        changes.apply(&mut update, page, stacking.as_ref())?;
     }
 
     let mut out = Vec::new();
@@ -653,8 +685,8 @@ pub(crate) fn kpdf(
     k
 }
 
-/// Changes to one page's `/Annots`. Explicit clip and measurement replacements use an
-/// existing slot; all other additions keep their original append behavior.
+/// Changes to one page's `/Annots`. Explicit replacements (clips and measurements, or any
+/// kind when restacking) use an existing slot; all other additions are appended.
 #[derive(Default)]
 struct AnnotationChanges<'a> {
     search: Vec<(String, ObjectId)>,
@@ -664,19 +696,21 @@ struct AnnotationChanges<'a> {
 }
 
 impl AnnotationChanges<'_> {
-    fn apply(mut self, update: &mut IncrementalDocument, page: ObjectId) -> Result<(), Error> {
-        update.opt_clone_object_to_new_document(page)?;
-        crate::markdown::search::apply(update, page, &self.removed, self.search)?;
-        let dict = update.new_document.get_dictionary(page)?;
+    /// With `stacking`, Kinetic's own entries are then put in window order;
+    /// a page with nothing else to change is only written if that moves one.
+    fn apply(mut self, update: &mut IncrementalDocument, page: ObjectId, stacking: Option<&Stacking>) -> Result<(), Error> {
+        let restack_only = self.search.is_empty() && self.removed.is_empty() && self.added.is_empty();
+        if !restack_only {
+            update.opt_clone_object_to_new_document(page)?;
+            crate::markdown::search::apply(update, page, &self.removed, self.search)?;
+        }
+        let dict = object(update, page)?.as_dict()?;
         let own_object = dict.get(b"Annots").ok().and_then(|a| a.as_reference().ok());
-        let entries: &[Object] = match own_object {
-            Some(array) => {
-                update.opt_clone_object_to_new_document(array)?;
-                update.new_document.get_object(array)?.as_array()?
-            }
+        let entries: Vec<Object> = match own_object {
+            Some(array) => object(update, array)?.as_array()?.clone(),
             None => match dict.get(b"Annots").and_then(Object::as_array) {
-                Ok(entries) => entries,
-                Err(_) if !dict.has(b"Annots") => &[],
+                Ok(entries) => entries.clone(),
+                Err(_) if !dict.has(b"Annots") => Vec::new(),
                 Err(_) if self.added.is_empty() => return Ok(()),
                 Err(error) => return Err(error.into()),
             },
@@ -688,44 +722,166 @@ impl AnnotationChanges<'_> {
             entries.iter().map(|entry| annotation_name(update, entry).filter(|nm| self.removed.contains(nm.as_str()))).collect()
         };
         let drops_entries = names.iter().any(Option::is_some);
-        if !drops_entries && self.added.is_empty() {
-            return Ok(());
-        }
-        let entries = match own_object {
-            Some(array) => update.new_document.get_object_mut(array)?.as_array_mut()?,
-            None => {
-                let page = update.new_document.get_dictionary_mut(page)?;
-                if !page.has(b"Annots") {
-                    page.set("Annots", Vec::<Object>::new());
-                }
-                page.get_mut(b"Annots")?.as_array_mut()?
+        let mut changed = drops_entries || !self.added.is_empty();
+        let mut output = Vec::with_capacity(entries.len() + self.added.len());
+        if drops_entries {
+            let mut counts = HashMap::new();
+            for name in names.iter().flatten().filter(|nm| self.replacements.contains_key(*nm)) {
+                *counts.entry(name.as_str()).or_insert(0) += 1;
             }
-        };
-        if !drops_entries {
-            entries.extend(self.added.into_iter().flatten());
+            for (entry, name) in entries.into_iter().zip(&names) {
+                match name.as_deref() {
+                    None => output.push(entry),
+                    // Ambiguous names keep the prior remove-then-append behavior.
+                    Some(nm) if counts.get(nm) == Some(&1) => {
+                        if let Some(Some(slot)) = self.replacements.get(nm) {
+                            output.extend(self.added[*slot].take());
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+        } else {
+            output = entries;
+        }
+        output.extend(self.added.into_iter().flatten());
+        if let Some(stacking) = stacking {
+            changed |= stacking.restack(update, &mut output);
+        }
+        if !changed {
             return Ok(());
         }
 
-        let mut counts = HashMap::new();
-        for name in names.iter().flatten().filter(|nm| self.replacements.contains_key(*nm)) {
-            *counts.entry(name.as_str()).or_insert(0) += 1;
+        if restack_only {
+            update.opt_clone_object_to_new_document(page)?;
         }
-        let mut output = Vec::with_capacity(entries.len() + self.added.len());
-        for (entry, name) in std::mem::take(entries).into_iter().zip(&names) {
-            match name.as_deref() {
-                None => output.push(entry),
-                // Ambiguous names keep the prior remove-then-append behavior.
-                Some(nm) if counts.get(nm) == Some(&1) => {
-                    if let Some(Some(slot)) = self.replacements.get(nm) {
-                        output.extend(self.added[*slot].take());
-                    }
-                }
-                Some(_) => {}
+        match own_object {
+            Some(array) => {
+                update.opt_clone_object_to_new_document(array)?;
+                *update.new_document.get_object_mut(array)? = Object::Array(output);
+            }
+            None => update.new_document.get_dictionary_mut(page)?.set("Annots", output),
+        }
+        Ok(())
+    }
+}
+
+/// An object as the update stands: its new version if it has one.
+fn object(update: &IncrementalDocument, id: ObjectId) -> Result<&Object, Error> {
+    match update.new_document.get_object(id) {
+        Ok(object) => Ok(object),
+        Err(_) => Ok(update.get_prev_documents().get_object(id)?),
+    }
+}
+
+/// An `/Annots` entry's dictionary, and the document its references resolve in.
+fn entry_dict<'a>(update: &'a IncrementalDocument, entry: &'a Object) -> Option<(&'a Document, &'a Dictionary)> {
+    let previous = update.get_prev_documents();
+    match entry {
+        Object::Reference(id) => match update.new_document.get_dictionary(*id) {
+            Ok(dict) => Some((&update.new_document, dict)),
+            Err(_) => Some((previous, previous.get_dictionary(*id).ok()?)),
+        },
+        _ => Some((previous, entry.as_dict().ok()?)),
+    }
+}
+
+/// The layer a /KPDF dictionary puts its markup on, as `read` takes it.
+fn layer_of(doc: &Document, kpdf: &Dictionary) -> LayerId {
+    match read_text(doc, kpdf, b"LayerId").and_then(|nm| LayerId::from_nm(&nm)) {
+        Some(id) => id,
+        None => read_text(doc, kpdf, b"Layer").filter(|n| !n.is_empty()).map_or(LayerId::DEFAULT, |n| LayerId::from_name(&n)),
+    }
+}
+
+/// The file's layers as `read` gives them: its optional content, then any
+/// layer older files named only in text, in the order first met.
+fn file_layers(doc: &Document) -> LayerStack {
+    let mut stack = crate::layers::read(doc);
+    for page in doc.get_pages().values() {
+        let Some(annots) = doc.get_dictionary(*page).ok().and_then(|d| get(doc, d, b"Annots")).and_then(|a| a.as_array().ok()) else { continue };
+        for entry in annots {
+            let Some(kpdf) = resolve(doc, entry).and_then(|o| o.as_dict().ok()).and_then(|d| get(doc, d, b"KPDF")).and_then(|k| k.as_dict().ok()) else { continue };
+            if read_text(doc, kpdf, b"LayerId").and_then(|nm| LayerId::from_nm(&nm)).is_some() { continue; }
+            if let Some(named) = read_text(doc, kpdf, b"Layer").filter(|n| !n.is_empty()) {
+                stack.insert(Layer::new(LayerId::from_name(&named), named));
             }
         }
-        output.extend(self.added.into_iter().flatten());
-        *entries = output;
-        Ok(())
+    }
+    stack
+}
+
+/// How the window stacks Kinetic's own markups (`LayerStack::stacking`): by
+/// layer, then /KPDF /Z, then markup ID. Each annotation's place is read from
+/// what it holds, except that markups written now use their exact `z`, which
+/// the file keeps only as a 32-bit /Z.
+struct Stacking {
+    /// The layers being written, if they are; otherwise the file's, read once.
+    given: Option<LayerStack>,
+    file: OnceCell<LayerStack>,
+    written: HashMap<MarkupId, (LayerId, f64)>,
+    /// Whether `given` orders any two of the file's layers the other way.
+    reranked: bool,
+}
+
+impl Stacking {
+    fn new(doc: &Document, layers: Option<&LayerStack>, markups: &[&Markup]) -> Stacking {
+        let file = OnceCell::new();
+        let reranked = layers.is_some_and(|given| {
+            let file = file.get_or_init(|| file_layers(doc));
+            // Layers only one side has hold nothing the other stacks.
+            let shared = |a: &LayerStack, b: &LayerStack| -> Vec<LayerId> {
+                a.back_to_front().iter().copied().filter(|id| b.position(*id).is_some()).collect()
+            };
+            shared(given, file) != shared(file, given)
+        });
+        let written = markups.iter().filter(|m| m.extras.foreign_nm.is_none()).map(|m| (m.id, (m.layer, m.extras.z))).collect();
+        Stacking { given: layers.cloned(), file, written, reranked }
+    }
+
+    fn layers(&self, doc: &Document) -> &LayerStack {
+        self.given.as_ref().unwrap_or_else(|| self.file.get_or_init(|| file_layers(doc)))
+    }
+
+    /// Where an entry named `id` stacks, if it is one of Kinetic's markups.
+    fn key(&self, update: &IncrementalDocument, entry: &Object, id: MarkupId) -> Option<(usize, f64, MarkupId)> {
+        let (layer, z) = match self.written.get(&id) {
+            Some(&written) => written,
+            None => {
+                // Without /KPDF it is not read as a markup, so not shown as one.
+                let (doc, dict) = entry_dict(update, entry)?;
+                let kpdf = get(doc, dict, b"KPDF")?.as_dict().ok()?;
+                (layer_of(doc, kpdf), number(doc, kpdf, b"Z").unwrap_or(0.0))
+            }
+        };
+        Some((self.layers(update.get_prev_documents()).rank(layer), z, id))
+    }
+
+    /// Reorders Kinetic's own entries among the slots they hold; says whether
+    /// any moved. A markup ID the page names more than once stays put.
+    fn restack(&self, update: &IncrementalDocument, entries: &mut [Object]) -> bool {
+        let ids: Vec<Option<MarkupId>> = entries.iter().map(|e| annotation_name(update, e).and_then(|nm| MarkupId::from_nm(&nm))).collect();
+        let mut counts: HashMap<MarkupId, usize> = HashMap::new();
+        for id in ids.iter().flatten() {
+            *counts.entry(*id).or_insert(0) += 1;
+        }
+        let keys: Vec<_> = entries.iter().zip(&ids).map(|(entry, id)| {
+            id.filter(|id| counts[id] == 1).and_then(|id| self.key(update, entry, id))
+        }).collect();
+        let slots: Vec<usize> = (0..entries.len()).filter(|&i| keys[i].is_some()).collect();
+        let mut order = slots.clone();
+        order.sort_by(|&a, &b| {
+            let (a, b) = (keys[a].unwrap(), keys[b].unwrap());
+            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
+        });
+        if order == slots {
+            return false;
+        }
+        let moved: Vec<Object> = order.iter().map(|&i| entries[i].clone()).collect();
+        for (&slot, entry) in slots.iter().zip(moved) {
+            entries[slot] = entry;
+        }
+        true
     }
 }
 
