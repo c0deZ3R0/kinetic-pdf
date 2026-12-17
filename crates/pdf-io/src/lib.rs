@@ -17,6 +17,7 @@
 //! - `count`: versioned private count marker metadata
 //! - `curve`: exact private curves and their sampled polygon, polyline, or ink fallback
 //! - `values`: numbers, text, dates and kept values
+//! - `zorder`: a markup's exact stacking rank in /KPDF, and older files' real /Z
 //!
 //! PATH: crates/pdf-io/src/lib.rs
 //! CONSUMED BY: Kinetic PDF's engine and PDF persistence tests
@@ -28,6 +29,7 @@ pub mod markdown;
 pub mod read;
 pub mod values;
 pub mod write;
+pub mod zorder;
 mod count;
 mod curve;
 mod text;

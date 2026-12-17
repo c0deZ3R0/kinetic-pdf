@@ -14,7 +14,7 @@ use kinetic_pdf::{
     app::App,
     control::{self, Data, OperationStatus, Response},
 };
-use markup_model::{ClipArt, Geometry, Hit, Markup, MarkupKind, MarkupStore, Pt, ScaleStore};
+use markup_model::{ClipArt, Geometry, Hit, Markup, MarkupKind, MarkupStore, Pt, ScaleStore, ZOrder};
 use serde_json::{json, Value};
 use std::{
     io::Cursor,
@@ -26,7 +26,7 @@ const OVERLAP: [f64; 2] = [213., 210.];
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 
-fn clip(colour: &str, x: f64, z: f64) -> Markup {
+fn clip(colour: &str, x: f64, z: i64) -> Markup {
     let source = common::build_pdf_with_first_page_content(&[0], &[None], &[], &format!("{colour} rg 0 0 20 20 re f\n"));
     let source = Document::load_mem(&source).unwrap();
     let art = gpu_lines::clip_page(&source, 1, gpu_lines::Matrix::IDENTITY, [20., 20.], &Default::default()).unwrap();
@@ -35,7 +35,7 @@ fn clip(colour: &str, x: f64, z: f64) -> Markup {
     let mut clip = Markup::new(0, MarkupKind::Clip, Geometry::Polygon { pts: corners, holes: vec![] });
     clip.meta.author = "Original".into();
     clip.extras.clip = Some(art);
-    clip.extras.z = z;
+    clip.extras.z = ZOrder(z);
     clip
 }
 
@@ -168,7 +168,7 @@ fn author_edit_preserves_the_back_clips_annotation_slot() {
         std::env::set_var(key, "0");
     }
     kinetic_pdf::worker::bind().unwrap();
-    let (back, front) = (clip("1 0 0", 200., 1.), clip("0 0 1", 208., 2.));
+    let (back, front) = (clip("1 0 0", 200., 1024), clip("0 0 1", 208., 2048));
     let (back_id, front_id) = (back.id.to_nm(), front.id.to_nm());
     let bytes = fixture(&back, &front);
     let original = Document::load_mem(&bytes).unwrap();

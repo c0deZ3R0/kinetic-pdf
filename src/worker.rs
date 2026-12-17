@@ -1402,9 +1402,9 @@ fn refreshed_numbering_keeps_frames_stacking_and_foreign_slots() {
     let mut frame = Markup::new(0, MarkupKind::Text, Geometry::Polygon { pts, holes: vec![] });
     frame.extras.text = Some(TextBox::markdown("{{Project}} {{page}}/{{pages}}"));
     automation::bind(&mut frame, &[("Project".into(), "Rail".into())].into()).unwrap();
-    frame.extras.z = 0.;
+    frame.extras.z = markup_model::ZOrder(0);
     let mut line = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(20., 20.), b: Pt::new(380., 140.) });
-    line.extras.z = 1.;
+    line.extras.z = markup_model::ZOrder(1);
     let changes = pdf_io::write::Changes { markups: &[&frame, &line], ..Default::default() };
     let bytes = pdf_io::append(pdf_content::fixtures::blank_page_pdf(400, 600), &ScaleStore::default(), &changes, 1).unwrap();
     // Someone else's note between the frame (behind) and the line (in front).

@@ -886,6 +886,41 @@ fn edits_change_columns_depth_slope_layer_and_preset_as_one_step() {
 }
 
 #[test]
+fn a_layer_move_that_needs_room_renumbers_only_that_page_in_the_same_undo_step() {
+    use markup_model::{MarkupId, ZOrder};
+    let mut app = setup();
+    let ids = place(&mut app, vec![item("measure.length", 1, points(&[[60.0, 60.0], [160.0, 60.0]])), item("measure.length", 1, points(&[[60.0, 80.0], [160.0, 80.0]]))]);
+    let ids: Vec<MarkupId> = ids.iter().map(|id| MarkupId::from_nm(id).unwrap()).collect();
+    let line = |page| Markup::new(page, Kind::Length, Geometry::Line { a: Pt::new(10.0, 10.0), b: Pt::new(90.0, 10.0) });
+    let (full, elsewhere, walls) = {
+        let doc = app.doc.as_mut().unwrap();
+        let mut layers = doc.session.layers().clone();
+        let walls = layers.named_path("Walls");
+        doc.session.apply(Command::SetLayers(layers));
+        // Walls already holds markups at the very front of the range, on
+        // this page and another.
+        let (mut full, mut elsewhere) = (line(0), line(1));
+        for m in [&mut full, &mut elsewhere] {
+            m.layer = walls;
+            m.extras.z = ZOrder(i64::MAX);
+            doc.session.apply(Command::ChangeMeasure(Box::new(m.clone())));
+        }
+        (full.id, elsewhere.id, walls)
+    };
+    let z = |app: &App, id| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().extras.z;
+    let items = ids.iter().map(|id| Edit { layer: Some("Walls".into()), ..edit(&id.to_nm()) }).collect();
+    run(&mut app, Request::Edit { items, validate_only: false }).unwrap();
+    let session = &app.doc.as_ref().unwrap().session;
+    let order: Vec<MarkupId> = session.measures().stacked(0, session.layers()).into_iter().filter(|m| m.layer == walls).map(|m| m.id).collect();
+    assert_eq!(order, [full, ids[0], ids[1]], "in front, in their order");
+    assert!(z(&app, full) < ZOrder(i64::MAX), "renumbered to make room");
+    assert_eq!(z(&app, elsewhere), ZOrder(i64::MAX), "another page is left alone");
+    undo(&mut app);
+    assert_eq!(z(&app, full), ZOrder(i64::MAX), "one undo puts the renumbered one back too");
+    assert!(ids.iter().all(|&id| app.doc.as_ref().unwrap().session.measures().get(id).unwrap().layer != walls));
+}
+
+#[test]
 fn edits_are_checked_first_and_refuse_mismatched_presets_and_locked_layers() {
     let mut app = setup();
     let ids = place(&mut app, vec![item("measure.length", 1, points(&[[60.0, 60.0], [160.0, 60.0]]))]);

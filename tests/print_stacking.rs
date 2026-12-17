@@ -16,10 +16,17 @@ mod common;
 
 use kinetic_pdf::session::{Command, Session};
 use kinetic_pdf::{annots, layering, worker};
-use markup_model::{Geometry, HAlign, LayerId, Markup, MarkupId, MarkupKind, Pt, RunFormat, ScaleStore, TextBox};
+use markup_model::{Geometry, HAlign, LayerId, Markup, MarkupId, MarkupKind, Pt, RunFormat, ScaleStore, TextBox, ZOrder};
 use pdf_content::lopdf::{decode_text_string, dictionary, Document, Object};
 
 const AUTHOR: &str = "tester";
+/// The model's spacing between neighbouring ranks.
+const STRIDE: i64 = 1024;
+
+/// The rank `z` strides up the stack.
+fn rank(z: f64) -> ZOrder {
+    ZOrder((z * STRIDE as f64) as i64)
+}
 /// Output pixels per PDF point.
 const SCALE: f32 = 2.0;
 const PAGE_HEIGHT: f64 = 792.0;
@@ -56,7 +63,7 @@ fn fill(corners: [f64; 4], colour: [f32; 3], z: f64) -> Markup {
     m.style.fill_opacity = 1.0;
     m.style.stroke = EDGE;
     m.style.width = 1.0;
-    m.extras.z = z;
+    m.extras.z = rank(z);
     m
 }
 
@@ -65,7 +72,7 @@ fn text(corners: [f64; 4], words: &str, z: f64) -> Markup {
     m.extras.text = Some(TextBox::plain(words, &RunFormat::default(), HAlign::Left));
     // No border, so only the words differ from what's behind the box.
     m.style.width = 0.0;
-    m.extras.z = z;
+    m.extras.z = rank(z);
     m
 }
 
@@ -73,7 +80,7 @@ fn line(y: f64, colour: [f32; 3], z: f64) -> Markup {
     let mut m = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(315.0, y), b: Pt::new(365.0, y) });
     m.style.stroke = colour;
     m.style.width = 3.0;
-    m.extras.z = z;
+    m.extras.z = rank(z);
     m
 }
 
@@ -100,7 +107,7 @@ impl Legend {
     /// The IDs by `z`, back first: the window's order when all are on one layer.
     fn by_z(&self) -> Vec<MarkupId> {
         let mut sorted: Vec<&Markup> = self.markups.iter().collect();
-        sorted.sort_by(|a, b| a.extras.z.total_cmp(&b.extras.z));
+        sorted.sort_by(|a, b| a.extras.z.cmp(&b.extras.z));
         sorted.iter().map(|m| m.id).collect()
     }
 
@@ -284,6 +291,37 @@ fn assert_prints_like_window(bytes: &[u8], session: &Session, foreign_at: usize,
 }
 
 #[test]
+fn repeated_moves_survive_incremental_saves_and_reopens() {
+    let mut session = Session::default();
+    let mut file = source();
+    let mut expected = Vec::new();
+    for y in [200., 220., 240., 260.] {
+        let m = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(10., y), b: Pt::new(90., y) });
+        expected.push(m.id);
+        session.apply(Command::AddMeasure(Box::new(m)));
+    }
+    // Repeatedly halve the same gap above a non-zero rank. Cross several
+    // rebalances, also saving when the gap is down to one integer.
+    for step in 1..=60 {
+        let command = layering::restack(&session, &[expected[3]], markup_model::Restack::Backward).unwrap();
+        session.apply(command);
+        expected.swap(2, 3);
+        assert_eq!(window_order(&session), expected);
+        if step % 5 == 0 {
+            file = save(&mut session, &file);
+            assert_eq!(annotations(&Document::load_mem(&file).unwrap()), (expected.clone(), vec![0]));
+            let before: Vec<_> = expected.iter().map(|id| session.measures().get(*id).unwrap().extras.z).collect();
+            session = reopen(&file);
+            assert!(!session.is_dirty());
+            assert_eq!(window_order(&session), expected);
+            for (id, rank) in expected.iter().zip(before) {
+                assert_eq!(session.measures().get(*id).unwrap().extras.z, rank);
+            }
+        }
+    }
+}
+
+#[test]
 fn an_unsaved_legend_prints_in_the_windows_order() {
     let file = source();
     let legend = Legend::new();
@@ -382,11 +420,11 @@ fn layer_rank_outranks_z_in_print_as_in_the_window() {
     for (id, z) in front.iter().zip([3.0, 0.0, 5.0, 1.0, 4.0, 2.0]) {
         legend.set(*id, |m| {
             m.layer = labels;
-            m.extras.z = z;
+            m.extras.z = rank(z);
         });
     }
-    legend.set(legend.panel, |m| m.extras.z = 10.0);
-    legend.set(legend.band, |m| m.extras.z = 11.0);
+    legend.set(legend.panel, |m| m.extras.z = rank(10.0));
+    legend.set(legend.band, |m| m.extras.z = rank(11.0));
     legend.add_to(&mut session);
     let order = window_order(&session);
     assert_eq!(order[..2], [legend.panel, legend.band], "the window draws the back layer first, whatever the z");

@@ -6,7 +6,8 @@
 //! move items, scale/rotate/crop editable clips, replace points, change cutouts or add count marks, checked with
 //! the same rules as placement (`place::check_shape`). Highlights and drawings
 //! held the older way go through `older`. Every item in a batch is checked before
-//! any is applied; the batch is one undo step.
+//! any is applied; the batch is one undo step, including markups renumbered to
+//! make room on a destination layer (`layering::layer_moves`).
 //!
 //! PATH: src/app/control/markups/edit.rs
 //! CONSUMED BY: the markups area (edit, reshape, copy_properties)
@@ -233,33 +234,39 @@ impl App {
     }
 
     /// The edits as Session changes, each moved item put in front on its new
-    /// layer as moving it in the Layers panel does.
+    /// layer as moving it in the Layers panel does, with any markups there
+    /// renumbered to make room in the same batch.
     fn with_layer_moves(&self, edited: Vec<(Markup, Option<LayerId>)>) -> Vec<Command> {
         let session = &self.doc.as_ref().unwrap().session;
-        let mut placed = std::collections::HashMap::new();
+        let mut placed = std::collections::BTreeMap::new();
         let mut destinations: Vec<LayerId> = edited.iter().filter_map(|(_, layer)| *layer).collect();
         destinations.sort_unstable();
         destinations.dedup();
         for to in destinations {
-            let moving: Vec<_> = edited.iter().filter(|(_, layer)| *layer == Some(to)).map(|(m, _)| m.id).collect();
-            if let Some(Command::Batch(moves)) = crate::layering::move_to_layer(session, &moving, to) {
-                for command in moves {
-                    if let Command::ChangeMeasure(moved) = command {
-                        placed.insert(moved.id, (moved.layer, moved.extras.z));
-                    }
+            let moving: Vec<_> = edited.iter().filter(|(m, layer)| *layer == Some(to) && session.measures().get(m.id).is_some_and(|now| now.layer != to)).map(|(m, _)| m.id).collect();
+            for moved in crate::layering::layer_moves(session, &moving, to) {
+                // A simultaneous move out of this layer takes precedence
+                // over renumbering the old destination's occupants.
+                if session.measures().get(moved.id).is_some_and(|m| m.layer == to) {
+                    placed.entry(moved.id).or_insert(moved);
+                } else {
+                    placed.insert(moved.id, moved);
                 }
             }
         }
-        edited
+        let mut commands: Vec<Command> = edited
             .into_iter()
             .map(|(mut m, _)| {
-                if let Some(&(layer, z)) = placed.get(&m.id) {
-                    m.layer = layer;
-                    m.extras.z = z;
+                if let Some(moved) = placed.remove(&m.id) {
+                    m.layer = moved.layer;
+                    m.extras.z = moved.extras.z;
                 }
                 Command::ChangeMeasure(Box::new(m))
             })
-            .collect()
+            .collect();
+        // Markups already on a destination, renumbered to make room.
+        commands.extend(placed.into_values().map(|m| Command::ChangeMeasure(Box::new(m))));
+        commands
     }
 
     pub(super) fn reshape_markups(&mut self, items: Vec<Reshape>, validate_only: bool) -> Result<Reply, Error> {

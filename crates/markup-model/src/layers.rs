@@ -4,9 +4,10 @@
 //! which then works as a folder for it. Among the layers with one parent the
 //! order is back to front, and a layer is drawn under the layers inside it.
 //! Inside a layer, each markup has a `z` -- its place among the others there,
-//! larger in front -- kept as a real number so moving one markup in front of
-//! another changes that one markup only. A markup's place on the page is its
-//! layer's place in the tree, then its `z`.
+//! larger in front -- a sparse integer (`ZOrder`), so moving one markup in
+//! front of another usually changes that one markup only; when a gap runs out
+//! the page's run of that layer is renumbered in the same edit (`zorder::plan`).
+//! A markup's place on the page is its layer's place in the tree, then its `z`.
 //!
 //! Hiding or locking a layer hides or locks everything inside it as well; the
 //! layers inside keep their own settings, so showing the folder again brings
@@ -15,6 +16,9 @@
 //! A layer is known by a `LayerId` that never changes, so renaming one, or
 //! two layers coming to share a name, touches no markup. The default layer,
 //! `LayerId::DEFAULT`, is always there, at the top level.
+//!
+//! PATH: crates/markup-model/src/layers.rs
+//! CONSUMED BY: markup store, app layering commands and PDF persistence
 
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::id::{LayerId, MarkupId};
 use crate::markup::Markup;
+use crate::zorder::{plan, Slot, ZOrder};
 
 /// What the default layer is called until it's renamed.
 pub const DEFAULT_NAME: &str = "Default";
@@ -426,7 +431,7 @@ impl LayerStack {
 
     /// Which of two markups is further back: `Less` if `a` is.
     pub fn stacking(&self, a: &Markup, b: &Markup) -> std::cmp::Ordering {
-        self.rank(a.layer).cmp(&self.rank(b.layer)).then(a.extras.z.total_cmp(&b.extras.z)).then(a.id.cmp(&b.id))
+        self.rank(a.layer).cmp(&self.rank(b.layer)).then(a.extras.z.cmp(&b.extras.z)).then(a.id.cmp(&b.id))
     }
 
     /// Whether `m` is drawn.
@@ -451,34 +456,62 @@ pub enum Restack {
     Backward,
 }
 
-/// The `z` to give `id` to restack it among `layer_mates` -- the markups of
-/// its layer, whatever the caller stacks within -- or `None` if it's already
-/// there or isn't among them. Only the one markup changes: the new `z` lies
-/// beyond or between its neighbours'.
-pub fn restacked(layer_mates: &[&Markup], id: MarkupId, how: Restack) -> Option<f64> {
-    let mut order: Vec<&Markup> = layer_mates.to_vec();
-    order.sort_by(|a, b| a.extras.z.total_cmp(&b.extras.z).then(a.id.cmp(&b.id)));
-    let at = order.iter().position(|m| m.id == id)?;
-    let z = |i: usize| order[i].extras.z;
-    let new = match how {
-        Restack::ToFront if at + 1 < order.len() => z(order.len() - 1) + 1.0,
-        Restack::ToBack if at > 0 => z(0) - 1.0,
-        Restack::Forward if at + 1 < order.len() => match order.get(at + 2) {
-            Some(after) => (z(at + 1) + after.extras.z) / 2.0,
-            None => z(at + 1) + 1.0,
-        },
-        Restack::Backward if at > 0 => match at.checked_sub(2) {
-            Some(before) => (z(at - 1) + z(before)) / 2.0,
-            None => z(at - 1) - 1.0,
-        },
-        _ => return None,
-    };
-    Some(new)
+/// `mates` back to front within their layer: by `z`, then ID.
+fn by_place<'a>(mates: &[&'a Markup]) -> Vec<&'a Markup> {
+    let mut order = mates.to_vec();
+    order.sort_by(|a, b| a.extras.z.cmp(&b.extras.z).then(a.id.cmp(&b.id)));
+    order
 }
 
-/// The `z` for a markup drawn now: in front of everything in `layer_mates`.
-pub fn next_z(layer_mates: &[&Markup]) -> f64 {
-    layer_mates.iter().map(|m| m.extras.z).fold(-1.0, f64::max) + 1.0
+/// The places that put `new` -- `(id, its place now)`, back first -- in front
+/// of `mates`, the other markups of one layer on one page, as changes
+/// `(id, place)`. Usually only the new ones change; if there is no room, the
+/// run is renumbered, leaving `pinned` mates where they are. `None` if even
+/// that can't fit.
+pub fn placed_in_front(mates: &[&Markup], new: &[(MarkupId, ZOrder)], pinned: impl Fn(&Markup) -> bool) -> Option<Vec<(MarkupId, ZOrder)>> {
+    let mut order: Vec<Slot> = by_place(mates).into_iter().map(|m| Slot { id: m.id, z: m.extras.z, moving: false, pinned: pinned(m) }).collect();
+    order.extend(new.iter().map(|&(id, z)| Slot::moving(id, z)));
+    plan(&order)
+}
+
+/// The place for a markup drawn now in front of `mates`, when it fits
+/// without moving them: `STRIDE` past the front one, or zero.
+pub fn next_z(mates: &[&Markup]) -> Option<ZOrder> {
+    mates.iter().map(|m| m.extras.z).max().map_or(Some(ZOrder::ZERO), ZOrder::next)
+}
+
+/// The changes `(id, place)` that move `picked` among `mates` -- one layer on
+/// one page, the picked included -- as `how` says. Several picked together
+/// keep their order among themselves and none passes another. `None` if
+/// nothing would move, or there's no room even renumbering around `pinned`.
+pub fn restacked(mates: &[&Markup], picked: &[MarkupId], how: Restack, pinned: impl Fn(&Markup) -> bool) -> Option<Vec<(MarkupId, ZOrder)>> {
+    let before = by_place(mates);
+    let is_picked = |m: &&Markup| picked.contains(&m.id);
+    let mut after = before.clone();
+    match how {
+        Restack::ToFront => after.sort_by_key(|m| is_picked(m)),
+        Restack::ToBack => after.sort_by_key(|m| !is_picked(m)),
+        // Front first, so a picked run moves on as one.
+        Restack::Forward => {
+            for i in (0..after.len().saturating_sub(1)).rev() {
+                if is_picked(&after[i]) && !is_picked(&after[i + 1]) {
+                    after.swap(i, i + 1);
+                }
+            }
+        }
+        Restack::Backward => {
+            for i in 1..after.len() {
+                if is_picked(&after[i]) && !is_picked(&after[i - 1]) {
+                    after.swap(i, i - 1);
+                }
+            }
+        }
+    }
+    if after.iter().map(|m| m.id).eq(before.iter().map(|m| m.id)) {
+        return None;
+    }
+    let order: Vec<Slot> = after.iter().map(|m| Slot { id: m.id, z: m.extras.z, moving: is_picked(m), pinned: pinned(m) }).collect();
+    plan(&order)
 }
 
 #[cfg(test)]
@@ -487,10 +520,10 @@ mod tests {
     use crate::geom::Pt;
     use crate::markup::{Geometry, MarkupKind};
 
-    fn on(layer: LayerId, z: f64) -> Markup {
+    fn on(layer: LayerId, z: i64) -> Markup {
         let mut m = Markup::new(0, MarkupKind::Length, Geometry::Line { a: Pt::new(0.0, 0.0), b: Pt::new(1.0, 0.0) });
         m.layer = layer;
-        m.extras.z = z;
+        m.extras.z = ZOrder(z);
         m
     }
 
@@ -542,7 +575,7 @@ mod tests {
         let mut stack = LayerStack::default();
         let (walls, notes) = (stack.add("Walls"), stack.add("Notes"));
         let inside = stack.add_in(Some(walls), "Doors");
-        let (a, b, c, d, e) = (on(notes, 0.0), on(walls, 5.0), on(walls, 1.0), on(LayerId::DEFAULT, 9.0), on(inside, 0.0));
+        let (a, b, c, d, e) = (on(notes, 0), on(walls, 5), on(walls, 1), on(LayerId::DEFAULT, 9), on(inside, 0));
         let expected = [d.id, c.id, b.id, e.id, a.id];
         let mut all = vec![&a, &b, &c, &d, &e];
         stack.sort_back_to_front(&mut all);
@@ -561,12 +594,12 @@ mod tests {
         assert!(!stack.is_visible(inside), "what was hidden inside is still hidden");
         stack.set_visible(inside, true);
         stack.set_locked(folder, true);
-        let m = on(inside, 0.0);
+        let m = on(inside, 0);
         assert!(stack.shows(&m) && !stack.is_editable(&m), "locked by the folder");
         stack.set_locked(folder, false);
         stack.set_visible(folder, false);
         assert!(!stack.shows(&m) && !stack.is_editable(&m));
-        assert!(stack.shows(&on(LayerId::new(), 0.0)), "an unlisted layer is never lost");
+        assert!(stack.shows(&on(LayerId::new(), 0)), "an unlisted layer is never lost");
     }
 
     #[test]
@@ -609,18 +642,61 @@ mod tests {
         assert_eq!(stack.back_to_front().len(), 4, "every layer is still there, once");
     }
 
+    fn moved(mates: &[&Markup], changes: Option<Vec<(MarkupId, ZOrder)>>) -> Vec<MarkupId> {
+        let changes = changes.expect("a move");
+        let mut after: Vec<Markup> = mates.iter().map(|m| (*m).clone()).collect();
+        for m in &mut after {
+            if let Some(&(_, z)) = changes.iter().find(|c| c.0 == m.id) {
+                m.extras.z = z;
+            }
+        }
+        let refs: Vec<&Markup> = after.iter().collect();
+        by_place(&refs).into_iter().map(|m| m.id).collect()
+    }
+
     #[test]
-    fn restacking_touches_one_markup() {
-        let (a, b, c) = (on(LayerId::DEFAULT, 0.0), on(LayerId::DEFAULT, 1.0), on(LayerId::DEFAULT, 2.0));
+    fn restacking_touches_one_markup_while_there_is_room() {
+        let s = ZOrder::STRIDE;
+        let (a, b, c) = (on(LayerId::DEFAULT, 0), on(LayerId::DEFAULT, s), on(LayerId::DEFAULT, 2 * s));
         let mates = [&a, &b, &c];
-        assert_eq!(restacked(&mates, a.id, Restack::ToFront), Some(3.0));
-        assert_eq!(restacked(&mates, c.id, Restack::ToFront), None, "already there");
-        assert_eq!(restacked(&mates, c.id, Restack::ToBack), Some(-1.0));
-        assert_eq!(restacked(&mates, a.id, Restack::Forward), Some(1.5), "between b and c");
-        assert_eq!(restacked(&mates, b.id, Restack::Forward), Some(3.0));
-        assert_eq!(restacked(&mates, c.id, Restack::Backward), Some(0.5));
-        assert_eq!(restacked(&mates, b.id, Restack::Backward), Some(-1.0));
-        assert_eq!(next_z(&mates), 3.0);
-        assert_eq!(next_z(&[]), 0.0);
+        let none = |_: &Markup| false;
+        assert_eq!(restacked(&mates, &[a.id], Restack::ToFront, none), Some(vec![(a.id, ZOrder(3 * s))]));
+        assert_eq!(restacked(&mates, &[c.id], Restack::ToFront, none), None, "already there");
+        assert_eq!(restacked(&mates, &[c.id], Restack::ToBack, none), Some(vec![(c.id, ZOrder(-s))]));
+        assert_eq!(restacked(&mates, &[a.id], Restack::Forward, none), Some(vec![(a.id, ZOrder(s + s / 2))]), "between b and c");
+        assert_eq!(restacked(&mates, &[b.id], Restack::Forward, none), Some(vec![(b.id, ZOrder(3 * s))]));
+        assert_eq!(restacked(&mates, &[c.id], Restack::Backward, none), Some(vec![(c.id, ZOrder(s / 2))]));
+        assert_eq!(restacked(&mates, &[b.id], Restack::Backward, none), Some(vec![(b.id, ZOrder(-s))]));
+        assert_eq!(next_z(&mates), Some(ZOrder(3 * s)));
+        assert_eq!(next_z(&[]), Some(ZOrder::ZERO));
+        assert_eq!(next_z(&[&on(LayerId::DEFAULT, i64::MAX)]), None, "no room past the end");
+    }
+
+    #[test]
+    fn several_picked_move_together_without_passing_each_other() {
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| on(LayerId::DEFAULT, i * ZOrder::STRIDE));
+        let mates = [&a, &b, &c, &d];
+        let none = |_: &Markup| false;
+        assert_eq!(moved(&mates, restacked(&mates, &[a.id, b.id], Restack::Forward, none)), [c.id, a.id, b.id, d.id]);
+        assert_eq!(restacked(&mates, &[c.id, d.id], Restack::Forward, none), None, "the front one can't move, so the one behind stays behind it");
+        assert_eq!(moved(&mates, restacked(&mates, &[b.id, d.id], Restack::ToBack, none)), [b.id, d.id, a.id, c.id]);
+    }
+
+    #[test]
+    fn no_gap_left_renumbers_the_layer_on_that_page_in_one_change() {
+        let (a, b, c) = (on(LayerId::DEFAULT, 10), on(LayerId::DEFAULT, 11), on(LayerId::DEFAULT, 12));
+        let mates = [&a, &b, &c];
+        let changes = restacked(&mates, &[c.id], Restack::Backward, |_: &Markup| false).unwrap();
+        assert!(changes.len() > 1, "renumbered: {changes:?}");
+        assert_eq!(moved(&mates, Some(changes)), [a.id, c.id, b.id]);
+        // A pinned one keeps its place; the rest fit around it.
+        let changes = restacked(&mates, &[c.id], Restack::Backward, |m: &Markup| m.id == a.id).unwrap();
+        assert!(changes.iter().all(|(id, _)| *id != a.id));
+        assert_eq!(moved(&mates, Some(changes)), [a.id, c.id, b.id]);
+        // New ones in front of a layer at the end of the range.
+        let full = on(LayerId::DEFAULT, i64::MAX);
+        let fresh = MarkupId::new();
+        let changes = placed_in_front(&[&full], &[(fresh, ZOrder::ZERO)], |_: &Markup| false).unwrap();
+        assert_eq!(changes, [(full.id, ZOrder(0)), (fresh, ZOrder(ZOrder::STRIDE))]);
     }
 }

@@ -64,7 +64,7 @@ fn line_cuts_are_ordered_and_repeat_visits_collapse() {
         m.layer = LayerId::new();
         m.scale_ref = ScaleRef::Override(ScaleId::new());
         m.extras.group = Some("takeoff".into());
-        m.extras.z = 2.0;
+        m.extras.z = crate::ZOrder(2);
         m.extras.foreign_nm = Some("original".into());
         m.extras.missing_pdf_name = true;
         m.extras.changed_externally = true;

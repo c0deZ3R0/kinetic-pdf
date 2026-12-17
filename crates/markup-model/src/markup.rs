@@ -889,9 +889,9 @@ pub struct Extras {
     /// Legacy group metadata (/KPDF /Group); not a structural identity.
     pub group: Option<String>,
     /// Its place among the markups of its layer, larger in front. See
-    /// `layers`.
+    /// `layers` and `zorder`; a real from older presets reads scaled.
     #[serde(default)]
-    pub z: f64,
+    pub z: crate::zorder::ZOrder,
     /// The /NM a markup from another program came with, written back
     /// unchanged.
     pub foreign_nm: Option<String>,

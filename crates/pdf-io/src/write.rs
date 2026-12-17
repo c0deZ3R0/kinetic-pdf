@@ -1,10 +1,11 @@
 //! Append markups, viewports, scales and layers as a PDF incremental update.
 //! Original bytes stay untouched; replacement clips and measurements keep their annotation slots.
 //! `append_stacked` keeps every replacement's slot and orders Kinetic's own annotations on
-//! each page it changes back to front as the window stacks them (layer, /Z, ID), within the
+//! each page it changes back to front as the window stacks them (layer, rank, ID), within the
 //! slots they already hold; other annotations, and /NM values repeated on a page, stay put.
 //! Curves publish sampled /Vertices or /InkList and a cubic appearance;
-//! /KPDF retains exact anchors, controls, gradients, count marker style and group metadata.
+//! /KPDF retains exact anchors, controls, gradients, count marker style, group metadata and
+//! the exact stacking rank (/ZOrder beside a legacy /Z; see `zorder`).
 //! Clip appearances show only the crop but carry the full source for reopening.
 //!
 //! PATH: crates/pdf-io/src/write.rs
@@ -24,7 +25,7 @@ pub use pdf_content::objects::copy_object;
 use crate::appearance::{appearance_for_save, form_dict};
 use crate::{count, curve};
 use crate::measure::measure_dict;
-use crate::values::{get, name, number, pdf_date, points, read_text, real, reals, resolve, text};
+use crate::values::{get, name, pdf_date, points, read_text, real, reals, resolve, text};
 use crate::Error;
 
 /// Matching colour and luminosity shadings in a unit square. A stitching function
@@ -255,7 +256,7 @@ fn write(bytes: Vec<u8>, scales: &ScaleStore, changes: &Changes, now_ms: i64, re
         }
         changes.added.push(Some(update.new_document.add_object(annot).into()));
     }
-    let stacking = restack.then(|| Stacking::new(update.get_prev_documents(), layers, markups));
+    let stacking = restack.then(|| Stacking::new(update.get_prev_documents(), layers));
     if stacking.as_ref().is_some_and(|s| s.reranked) {
         // A layer moved: any page's own annotations may now stack differently.
         for &page in pages.values() {
@@ -530,12 +531,10 @@ fn clip_dictionary(m: &Markup, page: ObjectId, now_ms: i64, corners: &[markup_mo
             kpdf.set(key, text(v));
         }
     }
-    if m.extras.z != 0.0 {
-        kpdf.set("Z", real(m.extras.z));
-    }
+    crate::zorder::write(&mut kpdf, &m.extras.z);
     kpdf.set("GeomHash", text(&geom_hash_hex(&m.geometry, None)));
     for (key, value) in &m.extras.raw_kpdf {
-        if !kpdf.has(key) {
+        if !kpdf.has(key) && !crate::zorder::owns(key) {
             kpdf.set(key.clone(), crate::values::from_raw(value));
         }
     }
@@ -673,12 +672,10 @@ pub(crate) fn kpdf(
         k.set("Custom", custom);
     }
     // Only where it isn't the 0 a markup has without one.
-    if m.extras.z != 0.0 {
-        k.set("Z", real(m.extras.z));
-    }
+    crate::zorder::write(&mut k, &m.extras.z);
     k.set("GeomHash", text(&geom_hash_hex(&m.geometry, scale)));
     for (key, value) in &m.extras.raw_kpdf {
-        if !k.has(key) && !curve::KEYS.contains(&key.as_slice()) {
+        if !k.has(key) && !curve::KEYS.contains(&key.as_slice()) && !crate::zorder::owns(key) {
             k.set(key.clone(), crate::values::from_raw(value));
         }
     }
@@ -812,20 +809,19 @@ fn file_layers(doc: &Document) -> LayerStack {
 }
 
 /// How the window stacks Kinetic's own markups (`LayerStack::stacking`): by
-/// layer, then /KPDF /Z, then markup ID. Each annotation's place is read from
-/// what it holds, except that markups written now use their exact `z`, which
-/// the file keeps only as a 32-bit /Z.
+/// layer, then rank, then markup ID. Each annotation's rank is read from its
+/// /KPDF exactly as `read` takes it (`zorder::read`, so an older file's /Z
+/// orders the same way), including for newly written annotations.
 struct Stacking {
     /// The layers being written, if they are; otherwise the file's, read once.
     given: Option<LayerStack>,
     file: OnceCell<LayerStack>,
-    written: HashMap<MarkupId, (LayerId, f64)>,
     /// Whether `given` orders any two of the file's layers the other way.
     reranked: bool,
 }
 
 impl Stacking {
-    fn new(doc: &Document, layers: Option<&LayerStack>, markups: &[&Markup]) -> Stacking {
+    fn new(doc: &Document, layers: Option<&LayerStack>) -> Stacking {
         let file = OnceCell::new();
         let reranked = layers.is_some_and(|given| {
             let file = file.get_or_init(|| file_layers(doc));
@@ -835,8 +831,7 @@ impl Stacking {
             };
             shared(given, file) != shared(file, given)
         });
-        let written = markups.iter().filter(|m| m.extras.foreign_nm.is_none()).map(|m| (m.id, (m.layer, m.extras.z))).collect();
-        Stacking { given: layers.cloned(), file, written, reranked }
+        Stacking { given: layers.cloned(), file, reranked }
     }
 
     fn layers(&self, doc: &Document) -> &LayerStack {
@@ -844,17 +839,11 @@ impl Stacking {
     }
 
     /// Where an entry named `id` stacks, if it is one of Kinetic's markups.
-    fn key(&self, update: &IncrementalDocument, entry: &Object, id: MarkupId) -> Option<(usize, f64, MarkupId)> {
-        let (layer, z) = match self.written.get(&id) {
-            Some(&written) => written,
-            None => {
-                // Without /KPDF it is not read as a markup, so not shown as one.
-                let (doc, dict) = entry_dict(update, entry)?;
-                let kpdf = get(doc, dict, b"KPDF")?.as_dict().ok()?;
-                (layer_of(doc, kpdf), number(doc, kpdf, b"Z").unwrap_or(0.0))
-            }
-        };
-        Some((self.layers(update.get_prev_documents()).rank(layer), z, id))
+    fn key(&self, update: &IncrementalDocument, entry: &Object, id: MarkupId) -> Option<(usize, markup_model::ZOrder, MarkupId)> {
+        let (doc, dict) = entry_dict(update, entry)?;
+        let kpdf = get(doc, dict, b"KPDF")?.as_dict().ok()?;
+        let rank = self.layers(update.get_prev_documents()).rank(layer_of(doc, kpdf));
+        Some((rank, crate::zorder::read(doc, kpdf), id))
     }
 
     /// Reorders Kinetic's own entries among the slots they hold; says whether
@@ -870,10 +859,7 @@ impl Stacking {
         }).collect();
         let slots: Vec<usize> = (0..entries.len()).filter(|&i| keys[i].is_some()).collect();
         let mut order = slots.clone();
-        order.sort_by(|&a, &b| {
-            let (a, b) = (keys[a].unwrap(), keys[b].unwrap());
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)).then(a.2.cmp(&b.2))
-        });
+        order.sort_by_key(|&i| keys[i]);
         if order == slots {
             return false;
         }

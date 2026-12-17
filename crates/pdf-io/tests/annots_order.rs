@@ -5,14 +5,18 @@
 //! PATH: crates/pdf-io/tests/annots_order.rs
 //! CONSUMED BY: cargo test -p pdf-io --test annots_order
 
-use markup_model::{Geometry, LayerId, LayerStack, Markup, MarkupKind, MarkupStore, Place, Pt, ScaleStore};
+use markup_model::{Geometry, LayerId, LayerStack, Markup, MarkupKind, MarkupStore, Place, Pt, ScaleStore, ZOrder};
 use pdf_content::fixtures::blank_page_pdf;
 use pdf_content::lopdf::{dictionary, Document, Object};
 use pdf_io::write::{Changes, Removal};
 
+/// The model's spacing between neighbouring ranks.
+const STRIDE: i64 = 1024;
+
+/// A line `z` strides up the stack; a fraction falls between neighbours.
 fn line(z: f64) -> Markup {
     let mut m = Markup::new(0, MarkupKind::Line, Geometry::Line { a: Pt::new(10. + z, 10.), b: Pt::new(90., 90. - z) });
-    m.extras.z = z;
+    m.extras.z = ZOrder((z * STRIDE as f64) as i64);
     m
 }
 
@@ -97,7 +101,7 @@ fn an_edited_markup_keeps_its_place_in_the_stack() {
     assert_eq!(names(&bytes), [a.id.to_nm(), b.id.to_nm(), c.id.to_nm(), "foreign".into()]);
 
     // Brought to the front, it is written in front.
-    a.extras.z = 3.;
+    a.extras.z = ZOrder(3 * STRIDE);
     let bytes = stacked(bytes, &Changes { markups: &[&a], removed: &removed, ..Default::default() });
     assert_eq!(names(&bytes), [b.id.to_nm(), c.id.to_nm(), a.id.to_nm(), "foreign".into()]);
     assert_eq!(reopened(&bytes), [b.id.to_nm(), c.id.to_nm(), a.id.to_nm()]);

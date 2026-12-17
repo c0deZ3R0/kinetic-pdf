@@ -327,7 +327,7 @@ impl MarkupStore {
                 let size = entry.bounds().map_or(0.0, |b| b.area());
                 Some(((rank(&hit), extent_only), layers.rank(m.layer), m.extras.z, size, id, hit))
             })
-            .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.total_cmp(&a.2)).then(a.3.total_cmp(&b.3)).then(a.4.cmp(&b.4)))
+            .min_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)).then(a.3.total_cmp(&b.3)).then(a.4.cmp(&b.4)))
             .map(|(.., id, hit)| (id, hit))
     }
 
@@ -469,8 +469,8 @@ mod tests {
         let (scales, _) = scales(1.0);
         let mut back = square(0.0, 100.0);
         let mut front = square(0.0, 100.0);
-        back.extras.z = 0.0;
-        front.extras.z = 1.0;
+        back.extras.z = crate::ZOrder(0);
+        front.extras.z = crate::ZOrder(1);
         let mut layers = LayerStack::default();
         let notes = layers.add("Notes");
         front.layer = notes;

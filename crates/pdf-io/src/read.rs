@@ -3,6 +3,7 @@
 //! while their sampled polygon, polyline, or ink fallback is intact. Clips
 //! recover their whole source from the stamp, keeping the crop reversible.
 //! Count centres are independent of their validated private marker style.
+//! Stacking rank comes from /KPDF /ZOrder, or an older file's real /Z (`zorder`).
 //!
 //! PATH: crates/pdf-io/src/read.rs
 //! CONSUMED BY: Kinetic PDF's document loaders and PDF persistence tests
@@ -11,7 +12,7 @@ use std::collections::HashMap;
 
 use markup_model::hash::geom_hash_hex;
 use markup_model::markup::{Extras, FillPattern, MarkupMeta, MetaValue, RawValue, Style, WidthUnit};
-use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupGroupId, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId};
+use markup_model::{ClipArt, Geometry, LabelFont, LayerId, LayerStack, Markup, MarkupGroupId, MarkupId, MarkupKind, PageIndex, Pt, Rect, ScaleId, ScaleRef, ScaleStore, Slope, Viewport, ViewportId, ZOrder};
 use pdf_content::lopdf::{dictionary, Dictionary, Document, Object, ObjectId, Stream};
 
 use crate::{count, curve};
@@ -44,7 +45,7 @@ const ANNOT_KEYS: &[&[u8]] = &[
 const KPDF_KEYS: &[&[u8]] = &[
     b"V", b"Kind", b"Q", b"ScaleRef", b"Override", b"Depth", b"Slope", b"Holes", b"Points", b"Box", b"Name", b"Label", b"Item", b"Status", b"Layer", b"Group",
     b"WidthUnit", b"LabelSize", b"LabelColour", b"LabelFont", b"Custom", b"GeomHash", b"FillOpacity", b"Gradient", b"Pattern", b"PatternColour", b"PatternOpacity", b"PatternSize",
-    b"Corners", b"Crop", b"Source", b"Text", b"Z", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
+    b"Corners", b"Crop", b"Source", b"Text", b"Z", b"ZOrder", b"LayerId", b"GroupId", b"GroupName", b"GroupAngle",
     count::KEY, curve::ANCHORS, curve::CONTROLS, curve::HOLES, curve::VERTICES_HASH,
 ];
 
@@ -463,7 +464,7 @@ fn markup(doc: &Document, scales: &mut Scales, legacy: &mut Vec<(LayerId, String
         depth_m: kpdf.and_then(|k| number(doc, k, b"Depth")),
         slope,
         group: text_of(b"Group"),
-        z: kpdf.and_then(|k| number(doc, k, b"Z")).unwrap_or(0.0),
+        z: kpdf.map_or(ZOrder(0), |k| crate::zorder::read(doc, k)),
         foreign_nm,
         missing_pdf_name,
         changed_externally: false,

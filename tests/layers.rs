@@ -3,6 +3,9 @@
 //!
 //! One test to a file: the worker is the only thing in a test process that
 //! may load pdfium, and it loads it once. See tests/common/mod.rs.
+//!
+//! PATH: tests/layers.rs
+//! CONSUMED BY: cargo test --test layers
 
 #![allow(dead_code)]
 
@@ -96,7 +99,7 @@ fn layers_and_stacking_are_written_into_the_file_and_read_back() {
     session.apply(layering::restack(&session, &[a], Restack::ToFront).unwrap());
     save(&tx, &rx, 1, &mut session);
     let back = read(&tx, &rx, 1);
-    let z = |id| back.markups.iter().find(|m| m.id == id).unwrap().extras.z;
+    let z = |id| back.markups.iter().find(|m| m.id == id).unwrap().extras.z.0;
     assert!(z(a) > z(b), "a is in front of b now");
     let order: Vec<_> = back.markups.iter().filter(|m| m.layer == walls).map(|m| m.id).collect();
     assert_eq!(order.len(), 2);

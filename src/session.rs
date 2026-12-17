@@ -9,7 +9,10 @@
 //! that affect measurement appearances, so undoing back to the saved state
 //! leaves nothing to save. An open split path plans replacements on one page
 //! and applies them together as a batch. Measurements to write are listed
-//! back to front by page, in the window's stacking order.
+//! back to front by page, in the window's stacking order. A new measurement
+//! goes in front of its layer on its page; when no stacking place is left
+//! there, that run is renumbered in the same undo step, leaving markups that
+//! can't be written again (`pinned_in_place`) where they are.
 //!
 //! Each highlight and markup has a `uid` for as long as the document is open.
 //! A save moves annotations within the file, so their keys change; the session
@@ -625,6 +628,16 @@ impl Session {
         gone.chain(replaced).map(|m| (m.page as usize, nm(m))).collect()
     }
 
+    /// Whether renumbering stacking places must leave `m` where it is, since
+    /// writing it again would go wrong: one read without an /NM can't be
+    /// found to replace (its old annotation would stay), and a Markdown frame
+    /// whose chain is incomplete is refused by the writer.
+    pub(crate) fn pinned_in_place(&self, m: &MeasureMarkup) -> bool {
+        m.extras.missing_pdf_name
+            || self.file_measures.get(&m.id).is_some_and(|f| f.extras.missing_pdf_name)
+            || markup_model::story::link(m).is_some_and(|link| link.story.is_none())
+    }
+
     /// Saved markups the user removed, which the pages' drawing still shows.
     pub fn erased(&self) -> &[Markup] {
         &self.erased
@@ -976,11 +989,34 @@ impl Session {
                 (step, Vec::new())
             }
             Command::AddMeasure(mut markup) => {
-                // Drawn now, so in front of what's on its layer already.
-                let mates: Vec<&MeasureMarkup> = self.measures.on_layer(markup.layer).filter(|m| m.id != markup.id).collect();
-                markup.extras.z = markup_model::next_z(&mates);
+                // Drawn now, so in front of what's on its layer on its page
+                // already. Only that page's markups stack with it.
                 markup.extras.missing_pdf_name = false;
-                self.perform(Command::ChangeMeasure(markup))
+                let mates: Vec<&MeasureMarkup> = self.measures.on_layer(markup.layer).filter(|m| m.id != markup.id && m.page == markup.page).collect();
+                if let Some(z) = markup_model::next_z(&mates) {
+                    markup.extras.z = z;
+                    return self.perform(Command::ChangeMeasure(markup));
+                }
+                // No room in front: renumber the run in the same undo step,
+                // leaving those that can't be written again where they are.
+                let changes = markup_model::placed_in_front(&mates, &[(markup.id, markup.extras.z)], |m| self.pinned_in_place(m));
+                let Some(changes) = changes else {
+                    // Pinned at the very end of the range: tie with the front.
+                    markup.extras.z = mates.iter().map(|m| m.extras.z).max().unwrap_or_default();
+                    return self.perform(Command::ChangeMeasure(markup));
+                };
+                let mut commands = Vec::with_capacity(changes.len());
+                for (id, z) in changes {
+                    if id == markup.id {
+                        markup.extras.z = z;
+                    } else if let Some(mate) = self.measures.get(id) {
+                        let mut mate = mate.clone();
+                        mate.extras.z = z;
+                        commands.push(Command::ChangeMeasure(Box::new(mate)));
+                    }
+                }
+                commands.push(Command::ChangeMeasure(markup));
+                self.perform(Command::Batch(commands))
             }
             Command::ChangeMeasure(markup) => {
                 self.keep_listed(markup.layer);
@@ -2058,9 +2094,9 @@ mod tests {
     fn save_plan_writes_markups_back_to_front_like_the_window() {
         // PDF readers, print and flattened renders paint /Annots in file order.
         let mut s = opened();
-        for z in [6., 2., 5., 0., 3., 1., 4.] {
-            let mut m = measure(20.0 + z);
-            m.extras.z = z;
+        for z in [6, 2, 5, 0, 3, 1, 4] {
+            let mut m = measure(20.0 + z as f64);
+            m.extras.z = markup_model::ZOrder(z);
             s.apply(Command::AddMeasure(Box::new(m)));
         }
         let shown: Vec<_> = s.measures().stacked(0, s.layers()).into_iter().map(|m| m.id).collect();
@@ -2130,7 +2166,7 @@ mod tests {
         length.meta.label = "Run".into();
         let mut drawing = measure(30.0);
         drawing.kind = markup_model::MarkupKind::Arrow;
-        drawing.extras.z = 12.0;
+        drawing.extras.z = markup_model::ZOrder(12);
         let (a, b) = (length.id, drawing.id);
         let mut expected = vec![a, b];
         expected.sort_unstable();
@@ -2312,16 +2348,16 @@ mod tests {
     fn split_replaces_all_crossed_sources_in_one_step_at_their_stacking_depth() {
         let mut s = Session::default();
         let mut back = measure(5.0);
-        back.extras.z = 0.0;
+        back.extras.z = markup_model::ZOrder(0);
         let mut first = measure(30.0);
-        first.extras.z = 1.0;
+        first.extras.z = markup_model::ZOrder(1);
         first.extras.foreign_nm = Some("saved-line".into());
         first.meta.label = "First run".into();
         let mut second = measure(40.0);
-        second.extras.z = 2.0;
+        second.extras.z = markup_model::ZOrder(2);
         second.meta.label = "Second run".into();
         let mut front = measure(6.0);
-        front.extras.z = 3.0;
+        front.extras.z = markup_model::ZOrder(3);
         let originals = vec![back.clone(), first.clone(), second.clone(), front.clone()];
         s.load_measures(originals.clone());
         let stack = |s: &Session| s.measures().stacked(0, s.layers()).into_iter().cloned().collect::<Vec<_>>();

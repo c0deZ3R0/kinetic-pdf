@@ -404,9 +404,9 @@ fn a_label_s_and_a_ruling_s_own_looks_survive_a_save() {
     assert_eq!(back.style.label_font, markup_model::LabelFont::Mono);
 }
 
-fn on_layer(z: f64, layer: markup_model::LayerId) -> Markup {
+fn on_layer(z: i64, layer: markup_model::LayerId) -> Markup {
     let mut m = Markup::new(0, MarkupKind::Area, Geometry::Polygon { pts: vec![Pt::new(0.0, 0.0), Pt::new(100.0, 0.0), Pt::new(100.0, 100.0)], holes: vec![] });
-    m.extras.z = z;
+    m.extras.z = markup_model::ZOrder(z);
     m.layer = layer;
     m
 }
@@ -434,7 +434,7 @@ fn layers_are_written_as_optional_content_and_read_back_as_they_were() {
     stack.rename(markup_model::LayerId::DEFAULT, "Base");
     stack.move_to(notes, 1);
     assert_eq!(stack.depth(doors), 1);
-    let (back, front, plain) = (on_layer(-2.5, walls), on_layer(7.25, walls), on_layer(0.0, markup_model::LayerId::DEFAULT));
+    let (back, front, plain) = (on_layer(-2560, walls), on_layer(7 * 1024 + 256, walls), on_layer(0, markup_model::LayerId::DEFAULT));
     let changes = pdf_io::write::Changes { markups: &[&back, &front, &plain], layers: Some(&stack), ..Default::default() };
     let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &changes, NOW).unwrap();
     let doc = Document::load_mem(&bytes).unwrap();
@@ -443,7 +443,7 @@ fn layers_are_written_as_optional_content_and_read_back_as_they_were() {
     assert_eq!(read.layers, stack, "order, names, on and locked");
     for original in [&back, &front, &plain] {
         let found = read.markups.iter().find(|m| m.id == original.id).unwrap();
-        assert_eq!((found.extras.z, found.layer), (original.extras.z, original.layer));
+        assert_eq!((&found.extras.z, found.layer), (&original.extras.z, original.layer));
     }
     // Another program hides a layer by its group, and finds each markup on its own.
     let (a, b) = (annotation_oc(&doc, &back.id.to_nm()), annotation_oc(&doc, &front.id.to_nm()));
@@ -459,7 +459,7 @@ fn a_later_save_changes_layers_without_losing_the_files_own_or_others() {
     let first = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { layers: Some(&stack), ..Default::default() }, NOW).unwrap();
 
     // A markup added later, with the layers left alone, still finds its group.
-    let m = on_layer(0.0, notes);
+    let m = on_layer(0, notes);
     let second = pdf_io::append(first, &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&m], ..Default::default() }, NOW).unwrap();
     assert!(annotation_oc(&Document::load_mem(&second).unwrap(), &m.id.to_nm()).is_some());
 
@@ -474,7 +474,7 @@ fn a_later_save_changes_layers_without_losing_the_files_own_or_others() {
 
 #[test]
 fn a_layer_named_in_text_by_an_older_file_is_the_same_layer_every_time() {
-    let mut m = on_layer(0.0, markup_model::LayerId::DEFAULT);
+    let mut m = on_layer(0, markup_model::LayerId::DEFAULT);
     m.id = markup_model::MarkupId::new();
     let bytes = pdf_io::append(blank_pdf(612, 792), &ScaleStore::default(), &pdf_io::write::Changes { markups: &[&m], ..Default::default() }, NOW).unwrap();
     // As an older build wrote it: the name in /KPDF, no ID, no group.
